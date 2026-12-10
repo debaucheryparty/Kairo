@@ -27,7 +27,10 @@ pub use config::AgentConfig;
 pub use fs::{FilesystemHandler, FsError};
 pub use gpu::{GpuError, GpuManager};
 pub use gui::x11::X11Backend;
-pub use gui::{GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, SurfaceLifecycleState};
+pub use gui::{
+    GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, StreamCodec, SurfaceDamageFrame,
+    SurfaceLifecycleState,
+};
 pub use media::{MediaError, MediaManager};
 pub use metrics::MetricsCollector;
 pub use notification::NotificationManager;

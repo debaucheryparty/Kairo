@@ -51,7 +51,8 @@ jobs:
             xterm \
             x11-utils \
             x11-xserver-utils \
-            xfonts-base
+            xfonts-base \
+            ffmpeg
 
       - name: Format check
         run: cargo fmt --all -- --check

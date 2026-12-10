@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
+pub mod encoder;
 pub mod x11;
 
 #[derive(Debug, Error)]
@@ -21,6 +22,23 @@ pub enum GuiError {
 
     #[error("backend error: {0}")]
     BackendError(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCodec {
+    RawRgba,
+    H264,
+}
+
+impl StreamCodec {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RawRgba => "raw_rgba",
+            Self::H264 => "h264",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,16 +126,47 @@ pub struct SurfaceDamageFrame {
     pub data: Vec<u8>,
     pub timestamp_us: u64,
     pub is_full_frame: bool,
+    pub is_keyframe: bool,
+    pub fps_hint: u32,
 }
 
 #[derive(Debug, Clone)]
 pub enum GuiInputEvent {
-    MouseMove { x: i32, y: i32 },
-    MouseDown { button: u32, x: i32, y: i32 },
-    MouseUp { button: u32, x: i32, y: i32 },
-    KeyDown { key: String, code: String },
-    KeyUp { key: String, code: String },
-    Wheel { delta_x: i32, delta_y: i32 },
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseDown {
+        button: u32,
+        x: i32,
+        y: i32,
+    },
+    MouseUp {
+        button: u32,
+        x: i32,
+        y: i32,
+    },
+    KeyDown {
+        key: String,
+        code: String,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+    },
+    Wheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
+    TextInput {
+        text: String,
+    },
+    Touch {
+        pointer_id: u32,
+        action: String,
+        x: i32,
+        y: i32,
+    },
 }
 
 #[async_trait]
@@ -144,10 +193,35 @@ pub trait RemoteGuiBackend: Send + Sync {
         height: u32,
     ) -> Result<(), GuiError>;
 
+    /// Configure surface geometry along with mobile display DPI & orientation hints
+    async fn configure_surface_display(
+        &self,
+        surface_id: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        _scale_dpi: u32,
+        _orientation: &str,
+    ) -> Result<(), GuiError> {
+        self.configure_surface(surface_id, x, y, width, height)
+            .await
+    }
+
+    /// Update negotiated video codec (`raw_rgba` or `h264`)
+    async fn set_stream_codec(&self, _codec: StreamCodec) -> Result<(), GuiError> {
+        Ok(())
+    }
+
+    /// Update global display DPI & orientation hints
+    async fn set_dpi_scale(&self, _dpi: u32, _orientation: &str) -> Result<(), GuiError> {
+        Ok(())
+    }
+
     /// Request focus for a remote surface
     async fn focus_surface(&self, surface_id: &str) -> Result<(), GuiError>;
 
-    /// Forward mouse / keyboard input to the surface
+    /// Forward mouse / keyboard / touch / IME input to the surface
     async fn send_input(&self, surface_id: &str, event: GuiInputEvent) -> Result<(), GuiError>;
 
     /// Close / destroy a remote surface
@@ -161,6 +235,11 @@ pub trait RemoteGuiBackend: Send + Sync {
 
     /// Refresh and resend full frames for a specific surface or all surfaces
     async fn refresh_surface(&self, surface_id: Option<&str>) -> Result<(), GuiError>;
+
+    /// Request immediate IDR keyframe recovery for a specific surface or all surfaces
+    async fn request_keyframe(&self, surface_id: Option<&str>) -> Result<(), GuiError> {
+        self.refresh_surface(surface_id).await
+    }
 
     /// Subscribe to damage frame updates
     fn subscribe_frames(&self) -> broadcast::Receiver<SurfaceDamageFrame>;

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +49,8 @@ use crate::auth::TokenManager;
 use crate::config::AgentConfig;
 use crate::fs::{FilesystemHandler, FsError};
 use crate::gpu::{GpuError, GpuManager};
+use crate::gui::StreamCodec;
+use crate::gui::encoder::SurfaceFrameQueue;
 use crate::media::MediaManager;
 use crate::metrics::MetricsCollector;
 use crate::notification::NotificationManager;
@@ -328,11 +329,11 @@ impl Session {
 
         let (mut ws_tx, mut ws_rx) = stream.split();
         let (high_tx, mut high_rx) = mpsc::channel::<WsMessage>(512);
-        let latest_frames: Arc<Mutex<HashMap<String, WsMessage>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let frame_queue: Arc<Mutex<SurfaceFrameQueue>> =
+            Arc::new(Mutex::new(SurfaceFrameQueue::new(60)));
         let frame_notify = Arc::new(Notify::new());
 
-        let pending_frames_writer = latest_frames.clone();
+        let pending_frames_writer = frame_queue.clone();
         let frame_notify_writer = frame_notify.clone();
 
         let writer_handle = tokio::spawn(async move {
@@ -348,11 +349,7 @@ impl Session {
                     _ = frame_notify_writer.notified() => {
                         let next_frame = {
                             let mut lock = pending_frames_writer.lock().await;
-                            if let Some(key) = lock.keys().next().cloned() {
-                                lock.remove(&key)
-                            } else {
-                                None
-                            }
+                            lock.pop_next().map(|(_, f)| WsMessage::Binary(Bytes::from(f.payload)))
                         };
 
                         if let Some(frame_msg) = next_frame {
@@ -383,7 +380,7 @@ impl Session {
 
         // Attach this session to the AppManager event stream
         self.app
-            .attach_session(high_tx.clone(), latest_frames.clone(), frame_notify.clone());
+            .attach_session(high_tx.clone(), frame_queue.clone(), frame_notify.clone());
 
         let mut media_rx = self.media.subscribe();
         let high_tx_media = high_tx.clone();
@@ -528,6 +525,10 @@ impl Session {
             .map(|h| format!("home:{h}"))
             .unwrap_or_else(|_| "home:/".to_string());
 
+        if init.capabilities.iter().any(|c| c == "video:h264") {
+            self.app.set_stream_codec(StreamCodec::H264).await;
+        }
+
         let mut system_profile = self.core.system().profile().clone();
         system_profile.native_adapter_available =
             self.bridge.adapter().name() != "unsupported-platform";
@@ -548,6 +549,9 @@ impl Session {
                 "core.v1".to_string(),
                 "auth.v1".to_string(),
                 "app.v1".to_string(),
+                "video.h264.v1".to_string(),
+                "touch.v1".to_string(),
+                "ime.v1".to_string(),
                 "gpu.v1".to_string(),
                 "media.v1".to_string(),
                 "notification.v1".to_string(),
@@ -1490,7 +1494,15 @@ impl Session {
                 let req = ConfigureSurfaceRequest::decode(message.payload)?;
                 let success = self
                     .app
-                    .configure_surface(&req.surface_id, req.x, req.y, req.width, req.height)
+                    .configure_surface_display(
+                        &req.surface_id,
+                        req.x,
+                        req.y,
+                        req.width,
+                        req.height,
+                        req.scale_dpi,
+                        &req.orientation,
+                    )
                     .await
                     .is_ok();
                 let resp = ConfigureSurfaceResponse { success };
