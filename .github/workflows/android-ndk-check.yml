@@ -41,19 +41,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      - name: Ensure Android NDK r27c is installed
+      - name: Configure preinstalled Android NDK
         run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          NDK_VERSION="27.2.12479018"
-          NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
           if [ ! -d "${NDK_PATH}" ]; then
-            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-            if [ ! -x "${SDKMANAGER}" ]; then
-              SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
-            fi
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_VERSION="27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
             yes | "${SDKMANAGER}" --licenses >/dev/null || true
             "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
           fi
+          echo "Using Android NDK at ${NDK_PATH}"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain with Android targets
@@ -71,7 +70,7 @@ jobs:
 
       - name: Cross-compile kairo-client-ffi for arm64-v8a
         run: |
-          cargo ndk -t arm64-v8a -p 29 build -p kairo-client-ffi --release
+          cargo ndk --platform 29 -t arm64-v8a build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
 
       - name: Generate Kotlin UniFFI bindings from compiled .so
         run: |
