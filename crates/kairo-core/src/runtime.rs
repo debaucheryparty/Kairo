@@ -70,7 +70,7 @@ pub enum ServiceState {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub name: String,
     pub description: String,
@@ -499,8 +499,9 @@ async fn wait_supervised(
             match tokio::time::timeout(STOP_GRACE, child.wait()).await {
                 Ok(status) => return status,
                 Err(_) => {
-                    // A failed kill means the child already exited on its
-                    // own; the wait below still yields the real status.
+                    if let Some(pid) = pid {
+                        signal_kill_group(pid);
+                    }
                     let _ = child.start_kill();
                     return child.wait().await;
                 }
@@ -520,6 +521,12 @@ async fn spawn_service(spec: &ManagedServiceSpec) -> Result<tokio::process::Chil
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        // Isolate managed services in their own process group so teardown stops
+        // child workers along with the root process.
+        command.process_group(0);
+    }
     if let Some(dir) = &spec.working_dir {
         command.current_dir(dir);
     }
@@ -606,14 +613,33 @@ fn drain(stream: Option<impl tokio::io::AsyncRead + Send + Unpin + 'static>) {
 fn signal_terminate(pid: u32) {
     #[cfg(unix)]
     {
-        // SIGTERM lets managed services shut down cleanly; wait_supervised
-        // escalates to SIGKILL after the grace period.
+        // Send SIGTERM to the entire process group (-pid); fallback to pid if
+        // the group no longer exists.
         //
-        // Safety: libc::kill only sends a signal to the given pid; it cannot
-        // cause memory unsafety. A stale pid fails with ESRCH, which is
-        // ignored — the supervision task still observes the child exiting.
+        // Safety: libc::kill only sends a signal to the given pid/pgid; it
+        // cannot cause memory unsafety. Stale ids fail with ESRCH.
         #[allow(unsafe_code)]
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let rc = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+        if rc != 0 {
+            #[allow(unsafe_code)]
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn signal_kill_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // Escalate to SIGKILL on the full process group after STOP_GRACE.
+        //
+        // Safety: libc::kill only signals the process group and cannot cause
+        // memory unsafety.
+        #[allow(unsafe_code)]
+        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     }
     #[cfg(not(unix))]
     {

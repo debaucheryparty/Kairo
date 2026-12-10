@@ -11,6 +11,8 @@ pub struct AgentConfig {
     pub agent_id: KairoId,
     pub auth_token: Option<String>,
     pub no_auth: bool,
+    #[serde(default)]
+    pub allow_insecure_ws: bool,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub tunnel_url: Option<String>,
@@ -83,6 +85,8 @@ impl fmt::Debug for AgentConfig {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("no_auth", &self.no_auth)
+            .field("allow_insecure_ws", &self.allow_insecure_ws)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key.as_ref().map(|_| "[REDACTED]"))
             .field("tunnel_url", &self.tunnel_url)
@@ -104,6 +108,7 @@ impl Default for AgentConfig {
             agent_id: KairoId::new(),
             auth_token: None,
             no_auth: false,
+            allow_insecure_ws: false,
             tls_cert: None,
             tls_key: None,
             tunnel_url: None,
@@ -111,5 +116,25 @@ impl Default for AgentConfig {
             log_dir: None,
             log_json: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let cfg = AgentConfig {
+            auth_token: Some("super-secret-token-value".to_string()),
+            tls_key: Some("/tmp/secret.key".to_string()),
+            tunnel_token: Some("tunnel-secret-value".to_string()),
+            ..Default::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret-token-value"));
+        assert!(!rendered.contains("/tmp/secret.key"));
+        assert!(!rendered.contains("tunnel-secret-value"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

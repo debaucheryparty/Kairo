@@ -1,12 +1,18 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
-use tokio_tungstenite::accept_async;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::accept_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{error, info, warn};
 
 use crate::app_manager::AppManager;
+use crate::auth::TokenManager;
 use crate::config::AgentConfig;
 use crate::gpu::GpuManager;
 use crate::media::MediaManager;
@@ -15,6 +21,7 @@ use crate::pty::PtyManager;
 use crate::session::{Session, SessionError};
 use kairo_bridge::PlatformBridge;
 use kairo_core::{CoreConfig, KairoCore};
+use kairo_protocol::MAX_MESSAGE_LEN;
 use kairo_transport::tunnel::{ReverseTunnelClient, TunnelConfig, VirtualStream};
 
 struct RateLimiter {
@@ -70,8 +77,82 @@ impl RateLimiter {
     }
 }
 
+#[must_use]
+pub fn is_loopback_bind(bind_address: &str) -> bool {
+    if let Ok(sock) = bind_address.parse::<SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = bind_address
+        .rsplit_once(':')
+        .map_or(bind_address, |(h, _)| h)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+pub fn validate_transport_policy(
+    config: &AgentConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let has_cert = config
+        .tls_cert
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_key = config
+        .tls_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if has_cert != has_key {
+        return Err("tls_cert and tls_key must both be provided together".into());
+    }
+
+    let tunnel_enabled = config
+        .tunnel_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let loopback = is_loopback_bind(&config.bind_address);
+
+    if !has_cert && !tunnel_enabled && !loopback && !config.allow_insecure_ws {
+        return Err(format!(
+            "refusing to bind unencrypted WebSocket listener on non-loopback address '{}'; configure --tls-cert and --tls-key, connect via --tunnel-url, or pass --allow-insecure-ws explicitly",
+            config.bind_address
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+pub fn build_tls_acceptor(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<TlsAcceptor, Box<dyn std::error::Error + Send + Sync>> {
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(format!("no TLS certificates found in '{cert_path}'").into());
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+#[must_use]
+pub fn hardened_ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_MESSAGE_LEN);
+    cfg.max_frame_size = Some(MAX_MESSAGE_LEN);
+    cfg
+}
+
 pub struct Server {
     config: Arc<AgentConfig>,
+    tokens: Arc<TokenManager>,
     core: Arc<KairoCore>,
     pty: Arc<PtyManager>,
     app: Arc<AppManager>,
@@ -87,6 +168,7 @@ impl Server {
         if !config.no_auth && config.auth_token.is_none() {
             config.auth_token = config.resolved_auth_token();
         }
+        let tokens = Arc::new(TokenManager::new(config.auth_token.clone(), config.no_auth));
         let config = Arc::new(config);
 
         // One core per agent process: sessions share the managed userspace,
@@ -105,6 +187,7 @@ impl Server {
 
         Self {
             config,
+            tokens,
             core,
             pty: Arc::new(PtyManager::new()),
             app: Arc::new(AppManager::new()),
@@ -119,13 +202,35 @@ impl Server {
         }
     }
 
+    #[must_use]
+    pub fn token_manager(&self) -> Arc<TokenManager> {
+        Arc::clone(&self.tokens)
+    }
+
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        validate_transport_policy(&self.config)?;
+
+        let tls_acceptor = match (
+            self.config
+                .tls_cert
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+            self.config
+                .tls_key
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(cert), Some(key)) => Some(build_tls_acceptor(cert, key)?),
+            _ => None,
+        };
+
         let listener = TcpListener::bind(&self.config.bind_address).await?;
         info!(
             bind = %self.config.bind_address,
             data_dir = %self.config.data_dir,
             agent_id = %self.config.agent_id,
-            auth_token = ?self.config.auth_token,
+            auth_configured = self.tokens.requires_auth(),
+            tls_enabled = tls_acceptor.is_some(),
             "kairo-agent listener started"
         );
 
@@ -186,6 +291,7 @@ impl Server {
                     info!(peer = %peer_addr, "accepted tcp connection");
 
                     let config = Arc::clone(&self.config);
+                    let tokens = Arc::clone(&self.tokens);
                     let core = Arc::clone(&self.core);
                     let pty = Arc::clone(&self.pty);
                     let app = Arc::clone(&self.app);
@@ -193,19 +299,12 @@ impl Server {
                     let media = Arc::clone(&self.media);
                     let notification = Arc::clone(&self.notification);
                     let limiter = Arc::clone(&self.limiter);
+                    let tls_acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
-                        let ws_stream = match accept_async(tcp_stream).await {
-                            Ok(ws) => ws,
-                            Err(e) => {
-                                warn!(peer = %peer_addr, error = %e, "websocket handshake failed");
-                                return;
-                            }
-                        };
-
-                        info!(peer = %peer_addr, "websocket connection established");
-
-                        let mut session = Session::with_core(
+                        let ws_cfg = hardened_ws_config();
+                        let mut session = Session::with_core_and_tokens(
                             config,
+                            tokens,
                             core,
                             pty,
                             app,
@@ -213,7 +312,37 @@ impl Server {
                             media,
                             notification,
                         );
-                        match session.run(ws_stream).await {
+
+                        let session_res = if let Some(acceptor) = tls_acceptor {
+                            let tls_stream = match acceptor.accept(tcp_stream).await {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    warn!(peer = %peer_addr, error = %e, "tls handshake failed");
+                                    return;
+                                }
+                            };
+                            let ws_stream = match accept_async_with_config(tls_stream, Some(ws_cfg)).await {
+                                Ok(ws) => ws,
+                                Err(e) => {
+                                    warn!(peer = %peer_addr, error = %e, "wss websocket handshake failed");
+                                    return;
+                                }
+                            };
+                            info!(peer = %peer_addr, "wss connection established");
+                            session.run(ws_stream).await
+                        } else {
+                            let ws_stream = match accept_async_with_config(tcp_stream, Some(ws_cfg)).await {
+                                Ok(ws) => ws,
+                                Err(e) => {
+                                    warn!(peer = %peer_addr, error = %e, "websocket handshake failed");
+                                    return;
+                                }
+                            };
+                            info!(peer = %peer_addr, "websocket connection established");
+                            session.run(ws_stream).await
+                        };
+
+                        match session_res {
                             Ok(()) => {
                                 limiter.record_success(&peer_addr.ip());
                             }
@@ -236,6 +365,7 @@ impl Server {
                 Some(vstream) = tunnel_stream_rx.recv() => {
                     info!(stream_id = vstream.stream_id, "accepted virtual tunnel stream");
                     let config = Arc::clone(&self.config);
+                    let tokens = Arc::clone(&self.tokens);
                     let core = Arc::clone(&self.core);
                     let pty = Arc::clone(&self.pty);
                     let app = Arc::clone(&self.app);
@@ -274,7 +404,7 @@ impl Server {
                             }
                         });
 
-                        let ws_stream = match accept_async(server_duplex).await {
+                        let ws_stream = match accept_async_with_config(server_duplex, Some(hardened_ws_config())).await {
                             Ok(ws) => ws,
                             Err(e) => {
                                 warn!(error = %e, "tunnel virtual stream websocket handshake failed");
@@ -284,8 +414,9 @@ impl Server {
                             }
                         };
 
-                        let mut session = Session::with_core(
+                        let mut session = Session::with_core_and_tokens(
                             config,
+                            tokens,
                             core,
                             pty,
                             app,
@@ -306,5 +437,43 @@ impl Server {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_plain_ws_is_rejected_by_default() {
+        let cfg = AgentConfig {
+            bind_address: "0.0.0.0:9600".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_transport_policy(&cfg).is_err());
+
+        let allowed = AgentConfig {
+            bind_address: "0.0.0.0:9600".to_string(),
+            allow_insecure_ws: true,
+            ..Default::default()
+        };
+        assert!(validate_transport_policy(&allowed).is_ok());
+
+        let loopback = AgentConfig {
+            bind_address: "127.0.0.1:9600".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_transport_policy(&loopback).is_ok());
+    }
+
+    #[test]
+    fn partial_tls_config_is_rejected() {
+        let cfg = AgentConfig {
+            bind_address: "127.0.0.1:9600".to_string(),
+            tls_cert: Some("/tmp/cert.pem".to_string()),
+            tls_key: None,
+            ..Default::default()
+        };
+        assert!(validate_transport_policy(&cfg).is_err());
     }
 }

@@ -22,6 +22,21 @@ struct Cli {
     no_auth: bool,
 
     #[arg(long)]
+    tls_cert: Option<String>,
+
+    #[arg(long)]
+    tls_key: Option<String>,
+
+    #[arg(long)]
+    allow_insecure_ws: bool,
+
+    #[arg(long)]
+    tunnel_url: Option<String>,
+
+    #[arg(long)]
+    tunnel_token: Option<String>,
+
+    #[arg(long)]
     log_dir: Option<String>,
 
     #[arg(long)]
@@ -35,6 +50,11 @@ async fn main() -> Result<()> {
     let mut config = AgentConfig {
         bind_address: cli.bind,
         no_auth: cli.no_auth,
+        allow_insecure_ws: cli.allow_insecure_ws,
+        tls_cert: cli.tls_cert,
+        tls_key: cli.tls_key,
+        tunnel_url: cli.tunnel_url,
+        tunnel_token: cli.tunnel_token,
         log_dir: cli.log_dir,
         log_json: cli.log_json,
         ..Default::default()

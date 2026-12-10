@@ -160,6 +160,7 @@ impl AppManager {
             exec: exec.unwrap_or_default(),
             categories,
             is_terminal,
+            ..Default::default()
         })
     }
 
@@ -187,6 +188,8 @@ impl AppManager {
                             y: frame.y,
                             timestamp_us: frame.timestamp_us,
                             is_full_frame: frame.is_full_frame,
+                            is_keyframe: frame.is_full_frame,
+                            fps_hint: 0,
                         };
                         let mut buf = Vec::new();
                         if proto_frame.encode(&mut buf).is_ok() {
@@ -256,6 +259,17 @@ impl AppManager {
             tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
             let _ = backend.refresh_surface(None).await;
         });
+    }
+
+    pub async fn request_keyframe(&self, surface_id: &str) {
+        let target = if surface_id.trim().is_empty() {
+            None
+        } else {
+            Some(surface_id)
+        };
+        if let Err(e) = self.gui_backend.refresh_surface(target).await {
+            debug!(surface_id = %surface_id, error = %e, "keyframe refresh request failed");
+        }
     }
 
     pub async fn launch_app(&self, req: LaunchAppRequest) -> Result<LaunchAppResponse, AppError> {

@@ -6,6 +6,7 @@
 )]
 
 pub mod app_manager;
+pub mod auth;
 pub mod config;
 pub mod fs;
 pub mod gpu;
@@ -21,6 +22,7 @@ pub mod session;
 pub mod system;
 
 pub use app_manager::{AppError, AppManager};
+pub use auth::TokenManager;
 pub use config::AgentConfig;
 pub use fs::{FilesystemHandler, FsError};
 pub use gpu::{GpuError, GpuManager};

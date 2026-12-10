@@ -3,13 +3,18 @@ resolver = "2"
 members = [
     "apps/kairo-agent",
     "apps/kairo-cli",
-    "apps/kairo-desktop/src-tauri",
     "crates/kairo-protocol",
     "crates/kairo-transport",
     "crates/kairo-common",
     "crates/kairo-discovery",
     "crates/kairo-bridge",
     "crates/kairo-core",
+    "crates/kairo-client-ffi",
+]
+exclude = [
+    # Frozen Tauri desktop shell: decoupled so clean checkouts and CI do not
+    # require webkit2gtk system libs or a pre-built kairo-backend sidecar.
+    "apps/kairo-desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -29,7 +34,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-rustls = "0.23"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 notify = "8"
 clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }

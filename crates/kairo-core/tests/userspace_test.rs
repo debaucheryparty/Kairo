@@ -45,6 +45,7 @@ fn make_profile() -> SystemProfile {
         isolation: None,
         support_tier: PlatformSupportTier::Tier1 as i32,
         native_adapter_available: true,
+        ..Default::default()
     }
 }
 

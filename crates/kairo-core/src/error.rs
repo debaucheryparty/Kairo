@@ -18,6 +18,9 @@ pub enum CoreError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("revision conflict: expected {expected}, actual {actual}")]
+    Conflict { expected: String, actual: String },
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
