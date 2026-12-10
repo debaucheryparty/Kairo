@@ -1,88 +1,70 @@
 # Kairo
 
-Kairo is a remote computer platform: a local client makes a remote Linux host feel like a
-computer rather than a server panel. The same machinery also maintains a **managed userspace**
-on any host it runs on — an independent environment with its own packages, services,
-configuration and dotfiles, separable from the host's own resources.
+Kairo is a **mobile-first, Pixel-inspired universal graphical computing environment** that operates real remote operating systems (starting with Linux VPS hosts) without replacing or re-imaging them.
+
+You connect from the Kairo Android app, authenticate securely, and enter **Kairo OS** — a native Android shell (Kotlin + Jetpack Compose + Material 3) layered over real remote files, terminals, services, system controls, and adaptive remote GUI applications.
 
 ```
-Kairo clients (web / desktop)  <-- Kairo Protocol (WebSocket / tunnel) --> kairo-agent
-                                                                       agent -> kairo-core -> platform adapters (apt, pacman, systemd, ...)
+Kairo Mobile / Kairo OS (Android: Kotlin + Compose + Material 3)
+        ▲
+        │  Kairo Protocol (TLS WebSocket / Reverse Tunnel)
+        ▼
+   kairo-agent (Remote Linux Host — native OS preserved)
+        ├── KairoCore (ManagedUserspace, Host/Managed FS, Packages, Services, Config, Dots, Audit)
+        ├── Platform Adapters (kairo-bridge + kairo-discovery: systemd/openrc, apt/pacman)
+        └── Kairo Graphics & Input (X11/Xvfb -> evolving to codec-aware H.264 + Wayland follow-on)
 ```
 
-## Layout
+> **Note on existing desktop/web clients:** [`apps/kairo-web`](apps/kairo-web) and [`apps/kairo-desktop`](apps/kairo-desktop) are **frozen** as legacy clients while Kairo transitions to Android. They are preserved on disk without deletion, and `apps/kairo-desktop/src-tauri` is decoupled from the root Cargo workspace (`exclude`) so backend builds do not require desktop WebKit/sidecar setup.
 
-| Path | What it is |
-|---|---|
-| `crates/kairo-discovery` | Host discovery: OS, init system, package managers, privileges |
-| `crates/kairo-bridge` | Platform adapters behind traits, selected by capability |
-| `crates/kairo-core` | Managed userspace: state store, packages, services, config engine, dots, permissions, audit |
-| `crates/kairo-protocol` | Wire protocol (protobuf framing, size caps) |
-| `crates/kairo-transport` | WebSocket + reverse tunnel transport |
-| `apps/kairo-agent` | Headless agent: terminal, files, processes, metrics, remote GUI, service supervision |
-| `apps/kairo-cli` | `kairo` operator CLI |
-| `apps/kairo-web`, `apps/kairo-desktop` | Client shell (browser + Tauri) |
-| `packages/kairo-runtime` | TypeScript client library |
-| `engineering/` | Living engineering docs: roadmap, architecture, status, security review, test matrix, decisions, handoff |
+## Workspace Layout
 
-## Building
+| Path | Status | What it is |
+|---|---|---|
+| `crates/kairo-common` | Active | Shared IDs, errors, workspace lints (`unsafe_code = deny`, `unwrap_used = deny`) |
+| `crates/kairo-protocol` | Active | Wire protocol: protobuf messages (`proto/kairo/v1/*.proto`) + 20-byte framing |
+| `crates/kairo-transport` | Active | WebSocket (`rustls`) + reverse tunnel client + fallback |
+| `crates/kairo-discovery` | Active | Read-only host probing (`os_info`, `hardware`, `packages`, `init`, `isolation`, `display`) |
+| `crates/kairo-bridge` | Active | Platform adapter traits (`apt`, `pacman`, `systemd`, `openrc`, `CommandRunner` mocks) |
+| `crates/kairo-core` | Active | Managed userspace, checksummed state store, traversal/symlink-safe `FilesystemApi`, packages, services, config, dots, audit |
+| `apps/kairo-agent` | Active | Remote host agent: WS/tunnel listener, PTY, FS, process/app manager, X11 GUI backend, logging |
+| `apps/kairo-cli` | Active | Headless `kairo` operator CLI |
+| `apps/kairo-web`, `packages/kairo-runtime` | Frozen | Legacy React web shell + TS protocol client (retained for reference; no new shell features) |
+| `apps/kairo-desktop` | Frozen | Legacy Tauri desktop wrapper (excluded from default Cargo workspace) |
+| `apps/kairo-android`, `crates/kairo-client-ffi` | Planned (Phase 1/3) | Kotlin + Jetpack Compose Kairo OS app + Rust UniFFI client core ([`engineering/ANDROID_BUILD_STRATEGY.md`](engineering/ANDROID_BUILD_STRATEGY.md)) |
+| `engineering/` | Active | Roadmap, architecture, security blockers, ADRs, status, test matrix, handoff |
 
-Prerequisites: Rust 1.96+, Node 20+ with pnpm (clients only), `protoc` (protobuf compiler),
-and on Linux the Tauri stack (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, ...) for the desktop crate.
+## Building & Testing the Rust Backend
+
+Prerequisites: Rust 1.96+ (`edition = "2024"`) and `protoc` (`protobuf-compiler`).
 
 ```sh
-cargo check --workspace
-cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace
+cargo test --workspace
 ```
 
-Note for clean checkouts of the desktop crate: `tauri.conf.json` expects a sidecar binary at
-`apps/kairo-desktop/src-tauri/binaries/kairo-backend-<target>` — build `kairo-agent` and copy it
-there before checking the desktop app.
+For headless X11 remote surface tests on Linux (`apps/kairo-agent/tests/remote_surface_test.rs`), install `xvfb xterm x11-utils x11-xserver-utils xfonts-base` (configured automatically in `.github/workflows/rust-ci.yml`).
 
-## The kairo CLI
+Android APK builds run in GitHub Actions free-tier CI rather than on low-storage dev boxes — see [`engineering/ANDROID_BUILD_STRATEGY.md`](engineering/ANDROID_BUILD_STRATEGY.md).
 
-The CLI operates the managed userspace of the machine it runs on (default data dir `~/.kairo`,
-override with `--data-dir`; add `--json` for machine-readable reports).
+## Security Status (Pre-Release Notice)
+
+**Do not expose `kairo-agent` directly on the public internet yet.** Phase 1 blocks external exposure until all open security defects recorded in [`engineering/SECURITY_REVIEW.md`](engineering/SECURITY_REVIEW.md) are resolved (token logging, TLS listener wiring, token expiry/revocation, authenticated `Read` level, and routing `session.rs` through `KairoCore::fs()`).
+
+## The `kairo` CLI
+
+The CLI operates the managed userspace of the machine it runs on (default data dir `~/.kairo`, override with `--data-dir`; add `--json` for machine-readable output):
 
 ```sh
-kairo status                        # host + userspace summary
-
-kairo config apply system.json      # apply desired state: files, packages, services
-kairo config drift system.json      # what would change
-kairo config validate system.json
-
-kairo pkg list                      # managed packages (receipt-backed)
-kairo pkg install manifests/*.json  # real artifact installs, checksum-verified
-kairo pkg rollback <name>           # restore the previous version
-kairo pkg list --target host        # host packages via the native adapter
-kairo pkg install --target host curl
-
-kairo svc define service.json       # define a supervised service
-kairo svc list                      # definitions and their state
-# start/stop happen in the running kairo-agent process, which supervises them
-
-kairo dots save ~/my-dots           # store a profile (profile.json + files/)
-kairo dots apply mydots             # layer it onto your home directory
-kairo dots drift mydots             # what changed since the last apply
-kairo dots restore mydots           # put the previous state back
-kairo dots export mydots --to ~/dots-repo   # git-backed export/import
+kairo status
+kairo config apply system.json
+kairo pkg list
+kairo svc list
+kairo dots save ~/my-dots
 ```
-
-Existing unmanaged dotfiles are never overwritten without `--authorize-existing`, and every
-overwritten original is backed up.
-
-## Running the agent
-
-```sh
-kairo-agent --bind 0.0.0.0:9137 --auth-token <token>
-```
-
-The agent supervises managed services (definitions flagged `autostart` come up with it), exposes
-the terminal/file/process/GUI surfaces to clients, and records privileged actions in its audit log.
 
 ## Documentation
 
-Living engineering documentation — including the current implementation status, security review
-with open findings, and the actual test matrix — is in [engineering/](engineering/INDEX.md).
+Start at [`engineering/INDEX.md`](engineering/INDEX.md) for the active roadmap ([`MASTER_ROADMAP.md`](engineering/MASTER_ROADMAP.md)), architecture ([`ARCHITECTURE.md`](engineering/ARCHITECTURE.md)), security blockers ([`SECURITY_REVIEW.md`](engineering/SECURITY_REVIEW.md)), and transition report ([`KAIRO_TRANSITION.md`](KAIRO_TRANSITION.md)).

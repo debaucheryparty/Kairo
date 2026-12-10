@@ -1,0 +1,66 @@
+name: Rust Backend CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'apps/kairo-agent/**'
+      - 'apps/kairo-cli/**'
+      - 'proto/**'
+      - '.github/workflows/rust-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'apps/kairo-agent/**'
+      - 'apps/kairo-cli/**'
+      - 'proto/**'
+      - '.github/workflows/rust-ci.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: fmt, clippy, check & test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install protobuf compiler and headless X11 test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            xvfb \
+            xterm \
+            x11-utils \
+            x11-xserver-utils \
+            xfonts-base
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lint check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace compile check
+        run: cargo check --workspace
+
+      - name: Workspace unit and integration tests
+        run: cargo test --workspace --no-fail-fast
