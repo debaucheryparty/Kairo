@@ -1,0 +1,118 @@
+name: Android APK & Unit Tests CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - 'apps/kairo-android/**'
+      - '.github/workflows/android-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - 'apps/kairo-android/**'
+      - '.github/workflows/android-ci.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android-build:
+    name: Build Rust FFI + UniFFI Kotlin + Android Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              sudo apt-get update --fix-missing && \
+                sudo apt-get install -y --no-install-recommends protobuf-compiler && break
+              sleep 5
+            done
+          fi
+          protoc --version
+
+      - name: Configure preinstalled Android NDK
+        run: |
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
+          if [ ! -d "${NDK_PATH}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_VERSION="27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          fi
+          echo "Using Android NDK at ${NDK_PATH}"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Android JNI native libraries (arm64-v8a + x86_64)
+        run: |
+          mkdir -p apps/kairo-android/app/src/main/jniLibs
+          cargo ndk \
+            --platform 29 \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o apps/kairo-android/app/src/main/jniLibs \
+            build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
+          ls -lh apps/kairo-android/app/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so
+          ls -lh apps/kairo-android/app/src/main/jniLibs/x86_64/libkairo_client_ffi.so
+
+      - name: Generate Kotlin UniFFI bindings into app source
+        run: |
+          cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library apps/kairo-android/app/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so \
+            --language kotlin --out-dir apps/kairo-android/app/src/main/java --no-format
+          test -f apps/kairo-android/app/src/main/java/uniffi/kairo_client_ffi/kairo_client_ffi.kt
+
+      - name: Run Android JVM unit tests and assemble debug APK
+        working-directory: apps/kairo-android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Upload Kairo Mobile Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-mobile-debug-apk
+          path: apps/kairo-android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
