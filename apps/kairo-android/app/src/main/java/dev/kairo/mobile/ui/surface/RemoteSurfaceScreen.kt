@@ -86,6 +86,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.video.H264StreamDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -475,21 +477,37 @@ fun RemoteSurfaceScreen(
             val videoModifier = Modifier
                 .aspectRatio(aspect)
                 .pointerInput(trackpadMode, remoteWidth, remoteHeight) {
-                    if (trackpadMode) {
-                        handleTrackpadGestures(
-                            repo = repo,
-                            surfaceId = surfaceId,
-                            remoteWidth = remoteWidth,
-                            remoteHeight = remoteHeight,
-                            cursorState = trackpadCursor,
-                        )
-                    } else {
-                        handleDirectTouchGestures(
-                            repo = repo,
-                            surfaceId = surfaceId,
-                            remoteWidth = remoteWidth,
-                            remoteHeight = remoteHeight,
-                        )
+                    coroutineScope {
+                        val inputQueue = Channel<FfiSurfaceInput>(Channel.UNLIMITED)
+                        val senderJob = launch {
+                            for (input in inputQueue) {
+                                runCatching { repo.sendInput(input) }
+                            }
+                        }
+                        try {
+                            val enqueue: (FfiSurfaceInput) -> Unit = { input ->
+                                inputQueue.trySend(input)
+                            }
+                            if (trackpadMode) {
+                                handleTrackpadGestures(
+                                    enqueueInput = enqueue,
+                                    surfaceId = surfaceId,
+                                    remoteWidth = remoteWidth,
+                                    remoteHeight = remoteHeight,
+                                    cursorState = trackpadCursor,
+                                )
+                            } else {
+                                handleDirectTouchGestures(
+                                    enqueueInput = enqueue,
+                                    surfaceId = surfaceId,
+                                    remoteWidth = remoteWidth,
+                                    remoteHeight = remoteHeight,
+                                )
+                            }
+                        } finally {
+                            inputQueue.close()
+                            senderJob.cancel()
+                        }
                     }
                 }
 
@@ -555,7 +573,7 @@ fun RemoteSurfaceScreen(
  * and streamed as `touch_down` / `touch_move` / `touch_up`.
  */
 private suspend fun PointerInputScope.handleDirectTouchGestures(
-    repo: KairoRepository,
+    enqueueInput: (FfiSurfaceInput) -> Unit,
     surfaceId: String,
     remoteWidth: Int,
     remoteHeight: Int,
@@ -573,7 +591,7 @@ private suspend fun PointerInputScope.handleDirectTouchGestures(
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         var last = mapPoint(down.position)
-        repo.sendSurfaceEvent(surfaceId, EVENT_TOUCH_DOWN, x = last.first, y = last.second)
+        enqueueInput(surfaceInput(surfaceId, EVENT_TOUCH_DOWN, x = last.first, y = last.second))
         down.consume()
 
         var upSent = false
@@ -582,18 +600,18 @@ private suspend fun PointerInputScope.handleDirectTouchGestures(
             val change = event.changes.firstOrNull { it.id == down.id } ?: break
             if (!change.pressed) {
                 val point = mapPoint(change.position)
-                repo.sendSurfaceEvent(surfaceId, EVENT_TOUCH_UP, x = point.first, y = point.second)
+                enqueueInput(surfaceInput(surfaceId, EVENT_TOUCH_UP, x = point.first, y = point.second))
                 change.consume()
                 upSent = true
             } else if (change.positionChanged()) {
                 last = mapPoint(change.position)
-                repo.sendSurfaceEvent(surfaceId, EVENT_TOUCH_MOVE, x = last.first, y = last.second)
+                enqueueInput(surfaceInput(surfaceId, EVENT_TOUCH_MOVE, x = last.first, y = last.second))
                 change.consume()
             }
         }
         if (!upSent) {
             // Pointer was cancelled without an explicit up event.
-            repo.sendSurfaceEvent(surfaceId, EVENT_TOUCH_UP, x = last.first, y = last.second)
+            enqueueInput(surfaceInput(surfaceId, EVENT_TOUCH_UP, x = last.first, y = last.second))
         }
     }
 }
@@ -603,7 +621,7 @@ private suspend fun PointerInputScope.handleDirectTouchGestures(
  * remote cursor, a tap becomes a left click and two fingers emit `wheel` scrolling.
  */
 private suspend fun PointerInputScope.handleTrackpadGestures(
-    repo: KairoRepository,
+    enqueueInput: (FfiSurfaceInput) -> Unit,
     surfaceId: String,
     remoteWidth: Int,
     remoteHeight: Int,
@@ -647,19 +665,19 @@ private suspend fun PointerInputScope.handleTrackpadGestures(
                 scrollX += centroidDelta.x
                 while (scrollY <= -WHEEL_STEP_PX) {
                     scrollY += WHEEL_STEP_PX
-                    repo.sendSurfaceEvent(surfaceId, EVENT_WHEEL, deltaY = 1)
+                    enqueueInput(surfaceInput(surfaceId, EVENT_WHEEL, deltaY = 1))
                 }
                 while (scrollY >= WHEEL_STEP_PX) {
                     scrollY -= WHEEL_STEP_PX
-                    repo.sendSurfaceEvent(surfaceId, EVENT_WHEEL, deltaY = -1)
+                    enqueueInput(surfaceInput(surfaceId, EVENT_WHEEL, deltaY = -1))
                 }
                 while (scrollX <= -WHEEL_STEP_PX) {
                     scrollX += WHEEL_STEP_PX
-                    repo.sendSurfaceEvent(surfaceId, EVENT_WHEEL, deltaX = 1)
+                    enqueueInput(surfaceInput(surfaceId, EVENT_WHEEL, deltaX = 1))
                 }
                 while (scrollX >= WHEEL_STEP_PX) {
                     scrollX -= WHEEL_STEP_PX
-                    repo.sendSurfaceEvent(surfaceId, EVENT_WHEEL, deltaX = -1)
+                    enqueueInput(surfaceInput(surfaceId, EVENT_WHEEL, deltaX = -1))
                 }
                 travelled += centroidDelta.getDistance()
                 event.changes.forEach { it.consume() }
@@ -673,13 +691,15 @@ private suspend fun PointerInputScope.handleTrackpadGestures(
                     )
                     cursorState.value = cursor
                     travelled += step.getDistance()
-                    repo.sendSurfaceEvent(
-                        surfaceId,
-                        EVENT_MOUSE_MOVE,
-                        x = cursor.x.roundToInt(),
-                        y = cursor.y.roundToInt(),
-                        deltaX = step.x.roundToInt(),
-                        deltaY = step.y.roundToInt(),
+                    enqueueInput(
+                        surfaceInput(
+                            surfaceId,
+                            EVENT_MOUSE_MOVE,
+                            x = cursor.x.roundToInt(),
+                            y = cursor.y.roundToInt(),
+                            deltaX = step.x.roundToInt(),
+                            deltaY = step.y.roundToInt(),
+                        ),
                     )
                     change.consume()
                 }
@@ -690,8 +710,8 @@ private suspend fun PointerInputScope.handleTrackpadGestures(
             val point = currentCursor()
             val x = point.x.roundToInt()
             val y = point.y.roundToInt()
-            repo.sendSurfaceEvent(surfaceId, EVENT_MOUSE_DOWN, x = x, y = y, button = BUTTON_LEFT)
-            repo.sendSurfaceEvent(surfaceId, EVENT_MOUSE_UP, x = x, y = y, button = BUTTON_LEFT)
+            enqueueInput(surfaceInput(surfaceId, EVENT_MOUSE_DOWN, x = x, y = y, button = BUTTON_LEFT))
+            enqueueInput(surfaceInput(surfaceId, EVENT_MOUSE_UP, x = x, y = y, button = BUTTON_LEFT))
         }
     }
 }

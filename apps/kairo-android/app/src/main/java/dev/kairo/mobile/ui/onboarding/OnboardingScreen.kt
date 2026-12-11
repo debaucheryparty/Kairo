@@ -666,7 +666,7 @@ private fun DirectConnectTab(repo: KairoRepository, onConnected: () -> Unit) {
                     }
                 }
             }
-            TrustChoice.SYSTEM_ROOTS -> item {
+            TrustChoice.SYSTEM -> item {
                 Text(
                     "The agent certificate must chain to the Android system trust store.",
                     style = MaterialTheme.typography.bodySmall,
@@ -1355,14 +1355,16 @@ private fun parseAddress(address: String, portText: String, insecure: Boolean): 
         val port = if (uri.port > 0) uri.port else if (endpointScheme == "wss") 443 else 80
         val path = uri.rawPath.orEmpty()
         val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-        val endpoint = "$endpointScheme://$host:$port$path$query"
+        val effectiveScheme = if (insecure) "ws" else endpointScheme
+        val endpoint = "$effectiveScheme://$host:$port$path$query"
         return AddressParts(endpoint = endpoint, host = host, port = port)
     }
 
     val host = trimmed
     val port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
     val scheme = if (insecure) "ws" else "wss"
-    return AddressParts(endpoint = "$scheme://$host:$port", host = host, port = port)
+    val endpointHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    return AddressParts(endpoint = "$scheme://$endpointHost:$port", host = host, port = port)
 }
 
 private fun normalizeSha256(raw: String): String {
