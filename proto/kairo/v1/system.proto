@@ -119,3 +119,73 @@ message RemovePackagesResponse {
   repeated string removed_packages = 3;
   repeated string failed_packages = 4;
 }
+
+message CoreStatusRequest {}
+
+message CoreStatusResponse {
+  bool userspace_initialized = 1;
+  string managed_root = 2;
+  uint32 managed_packages_count = 3;
+  uint32 managed_services_count = 4;
+  uint32 audit_events_count = 5;
+  string config_applied_version = 6;
+}
+
+message CoreConfigRequest {
+  string document_json = 1;
+}
+
+message CoreConfigResponse {
+  bool success = 1;
+  string report_json = 2;
+  string message = 3;
+}
+
+message CoreManagedPackagesRequest {}
+
+message CoreManagedPackagesResponse {
+  string packages_json = 1;
+}
+
+message CoreManagedServicesRequest {}
+
+message CoreManagedServicesResponse {
+  string services_json = 1;
+}
+
+message CoreManagedServiceActionRequest {
+  string service_name = 1;
+  ServiceAction action = 2;
+}
+
+message CoreManagedServiceActionResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message CoreAuditListRequest {
+  uint32 limit = 1;
+}
+
+message CoreAuditListResponse {
+  string events_json = 1;
+}
+
+message AuthIssueTokenRequest {
+  string label = 1;
+  uint64 ttl_seconds = 2;
+}
+
+message AuthIssueTokenResponse {
+  string token = 1;
+  string token_id = 2;
+  int64 expires_at_unix = 3;
+}
+
+message AuthRevokeTokenRequest {
+  string token_id = 1;
+}
+
+message AuthRevokeTokenResponse {
+  bool revoked = 1;
+}

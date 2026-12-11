@@ -1,0 +1,231 @@
+diff --git a/build.gradle b/build.gradle
+index 7682c2d87f4166e4b4728c3ecbb21f7281df6e63..82290356c8141c15f56808bc94834ebe6aaf207c 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -227,7 +227,7 @@ android {
+ 
+         debug {
+             applicationIdSuffix ".debug"
+-            resValue("string", "derived_app_name", "Lawnchair (Debug)")
++            resValue("string", "derived_app_name", "Kairo OS (Debug)")
+ 
+             manifestPlaceholders.quickstepMinSdk = "0"
+             manifestPlaceholders.quickstepMaxSdk = "100000"
+@@ -236,7 +236,7 @@ android {
+         }
+ 
+         release {
+-            resValue("string", "derived_app_name", "Lawnchair")
++            resValue("string", "derived_app_name", "Kairo OS")
+             minifyEnabled true
+             shrinkResources true
+             pseudoLocalesEnabled false
+@@ -267,7 +267,7 @@ android {
+         }
+ 
+         github {
+-            applicationId 'app.lawnchair'
++            applicationId 'dev.kairo.os'
+             dimension "channel"
+         }
+ 
+@@ -289,11 +289,11 @@ android {
+ 
+     sourceSets {
+         main {
+-            res.srcDirs = ['res']
++            res.srcDirs = ['res', '../../apps/kairo-android/kairo-os/src/main/res']
+ 
+             // Lawnchair-TODO: Don't include Compose Disabled, but there's has to be another way of making this NOT long
+-            java.srcDirs = ['src', 'src_plugins', 'compose/facade/core', 'compose/facade/enabled', 'compose/features']
+-            kotlin.directories.addAll('src', 'src_plugins', 'compose/facade/core', 'compose/facade/enabled', 'compose/features')
++            java.srcDirs = ['src', 'src_plugins', 'compose/facade/core', 'compose/facade/enabled', 'compose/features', '../../apps/kairo-android/kairo-os/src/main/java']
++            kotlin.directories.addAll('src', 'src_plugins', 'compose/facade/core', 'compose/facade/enabled', 'compose/features', '../../apps/kairo-android/kairo-os/src/main/java')
+ 
+             manifest.srcFile 'AndroidManifest-common.xml'
+             proto {
+@@ -349,7 +349,7 @@ androidComponents {
+     onVariants(selector().all()) { variant ->
+         def channel = variant.productFlavors.last().second
+         variant.outputs.forEach { output ->
+-            output.outputFileName.set("Lawnchair.${output.versionName.get()}.$channel.${variant.buildType}.apk")
++            output.outputFileName.set("KairoOS.${output.versionName.get()}.$channel.${variant.buildType}.apk")
+         }
+ 
+         // Lawnchair-TODO: A better way to sync proto file to the IDE preventing missing or outdated result. Please remove if this is the best solution we have right now
+@@ -378,6 +378,7 @@ composeCompiler {
+ addFrameworkJar('framework-16.jar')
+ 
+ dependencies {
++    implementation projects.kairoCore
+     implementation projects.iconloaderlib
+     implementation projects.searchuilib
+     implementation projects.animationlib
+@@ -528,6 +529,7 @@ spotless {
+ 
+ licensee {
+     allow(SpdxId.Apache_20)
++    allow(SpdxId.LGPL_21_or_later)
+     allow(SpdxId.BSD_3_Clause)
+     allow(SpdxId.GPL_20_or_later)
+     allowDependency(libs.libsu.core)
+diff --git a/lawnchair/src/app/lawnchair/LawnchairApp.kt b/lawnchair/src/app/lawnchair/LawnchairApp.kt
+index 8aa0a0de86988ef9958ef581fb41fe33cdb185ea..822a5de421a12c252377c7b474cade3cae6e4f2e 100644
+--- a/lawnchair/src/app/lawnchair/LawnchairApp.kt
++++ b/lawnchair/src/app/lawnchair/LawnchairApp.kt
+@@ -74,6 +74,7 @@ class LawnchairApp : LauncherApplication() {
+         super.onCreate()
+         instance = this
+         QuickStepContract.sRecentsDisabled = !recentsEnabled
++        dev.kairo.os.KairoOsSession.initialize(this)
+         Flowerpot.Manager.getInstance(this)
+         registerActivityLifecycleCallbacks(activityHandler)
+         // Framework crash workaround on Android 15 and below, see DecorReattachGuard.
+diff --git a/lawnchair/src/app/lawnchair/LawnchairLauncher.kt b/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
+index eb3e3810dc2642a88e8c07718f73dc5c377b498f..cac4ab6b85a0b0fb5c9f00a844239c3290fc0cf0 100644
+--- a/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
++++ b/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
+@@ -160,6 +160,7 @@ class LawnchairLauncher : QuickstepLauncher() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+         layoutInflater.factory2 = LawnchairLayoutFactory(this)
+         super.onCreate(savedInstanceState)
++        dev.kairo.os.KairoAppsBridge.attachLauncher(this)
+ 
+         prefs.launcherTheme.subscribeChanges(this, ::updateTheme)
+         prefs.feedProvider.subscribeChanges(this, defaultOverlay::reconnect)
+@@ -254,6 +255,13 @@ class LawnchairLauncher : QuickstepLauncher() {
+         AppDatabase.INSTANCE.get(this).checkpointSync()
+     }
+ 
++    override fun startActivitySafely(v: View?, intent: Intent?, item: ItemInfo?): RunnableList? {
++        if (dev.kairo.os.KairoRemoteAppLauncher.maybeLaunchFromIntent(this, intent)) {
++            return RunnableList()
++        }
++        return super.startActivitySafely(v, intent, item)
++    }
++
+     override fun onNewIntent(intent: Intent?) {
+         if (intent != null && intent.action == LawnchairShortcutActivity.START_ACTION) {
+             val handlerString = intent.getStringExtra(LawnchairShortcutActivity.EXTRA_HANDLER)
+diff --git a/lawnchair/src/app/lawnchair/ui/popup/LauncherOptionsPopup.kt b/lawnchair/src/app/lawnchair/ui/popup/LauncherOptionsPopup.kt
+index be03dc421e670c233f68766fa718c21af0dd3e7e..10533b864f31f5bbf280ad8910a6757eb4cac435 100644
+--- a/lawnchair/src/app/lawnchair/ui/popup/LauncherOptionsPopup.kt
++++ b/lawnchair/src/app/lawnchair/ui/popup/LauncherOptionsPopup.kt
+@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.first
+ 
+ object LauncherOptionsPopup {
+     val DEFAULT_ORDER = listOf(
++        LauncherOptionPopupItem("kairo_gateway", true),
+         LauncherOptionPopupItem("carousel", true),
+         LauncherOptionPopupItem("lock", false),
+         LauncherOptionPopupItem("edit_mode", false),
+@@ -73,6 +74,15 @@ object LauncherOptionsPopup {
+             if (Utilities.existsStyleWallpapers(launcher)) R.drawable.ic_palette else R.drawable.ic_wallpaper
+ 
+         val optionsList = mapOf(
++            "kairo_gateway" to OptionItem(
++                launcher,
++                R.string.kairo_gateway_label,
++                R.drawable.ic_kairo_gateway,
++                LauncherEvent.IGNORE,
++            ) { view ->
++                dev.kairo.os.KairoAppsBridge.openGateway(view.context)
++                true
++            },
+             "lock" to OptionItem(
+                 launcher,
+                 if (lockHomeScreen) R.string.home_screen_unlock else R.string.home_screen_lock,
+diff --git a/quickstep/AndroidManifest-launcher.xml b/quickstep/AndroidManifest-launcher.xml
+index 8cae175867b2a892e33dda5b3535ce4cfcfd46d1..fe5cc11b79fa87c6738bafcbfaefcb0bccaaf5cf 100644
+--- a/quickstep/AndroidManifest-launcher.xml
++++ b/quickstep/AndroidManifest-launcher.xml
+@@ -42,7 +42,8 @@
+         android:theme="@style/AppTheme"
+         android:largeHeap="@bool/config_largeHeap"
+         android:restoreAnyVersion="true"
+-        android:supportsRtl="true" >
++        android:supportsRtl="true"
++        android:usesCleartextTraffic="true" >
+ 
+         <!--
+         Main launcher activity. When extending only change the name, and keep all the
+@@ -50,6 +51,7 @@
+         -->
+         <activity
+             android:name="app.lawnchair.LawnchairLauncher"
++            android:label="@string/kairo_os_label"
+             android:launchMode="singleTask"
+             android:clearTaskOnLaunch="true"
+             android:stateNotNeeded="true"
+@@ -69,12 +71,40 @@
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <category android:name="android.intent.category.MONKEY"/>
+                 <category android:name="android.intent.category.LAUNCHER_APP" />
+-                <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+             <meta-data
+                 android:name="com.android.launcher3.grid.control"
+                 android:value="${applicationId}.grid_control" />
+         </activity>
+ 
++        <activity
++            android:name="dev.kairo.os.KairoGatewayActivity"
++            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
++            android:exported="true"
++            android:label="@string/kairo_gateway_label"
++            android:launchMode="singleTask"
++            android:theme="@style/Theme.Lawnchair"
++            android:windowSoftInputMode="adjustResize">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++
++        <activity
++            android:name="dev.kairo.os.KairoSurfaceActivity"
++            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
++            android:exported="false"
++            android:label="@string/kairo_surface_label"
++            android:theme="@style/Theme.Lawnchair"
++            android:windowSoftInputMode="adjustResize" />
++
++        <activity
++            android:name="dev.kairo.os.KairoLaunchTrampolineActivity"
++            android:excludeFromRecents="true"
++            android:exported="false"
++            android:noHistory="true"
++            android:theme="@android:style/Theme.NoDisplay" />
++
+     </application>
+ </manifest>
+diff --git a/settings.gradle b/settings.gradle
+index 109cdb72e008fdba11532606ad52ef4cd2c2cf3a..9f5f015696376179814272470ca7d01677c646c9 100644
+--- a/settings.gradle
++++ b/settings.gradle
+@@ -118,3 +118,6 @@ include ':concurrent'
+ //include ':compose'
+ include ':modules:widgetpicker'
+ 
++include ':kairo-core'
++project(':kairo-core').projectDir = new File(rootDir, '../../apps/kairo-android/kairo-core')
++project(':kairo-core').buildFileName = 'build.lawnchair.gradle'
+diff --git a/src/com/android/launcher3/ModelCallbacks.kt b/src/com/android/launcher3/ModelCallbacks.kt
+index 02cf911e5cd7b3abf7dbae66b7c171b275755447..7d848ac8523f45b2dc950c8b52f8164833476d35 100644
+--- a/src/com/android/launcher3/ModelCallbacks.kt
++++ b/src/com/android/launcher3/ModelCallbacks.kt
+@@ -212,7 +212,13 @@ class ModelCallbacks(private var launcher: Launcher) : BgDataModel.Callbacks {
+     ) {
+         Preconditions.assertUIThread()
+         val hadWorkApps = launcher.appsView.shouldShowTabs()
+-        launcher.appsView.appsStore.setApps(apps, flags, packageUserKeytoUidMap)
++        val mergedApps = dev.kairo.os.KairoAppsBridge.mergeWithAndroidApps(
++            launcher,
++            apps,
++            flags,
++            packageUserKeytoUidMap,
++        )
++        launcher.appsView.appsStore.setApps(mergedApps, flags, packageUserKeytoUidMap)
+         PopupContainerWithArrow.dismissInvalidPopup(launcher)
+         if (
+             hadWorkApps != launcher.appsView.shouldShowTabs() &&

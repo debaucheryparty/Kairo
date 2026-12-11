@@ -30,6 +30,9 @@ clap = { workspace = true }
 notify = { workspace = true }
 uuid = { workspace = true }
 tokio-tungstenite = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pki-types = "1"
 futures-util = { workspace = true }
 bytes = { workspace = true }
 prost = { workspace = true }

@@ -68,6 +68,33 @@ impl FilesystemHandler {
         let clean_relative = requested.trim_start_matches(['/', '\\']);
         let full = self.root.join(clean_relative);
 
+        if !self.root.exists() {
+            fs::create_dir_all(&self.root)?;
+        }
+        let canonical_root = fs::canonicalize(&self.root)?;
+        let mut cursor = full.clone();
+        loop {
+            match fs::canonicalize(&cursor) {
+                Ok(real) => {
+                    if real != canonical_root && !real.starts_with(&canonical_root) {
+                        return Err(FsError::PathTraversal(requested.to_string()));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Ok(meta) = fs::symlink_metadata(&cursor)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(FsError::PathTraversal(requested.to_string()));
+                    }
+                    if !cursor.pop() {
+                        return Err(FsError::PathTraversal(requested.to_string()));
+                    }
+                }
+                Err(e) => return Err(FsError::Io(e.to_string())),
+            }
+        }
+
         Ok(full)
     }
 
@@ -76,9 +103,9 @@ impl FilesystemHandler {
         &self.root
     }
 
-    pub fn watch_path(
-        &self,
-        requested: &str,
+    pub fn watch_resolved(
+        base_root: PathBuf,
+        full_path: &Path,
         recursive: bool,
     ) -> Result<
         (
@@ -87,13 +114,11 @@ impl FilesystemHandler {
         ),
         FsError,
     > {
-        let full_path = self.sanitize_path(requested)?;
         if !full_path.exists() {
-            return Err(FsError::NotFound(requested.to_string()));
+            return Err(FsError::NotFound(full_path.to_string_lossy().to_string()));
         }
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let root = self.root.clone();
 
         let mut watcher =
             notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
@@ -111,12 +136,12 @@ impl FilesystemHandler {
 
                     for path in event.paths {
                         let relative = path
-                            .strip_prefix(&root)
+                            .strip_prefix(&base_root)
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|_| path.to_string_lossy().to_string());
 
                         let normalized = relative.replace('\\', "/");
-                        if normalized.contains(".tmp.") {
+                        if normalized.contains(".tmp.") || normalized.contains(".tmp-") {
                             continue;
                         }
 
@@ -134,9 +159,24 @@ impl FilesystemHandler {
             notify::RecursiveMode::NonRecursive
         };
 
-        watcher.watch(&full_path, mode)?;
+        watcher.watch(full_path, mode)?;
 
         Ok((watcher, rx))
+    }
+
+    pub fn watch_path(
+        &self,
+        requested: &str,
+        recursive: bool,
+    ) -> Result<
+        (
+            RecommendedWatcher,
+            tokio::sync::mpsc::UnboundedReceiver<FileEvent>,
+        ),
+        FsError,
+    > {
+        let full_path = self.sanitize_path(requested)?;
+        Self::watch_resolved(self.root.clone(), &full_path, recursive)
     }
 
     pub fn list_directory(&self, path: &str) -> Result<ListDirectoryResponse, FsError> {
@@ -339,6 +379,19 @@ mod tests {
 
         let err = fs_handler.list_directory("../etc").unwrap_err();
         assert_eq!(err, FsError::PathTraversal("../etc".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_escape_rejected() {
+        let temp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"topsecret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("escape")).unwrap();
+
+        let fs_handler = FilesystemHandler::new(temp.path());
+        let err = fs_handler.read_file("escape/secret.txt", 0, 0).unwrap_err();
+        assert!(matches!(err, FsError::PathTraversal(_)));
     }
 
     #[tokio::test]

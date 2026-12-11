@@ -1,0 +1,88 @@
+name: Android NDK & UniFFI Check
+
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - '.github/workflows/android-ndk-check.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - '.github/workflows/android-ndk-check.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ndk-uniffi-smoke:
+    name: Build kairo-client-ffi for Android arm64 + Generate Kotlin UniFFI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              sudo apt-get update --fix-missing && \
+                sudo apt-get install -y --no-install-recommends protobuf-compiler && break
+              sleep 5
+            done
+          fi
+          protoc --version
+
+      - name: Configure preinstalled Android NDK
+        run: |
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
+          if [ ! -d "${NDK_PATH}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_VERSION="27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          fi
+          echo "Using Android NDK at ${NDK_PATH}"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cross-compile kairo-client-ffi for arm64-v8a
+        run: |
+          cargo ndk --platform 29 -t arm64-v8a build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
+
+      - name: Generate Kotlin UniFFI bindings from compiled .so
+        run: |
+          mkdir -p /tmp/kairo-uniffi-kt
+          cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/aarch64-linux-android/release/libkairo_client_ffi.so \
+            --language kotlin --out-dir /tmp/kairo-uniffi-kt
+          find /tmp/kairo-uniffi-kt -name '*.kt' -print
+          test -n "$(find /tmp/kairo-uniffi-kt -name '*.kt')"

@@ -105,6 +105,7 @@ async fn test_security_audit_path_traversal_rejection() {
     for (idx, path) in traversal_paths.iter().enumerate() {
         let req = ListDirectoryRequest {
             path: (*path).to_string(),
+            ..Default::default()
         };
         let mut payload = Vec::new();
         req.encode(&mut payload).expect("encode list req");

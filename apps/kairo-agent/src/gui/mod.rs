@@ -1,9 +1,18 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
+use crate::config::GuiBackendPreference;
+
+pub mod encoder;
+pub mod wayland;
 pub mod x11;
+
+use wayland::WaylandBackend;
+use x11::X11Backend;
 
 #[derive(Debug, Error)]
 pub enum GuiError {
@@ -21,6 +30,23 @@ pub enum GuiError {
 
     #[error("backend error: {0}")]
     BackendError(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCodec {
+    RawRgba,
+    H264,
+}
+
+impl StreamCodec {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RawRgba => "raw_rgba",
+            Self::H264 => "h264",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,20 +134,56 @@ pub struct SurfaceDamageFrame {
     pub data: Vec<u8>,
     pub timestamp_us: u64,
     pub is_full_frame: bool,
+    pub is_keyframe: bool,
+    pub fps_hint: u32,
 }
 
 #[derive(Debug, Clone)]
 pub enum GuiInputEvent {
-    MouseMove { x: i32, y: i32 },
-    MouseDown { button: u32, x: i32, y: i32 },
-    MouseUp { button: u32, x: i32, y: i32 },
-    KeyDown { key: String, code: String },
-    KeyUp { key: String, code: String },
-    Wheel { delta_x: i32, delta_y: i32 },
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseDown {
+        button: u32,
+        x: i32,
+        y: i32,
+    },
+    MouseUp {
+        button: u32,
+        x: i32,
+        y: i32,
+    },
+    KeyDown {
+        key: String,
+        code: String,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+    },
+    Wheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
+    TextInput {
+        text: String,
+    },
+    Touch {
+        pointer_id: u32,
+        action: String,
+        x: i32,
+        y: i32,
+    },
 }
 
 #[async_trait]
 pub trait RemoteGuiBackend: Send + Sync {
+    /// Human-readable backend identifier surfaced in `RemoteSurface.backend`
+    fn backend_name(&self) -> &'static str {
+        "x11-composite-damage"
+    }
+
     /// Launch or connect the GUI backend display server
     async fn start(&self) -> Result<(), GuiError>;
 
@@ -144,10 +206,35 @@ pub trait RemoteGuiBackend: Send + Sync {
         height: u32,
     ) -> Result<(), GuiError>;
 
+    /// Configure surface geometry along with mobile display DPI & orientation hints
+    async fn configure_surface_display(
+        &self,
+        surface_id: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        _scale_dpi: u32,
+        _orientation: &str,
+    ) -> Result<(), GuiError> {
+        self.configure_surface(surface_id, x, y, width, height)
+            .await
+    }
+
+    /// Update negotiated video codec (`raw_rgba` or `h264`)
+    async fn set_stream_codec(&self, _codec: StreamCodec) -> Result<(), GuiError> {
+        Ok(())
+    }
+
+    /// Update global display DPI & orientation hints
+    async fn set_dpi_scale(&self, _dpi: u32, _orientation: &str) -> Result<(), GuiError> {
+        Ok(())
+    }
+
     /// Request focus for a remote surface
     async fn focus_surface(&self, surface_id: &str) -> Result<(), GuiError>;
 
-    /// Forward mouse / keyboard input to the surface
+    /// Forward mouse / keyboard / touch / IME input to the surface
     async fn send_input(&self, surface_id: &str, event: GuiInputEvent) -> Result<(), GuiError>;
 
     /// Close / destroy a remote surface
@@ -162,9 +249,87 @@ pub trait RemoteGuiBackend: Send + Sync {
     /// Refresh and resend full frames for a specific surface or all surfaces
     async fn refresh_surface(&self, surface_id: Option<&str>) -> Result<(), GuiError>;
 
+    /// Request immediate IDR keyframe recovery for a specific surface or all surfaces
+    async fn request_keyframe(&self, surface_id: Option<&str>) -> Result<(), GuiError> {
+        self.refresh_surface(surface_id).await
+    }
+
     /// Subscribe to damage frame updates
     fn subscribe_frames(&self) -> broadcast::Receiver<SurfaceDamageFrame>;
 
     /// Subscribe to surface lifecycle events
     fn subscribe_lifecycle(&self) -> broadcast::Receiver<SurfaceLifecycleNotification>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedBackendKind {
+    X11,
+    Wayland,
+}
+
+#[must_use]
+pub fn resolve_backend_kind(
+    pref: GuiBackendPreference,
+    has_xvfb: bool,
+    has_wayland_compositor: bool,
+) -> SelectedBackendKind {
+    match pref {
+        GuiBackendPreference::X11 => SelectedBackendKind::X11,
+        GuiBackendPreference::Wayland => SelectedBackendKind::Wayland,
+        GuiBackendPreference::Auto => {
+            if has_xvfb {
+                SelectedBackendKind::X11
+            } else if has_wayland_compositor {
+                SelectedBackendKind::Wayland
+            } else {
+                SelectedBackendKind::X11
+            }
+        }
+    }
+}
+
+fn path_has_binary(bin: &str) -> bool {
+    let Ok(path_var) = std::env::var("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+#[must_use]
+pub fn select_gui_backend(pref: GuiBackendPreference) -> Arc<dyn RemoteGuiBackend> {
+    let has_xvfb = path_has_binary("Xvfb");
+    let has_wayland = path_has_binary("sway") || path_has_binary("cage");
+    match resolve_backend_kind(pref, has_xvfb, has_wayland) {
+        SelectedBackendKind::X11 => Arc::new(X11Backend::new(None)),
+        SelectedBackendKind::Wayland => Arc::new(WaylandBackend::new(None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_prefers_x11_when_xvfb_available_and_falls_back_to_wayland() {
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, true, true),
+            SelectedBackendKind::X11
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, false, true),
+            SelectedBackendKind::Wayland
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, false, false),
+            SelectedBackendKind::X11
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Wayland, true, false),
+            SelectedBackendKind::Wayland
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::X11, false, true),
+            SelectedBackendKind::X11
+        );
+    }
 }

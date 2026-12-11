@@ -6,12 +6,14 @@ pub mod package;
 pub mod selector;
 pub mod service;
 pub mod traits;
+pub mod windows;
 
 pub use capability::PlatformCapabilities;
 pub use common::{CommandRunner, MockCommandRunner, RealCommandRunner};
 pub use error::BridgeError;
 pub use selector::select_adapter;
 pub use traits::{PackageOps, PlatformAdapter, ProcessOps, ServiceOps};
+pub use windows::{WindowsPlatformAdapter, WindowsScmServiceManager, WingetPackageManager};
 
 use kairo_protocol::v1::SystemProfile;
 use std::sync::Arc;

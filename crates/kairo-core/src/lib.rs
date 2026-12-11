@@ -25,7 +25,7 @@ pub use dots::{
 };
 pub use env::EnvironmentApi;
 pub use error::CoreError;
-pub use fs::{FileMetadata, FilesystemApi};
+pub use fs::{EntryKind, FileMetadata, FilesystemApi, FsScope, ScopedFileEntry};
 pub use package::{ArtifactKind, PackageApi, PackageManifest};
 pub use process::ProcessApi;
 pub use runtime::{

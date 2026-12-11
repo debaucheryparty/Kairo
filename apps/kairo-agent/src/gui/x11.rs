@@ -1,21 +1,26 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::composite::{self, Redirect};
 use x11rb::protocol::damage::{self, ReportLevel};
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::xtest;
+use x11rb::wrapper::ConnectionExt as _;
 
+use super::encoder::{H264StreamEncoder, is_ffmpeg_x264_available};
 use super::{
-    ApplicationProcess, GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface,
+    ApplicationProcess, GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, StreamCodec,
     SurfaceDamageFrame, SurfaceLifecycleNotification, SurfaceLifecycleState,
 };
+
+const DEFAULT_FPS_HINT: u32 = 30;
+const SHIFT_KEYSYM: u32 = 0xFFE1;
 
 enum X11Command {
     Configure {
@@ -24,6 +29,8 @@ enum X11Command {
         y: i32,
         width: u32,
         height: u32,
+        scale_dpi: u32,
+        orientation: String,
     },
     Focus {
         surface_id: String,
@@ -37,6 +44,12 @@ enum X11Command {
     },
     Refresh {
         surface_id: Option<String>,
+        force_keyframe: bool,
+    },
+    SetCodec(StreamCodec),
+    SetDpiScale {
+        dpi: u32,
+        orientation: String,
     },
     ProcessExited {
         pid: u32,
@@ -46,7 +59,6 @@ enum X11Command {
 #[derive(Clone, Debug)]
 struct X11TrackedWindow {
     surface_id: String,
-    #[allow(dead_code)]
     xid: u32,
     damage_id: u32,
     app_id: String,
@@ -72,8 +84,56 @@ fn bgra_to_rgba_inplace(buf: &mut [u8]) {
     }
 }
 
+fn codec_to_u8(codec: StreamCodec) -> u8 {
+    match codec {
+        StreamCodec::RawRgba => 0,
+        StreamCodec::H264 => 1,
+    }
+}
+
+fn u8_to_codec(val: u8) -> StreamCodec {
+    match val {
+        1 => StreamCodec::H264,
+        _ => StreamCodec::RawRgba,
+    }
+}
+
+fn apply_xrdb_dpi_blocking(display: &str, dpi: u32) {
+    let dpi = dpi.clamp(72, 480);
+    let xrdb_res = format!(
+        "Xft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\nXft.rgba: rgb\nXft.dpi: {dpi}\n"
+    );
+    if let Ok(mut child) = std::process::Command::new("xrdb")
+        .arg("-merge")
+        .env("DISPLAY", display)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(xrdb_res.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn try_resize_virtual_screen(display: &str, width: u32, height: u32) {
+    let w = width.clamp(320, 3840);
+    let h = height.clamp(240, 2160);
+    let mode_arg = format!("{w}x{h}");
+    let _ = std::process::Command::new("xrandr")
+        .args(["--fb", &mode_arg])
+        .env("DISPLAY", display)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 struct KeycodeMapper {
     min_keycode: u8,
+    max_keycode: u8,
     keysyms_per_keycode: usize,
     keysyms: Vec<u32>,
 }
@@ -82,7 +142,8 @@ impl KeycodeMapper {
     fn new(conn: &impl Connection) -> Result<Self, GuiError> {
         let setup = conn.setup();
         let min_keycode = setup.min_keycode;
-        let count = setup.max_keycode.saturating_sub(min_keycode) + 1;
+        let max_keycode = setup.max_keycode;
+        let count = max_keycode.saturating_sub(min_keycode) + 1;
         let mapping = get_keyboard_mapping(conn, min_keycode, count)
             .map_err(|e| GuiError::ProtocolError(e.to_string()))?
             .reply()
@@ -90,9 +151,23 @@ impl KeycodeMapper {
 
         Ok(Self {
             min_keycode,
+            max_keycode,
             keysyms_per_keycode: mapping.keysyms_per_keycode as usize,
             keysyms: mapping.keysyms,
         })
+    }
+
+    fn char_to_keysym(c: char) -> u32 {
+        match c {
+            '\n' | '\r' => 0xFF0D,
+            '\t' => 0xFF09,
+            '\x08' => 0xFF08,
+            '\x1b' => 0xFF1B,
+            ' ' => 0x0020,
+            c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => c as u32,
+            c if (c as u32) >= 0xA0 && (c as u32) <= 0xFF => c as u32,
+            c => 0x0100_0000 | (c as u32),
+        }
     }
 
     fn web_key_to_keysym(&self, key: &str, _code: &str) -> u32 {
@@ -111,7 +186,7 @@ impl KeycodeMapper {
             "PageUp" => 0xFF55,
             "PageDown" => 0xFF56,
             "Control" => 0xFFE3,
-            "Shift" => 0xFFE1,
+            "Shift" => SHIFT_KEYSYM,
             "Alt" => 0xFFE9,
             "Meta" => 0xFFEB,
             "Insert" => 0xFF63,
@@ -128,30 +203,92 @@ impl KeycodeMapper {
             "F11" => 0xFFC8,
             "F12" => 0xFFC9,
             " " => 0x0020,
-            s if s.len() == 1 => {
+            s if s.chars().count() == 1 => {
                 let c = s.chars().next().unwrap_or(' ');
-                c as u32
+                Self::char_to_keysym(c)
             }
             _ => 0,
         }
     }
 
-    fn keysym_to_keycode(&self, keysym: u32) -> Option<u8> {
+    fn lookup_keycode(&self, keysym: u32) -> Option<(u8, bool)> {
         if keysym == 0 || self.keysyms_per_keycode == 0 {
             return None;
         }
+        // Prefer exact unshifted match at column 0 first.
+        for (idx, chunk) in self.keysyms.chunks(self.keysyms_per_keycode).enumerate() {
+            if chunk.first() == Some(&keysym) {
+                return Some((self.min_keycode + idx as u8, false));
+            }
+        }
+        // Fallback to shifted match at column 1.
+        for (idx, chunk) in self.keysyms.chunks(self.keysyms_per_keycode).enumerate() {
+            if chunk.get(1) == Some(&keysym) {
+                return Some((self.min_keycode + idx as u8, true));
+            }
+        }
+        // Fallback to any remaining keysym column.
         for (idx, chunk) in self.keysyms.chunks(self.keysyms_per_keycode).enumerate() {
             if chunk.iter().any(|&s| s == keysym) {
-                return Some(self.min_keycode + idx as u8);
+                return Some((self.min_keycode + idx as u8, false));
             }
         }
         None
+    }
+
+    fn resolve_or_remap_keycode(
+        &mut self,
+        conn: &impl Connection,
+        keysym: u32,
+    ) -> Option<(u8, bool)> {
+        if let Some(found) = self.lookup_keycode(keysym) {
+            return Some(found);
+        }
+        if keysym == 0 || self.keysyms_per_keycode == 0 {
+            return None;
+        }
+
+        // Remap highest spare keycode transiently for arbitrary Unicode/IME keysyms.
+        let scratch_kc = self.max_keycode;
+        if change_keyboard_mapping(conn, 1, scratch_kc, 1, &[keysym]).is_ok() {
+            let _ = conn.sync();
+            let idx =
+                (scratch_kc.saturating_sub(self.min_keycode)) as usize * self.keysyms_per_keycode;
+            if idx < self.keysyms.len() {
+                self.keysyms[idx] = keysym;
+            }
+            return Some((scratch_kc, false));
+        }
+        None
+    }
+
+    fn inject_keysym_tap(&mut self, conn: &impl Connection, root: u32, keysym: u32) {
+        let Some((keycode, needs_shift)) = self.resolve_or_remap_keycode(conn, keysym) else {
+            return;
+        };
+        let shift_kc = if needs_shift {
+            self.lookup_keycode(SHIFT_KEYSYM).map(|(kc, _)| kc)
+        } else {
+            None
+        };
+
+        if let Some(skc) = shift_kc {
+            let _ = xtest::fake_input(conn, 2, skc, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        }
+        let _ = xtest::fake_input(conn, 2, keycode, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        let _ = xtest::fake_input(conn, 3, keycode, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        if let Some(skc) = shift_kc {
+            let _ = xtest::fake_input(conn, 3, skc, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        }
     }
 }
 
 pub struct X11Backend {
     display: String,
     running: Arc<AtomicBool>,
+    stream_codec: Arc<AtomicU8>,
+    dpi_scale: Arc<AtomicU32>,
+    orientation: Arc<RwLock<String>>,
     cmd_tx: mpsc::Sender<X11Command>,
     cmd_rx: Arc<Mutex<Option<mpsc::Receiver<X11Command>>>>,
     frame_tx: broadcast::Sender<SurfaceDamageFrame>,
@@ -165,10 +302,15 @@ pub struct X11Backend {
 impl X11Backend {
     #[must_use]
     pub fn new(display: Option<String>) -> Self {
+        Self::with_codec(display, StreamCodec::RawRgba)
+    }
+
+    #[must_use]
+    pub fn with_codec(display: Option<String>, codec: StreamCodec) -> Self {
         let display_str = Self::find_available_display(display.as_deref());
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<X11Command>(256);
-        let (frame_tx, _) = broadcast::channel::<SurfaceDamageFrame>(32);
+        let (frame_tx, _) = broadcast::channel::<SurfaceDamageFrame>(64);
         let (lifecycle_tx, _) = broadcast::channel::<SurfaceLifecycleNotification>(128);
         let running = Arc::new(AtomicBool::new(false));
         let surfaces = Arc::new(RwLock::new(HashMap::new()));
@@ -178,6 +320,9 @@ impl X11Backend {
         Self {
             display: display_str,
             running,
+            stream_codec: Arc::new(AtomicU8::new(codec_to_u8(codec))),
+            dpi_scale: Arc::new(AtomicU32::new(96)),
+            orientation: Arc::new(RwLock::new("landscape".to_string())),
             cmd_tx,
             cmd_rx: Arc::new(Mutex::new(Some(cmd_rx))),
             frame_tx,
@@ -187,6 +332,11 @@ impl X11Backend {
             processes,
             xvfb_child: Arc::new(RwLock::new(None)),
         }
+    }
+
+    #[must_use]
+    pub fn current_codec(&self) -> StreamCodec {
+        u8_to_codec(self.stream_codec.load(Ordering::Relaxed))
     }
 
     fn find_available_display(preferred: Option<&str>) -> String {
@@ -205,7 +355,6 @@ impl X11Backend {
         }
 
         // Never inherit host DISPLAY (:0). Kairo must always run in an isolated virtual framebuffer.
-        // Find first free display port between 100 and 250
         for n in 100..250 {
             let candidate = format!(":{n}");
             let lock = format!("/tmp/.X{n}-lock");
@@ -221,7 +370,6 @@ impl X11Backend {
     }
 
     fn ensure_xvfb_running(&self) -> Result<Option<tokio::process::Child>, GuiError> {
-        // If display is already active, don't spawn a new Xvfb
         if let Ok((_c, _s)) = x11rb::connect(Some(&self.display)) {
             debug!(display = %self.display, "X11 display already running");
             return Ok(None);
@@ -232,8 +380,6 @@ impl X11Backend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Re-check under the lock: a concurrent backend may have brought
-        // this display up between the probe above and now.
         if let Ok((_c, _s)) = x11rb::connect(Some(&self.display)) {
             debug!(display = %self.display, "X11 display already running");
             return Ok(None);
@@ -252,16 +398,11 @@ impl X11Backend {
             }
         }
 
-        // Another backend claimed the display while we held the lock: share
-        // it instead of racing a second Xvfb onto the same number. Whoever
-        // owns the lock is about to accept connections.
         if std::path::Path::new(&lock_path).exists() || std::path::Path::new(&sock_path).exists() {
             debug!(display = %self.display, "display claimed elsewhere; sharing");
             return Ok(None);
         }
 
-        // Claim the display before spawning so concurrent backends resolve
-        // to distinct numbers. Xvfb rewrites the lock with its own pid.
         if let Err(e) = std::fs::write(&lock_path, format!("{}", std::process::id())) {
             return Err(GuiError::SpawnError(format!(
                 "cannot claim display lock {lock_path}: {e}"
@@ -287,6 +428,133 @@ impl X11Backend {
                 Err(GuiError::SpawnError(format!("Failed to start Xvfb: {e}")))
             }
         }
+    }
+
+    fn emit_captured_frame(
+        conn: &impl Connection,
+        win: &mut X11TrackedWindow,
+        capture_x: i16,
+        capture_y: i16,
+        capture_w: u16,
+        capture_h: u16,
+        is_full: bool,
+        force_idr: bool,
+        active_codec: StreamCodec,
+        h264_available: bool,
+        encoders: &mut HashMap<u32, H264StreamEncoder>,
+        frame_tx: &broadcast::Sender<SurfaceDamageFrame>,
+    ) {
+        if win.width == 0 || win.height == 0 {
+            return;
+        }
+
+        let use_h264 = active_codec == StreamCodec::H264 && h264_available;
+        let (req_x, req_y, req_w, req_h) = if use_h264 {
+            // Video codecs encode full frame dimensions cleanly with temporal motion estimation.
+            (0i16, 0i16, win.width as u16, win.height as u16)
+        } else {
+            (capture_x, capture_y, capture_w.max(1), capture_h.max(1))
+        };
+
+        let Ok(Ok(reply)) = get_image(
+            conn,
+            ImageFormat::Z_PIXMAP,
+            win.xid,
+            req_x,
+            req_y,
+            req_w,
+            req_h,
+            !0,
+        )
+        .map(|c| c.reply()) else {
+            return;
+        };
+
+        let expected_len = (req_w as usize) * (req_h as usize) * 4;
+        if reply.data.len() < expected_len {
+            return;
+        }
+
+        let timestamp_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+
+        if use_h264 {
+            let encoder_res = if let Some(enc) = encoders.get_mut(&win.xid) {
+                if force_idr || is_full {
+                    enc.force_keyframe();
+                }
+                enc.encode_bgra(&reply.data, req_w as u32, req_h as u32)
+            } else {
+                match H264StreamEncoder::new(req_w as u32, req_h as u32, DEFAULT_FPS_HINT) {
+                    Ok(mut enc) => {
+                        let out = enc.encode_bgra(&reply.data, req_w as u32, req_h as u32);
+                        encoders.insert(win.xid, enc);
+                        out
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            match encoder_res {
+                Ok(Some(au)) => {
+                    win.sequence += 1;
+                    let seq = win.sequence;
+                    if is_full || au.is_keyframe {
+                        win.needs_full_frame = false;
+                        win.has_sent_initial_frame = true;
+                    }
+                    let frame = SurfaceDamageFrame {
+                        surface_id: win.surface_id.clone(),
+                        sequence: seq,
+                        x: 0,
+                        y: 0,
+                        width: au.width,
+                        height: au.height,
+                        codec: "h264".to_string(),
+                        data: au.data,
+                        timestamp_us,
+                        is_full_frame: au.is_keyframe,
+                        is_keyframe: au.is_keyframe,
+                        fps_hint: DEFAULT_FPS_HINT,
+                    };
+                    let _ = frame_tx.send(frame);
+                    return;
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    warn!(xid = win.xid, error = %e, "H.264 encoding failed, falling back to raw_rgba");
+                    encoders.remove(&win.xid);
+                }
+            }
+        }
+
+        let mut data = reply.data;
+        bgra_to_rgba_inplace(&mut data);
+
+        win.sequence += 1;
+        let seq = win.sequence;
+        if is_full {
+            win.needs_full_frame = false;
+            win.has_sent_initial_frame = true;
+        }
+
+        let frame = SurfaceDamageFrame {
+            surface_id: win.surface_id.clone(),
+            sequence: seq,
+            x: req_x as i32,
+            y: req_y as i32,
+            width: req_w as u32,
+            height: req_h as u32,
+            codec: "raw_rgba".to_string(),
+            data,
+            timestamp_us,
+            is_full_frame: is_full,
+            is_keyframe: is_full,
+            fps_hint: DEFAULT_FPS_HINT,
+        };
+        let _ = frame_tx.send(frame);
     }
 }
 
@@ -346,24 +614,11 @@ impl RemoteGuiBackend for X11Backend {
         .check()
         .map_err(|e| GuiError::ProtocolError(e.to_string()))?;
 
-        let keymapper = Arc::new(KeycodeMapper::new(&conn)?);
+        let mut keymapper = KeycodeMapper::new(&conn)?;
 
-        // Initialize standard Xft antialiasing and hinting resources on the display
-        let xrdb_res = "Xft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\nXft.rgba: rgb\nXft.dpi: 96\n";
-        let _ = tokio::process::Command::new("xrdb")
-            .arg("-merge")
-            .env("DISPLAY", &self.display)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use tokio::io::AsyncWriteExt;
-                    tokio::spawn(async move {
-                        let _ = stdin.write_all(xrdb_res.as_bytes()).await;
-                    });
-                }
-                Ok(())
-            });
+        let display_for_xrdb = self.display.clone();
+        let init_dpi = self.dpi_scale.load(Ordering::Relaxed);
+        std::thread::spawn(move || apply_xrdb_dpi_blocking(&display_for_xrdb, init_dpi));
 
         let cmd_rx_opt = self.cmd_rx.lock().await.take();
         let Some(mut cmd_rx) = cmd_rx_opt else {
@@ -372,17 +627,22 @@ impl RemoteGuiBackend for X11Backend {
 
         self.running.store(true, Ordering::Relaxed);
         let running_clone = self.running.clone();
+        let display_name = self.display.clone();
+        let dpi_atomic = self.dpi_scale.clone();
+        let codec_atomic = self.stream_codec.clone();
         let frame_tx = self.frame_tx.clone();
         let lifecycle_tx = self.lifecycle_tx.clone();
         let surfaces_store = self.surfaces.clone();
         let pid_to_app_clone = self.pid_to_app.clone();
         let processes_clone = self.processes.clone();
+        let h264_available = is_ffmpeg_x264_available();
 
         let _ = conn.flush();
 
         // Spawn dedicated X11 background thread
         std::thread::spawn(move || {
             let mut tracked_windows: HashMap<u32, X11TrackedWindow> = HashMap::new();
+            let mut encoders: HashMap<u32, H264StreamEncoder> = HashMap::new();
             let mut damage_to_xid: HashMap<u32, u32> = HashMap::new();
             let mut xid_to_surface_id: HashMap<u32, String> = HashMap::new();
             let mut surface_id_to_xid: HashMap<String, u32> = HashMap::new();
@@ -397,7 +657,23 @@ impl RemoteGuiBackend for X11Backend {
                             y,
                             width,
                             height,
+                            scale_dpi,
+                            orientation,
                         } => {
+                            debug!(%surface_id, %orientation, scale_dpi, width, height, "configuring surface display");
+                            if scale_dpi > 0 {
+                                let prev = dpi_atomic.swap(scale_dpi, Ordering::Relaxed);
+                                if prev != scale_dpi {
+                                    apply_xrdb_dpi_blocking(&display_name, scale_dpi);
+                                }
+                            }
+                            if width >= 1920 || height >= 1080 {
+                                try_resize_virtual_screen(
+                                    &display_name,
+                                    width.max(1920),
+                                    height.max(1080),
+                                );
+                            }
                             if let Some(&xid) = surface_id_to_xid.get(&surface_id) {
                                 let values = ConfigureWindowAux::new()
                                     .x(x)
@@ -406,6 +682,30 @@ impl RemoteGuiBackend for X11Backend {
                                     .height(height.max(1));
                                 let _ = configure_window(&conn, xid, &values);
                                 let _ = conn.flush();
+                                if let Some(win) = tracked_windows.get_mut(&xid) {
+                                    win.needs_full_frame = true;
+                                }
+                            }
+                        }
+                        X11Command::SetCodec(new_codec) => {
+                            codec_atomic.store(codec_to_u8(new_codec), Ordering::Relaxed);
+                            if new_codec != StreamCodec::H264 {
+                                encoders.clear();
+                            }
+                            for enc in encoders.values_mut() {
+                                enc.force_keyframe();
+                            }
+                            for win in tracked_windows.values_mut() {
+                                win.needs_full_frame = true;
+                            }
+                        }
+                        X11Command::SetDpiScale { dpi, orientation } => {
+                            debug!(dpi, %orientation, "updating display dpi scale");
+                            if dpi > 0 {
+                                let prev = dpi_atomic.swap(dpi, Ordering::Relaxed);
+                                if prev != dpi {
+                                    apply_xrdb_dpi_blocking(&display_name, dpi);
+                                }
                             }
                         }
                         X11Command::Focus { surface_id } => {
@@ -431,7 +731,7 @@ impl RemoteGuiBackend for X11Backend {
                                         let root_y = (win_y + y).max(0) as i16;
                                         let _ = xtest::fake_input(
                                             &conn,
-                                            6, // MotionNotify
+                                            6,
                                             0,
                                             x11rb::CURRENT_TIME,
                                             root,
@@ -456,7 +756,7 @@ impl RemoteGuiBackend for X11Backend {
                                         );
                                         let _ = xtest::fake_input(
                                             &conn,
-                                            4, // ButtonPress
+                                            4,
                                             (button + 1) as u8,
                                             x11rb::CURRENT_TIME,
                                             root,
@@ -471,7 +771,7 @@ impl RemoteGuiBackend for X11Backend {
                                         let root_y = (win_y + y).max(0) as i16;
                                         let _ = xtest::fake_input(
                                             &conn,
-                                            5, // ButtonRelease
+                                            5,
                                             (button + 1) as u8,
                                             x11rb::CURRENT_TIME,
                                             root,
@@ -482,13 +782,29 @@ impl RemoteGuiBackend for X11Backend {
                                         let _ = conn.flush();
                                     }
                                     GuiInputEvent::KeyDown { key, code } => {
-                                        let t0 = std::time::Instant::now();
-                                        info!("[AGENT XTEST] injecting keydown key={}", key);
                                         let keysym = keymapper.web_key_to_keysym(&key, &code);
-                                        if let Some(keycode) = keymapper.keysym_to_keycode(keysym) {
+                                        if let Some((keycode, needs_shift)) =
+                                            keymapper.resolve_or_remap_keycode(&conn, keysym)
+                                        {
+                                            if needs_shift {
+                                                if let Some((skc, _)) =
+                                                    keymapper.lookup_keycode(SHIFT_KEYSYM)
+                                                {
+                                                    let _ = xtest::fake_input(
+                                                        &conn,
+                                                        2,
+                                                        skc,
+                                                        x11rb::CURRENT_TIME,
+                                                        root,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                    );
+                                                }
+                                            }
                                             let _ = xtest::fake_input(
                                                 &conn,
-                                                2, // KeyPress
+                                                2,
                                                 keycode,
                                                 x11rb::CURRENT_TIME,
                                                 root,
@@ -496,20 +812,32 @@ impl RemoteGuiBackend for X11Backend {
                                                 0,
                                                 0,
                                             );
+                                            if needs_shift {
+                                                if let Some((skc, _)) =
+                                                    keymapper.lookup_keycode(SHIFT_KEYSYM)
+                                                {
+                                                    let _ = xtest::fake_input(
+                                                        &conn,
+                                                        3,
+                                                        skc,
+                                                        x11rb::CURRENT_TIME,
+                                                        root,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                    );
+                                                }
+                                            }
                                             let _ = conn.flush();
-                                            info!(
-                                                "[AGENT XTEST] completed keydown key={} in {:?}",
-                                                key,
-                                                t0.elapsed()
-                                            );
                                         }
                                     }
                                     GuiInputEvent::KeyUp { key, code } => {
                                         let keysym = keymapper.web_key_to_keysym(&key, &code);
-                                        if let Some(keycode) = keymapper.keysym_to_keycode(keysym) {
+                                        if let Some((keycode, _)) = keymapper.lookup_keycode(keysym)
+                                        {
                                             let _ = xtest::fake_input(
                                                 &conn,
-                                                3, // KeyRelease
+                                                3,
                                                 keycode,
                                                 x11rb::CURRENT_TIME,
                                                 root,
@@ -520,28 +848,111 @@ impl RemoteGuiBackend for X11Backend {
                                             let _ = conn.flush();
                                         }
                                     }
-                                    GuiInputEvent::Wheel { delta_y, .. } => {
-                                        let btn = if delta_y < 0 { 4 } else { 5 };
+                                    GuiInputEvent::TextInput { text } => {
+                                        for ch in text.chars() {
+                                            let keysym = KeycodeMapper::char_to_keysym(ch);
+                                            keymapper.inject_keysym_tap(&conn, root, keysym);
+                                        }
+                                        let _ = conn.flush();
+                                    }
+                                    GuiInputEvent::Touch {
+                                        pointer_id,
+                                        action,
+                                        x,
+                                        y,
+                                    } => {
+                                        let root_x = (win_x + x).max(0) as i16;
+                                        let root_y = (win_y + y).max(0) as i16;
+                                        let act = action.to_ascii_lowercase();
                                         let _ = xtest::fake_input(
                                             &conn,
-                                            4,
-                                            btn,
+                                            6,
+                                            0,
                                             x11rb::CURRENT_TIME,
                                             root,
-                                            0,
-                                            0,
-                                            0,
-                                        );
-                                        let _ = xtest::fake_input(
-                                            &conn,
-                                            5,
-                                            btn,
-                                            x11rb::CURRENT_TIME,
-                                            root,
-                                            0,
-                                            0,
+                                            root_x,
+                                            root_y,
                                             0,
                                         );
+                                        if pointer_id == 0 {
+                                            match act.as_str() {
+                                                "down" | "touchstart" | "pointerdown" => {
+                                                    let _ = xtest::fake_input(
+                                                        &conn,
+                                                        4,
+                                                        1,
+                                                        x11rb::CURRENT_TIME,
+                                                        root,
+                                                        root_x,
+                                                        root_y,
+                                                        0,
+                                                    );
+                                                }
+                                                "up" | "touchend" | "pointerup" | "cancel"
+                                                | "touchcancel" => {
+                                                    let _ = xtest::fake_input(
+                                                        &conn,
+                                                        5,
+                                                        1,
+                                                        x11rb::CURRENT_TIME,
+                                                        root,
+                                                        root_x,
+                                                        root_y,
+                                                        0,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        let _ = conn.flush();
+                                    }
+                                    GuiInputEvent::Wheel { delta_x, delta_y } => {
+                                        if delta_y != 0 {
+                                            let btn = if delta_y < 0 { 4 } else { 5 };
+                                            let _ = xtest::fake_input(
+                                                &conn,
+                                                4,
+                                                btn,
+                                                x11rb::CURRENT_TIME,
+                                                root,
+                                                0,
+                                                0,
+                                                0,
+                                            );
+                                            let _ = xtest::fake_input(
+                                                &conn,
+                                                5,
+                                                btn,
+                                                x11rb::CURRENT_TIME,
+                                                root,
+                                                0,
+                                                0,
+                                                0,
+                                            );
+                                        }
+                                        if delta_x != 0 {
+                                            let btn = if delta_x < 0 { 6 } else { 7 };
+                                            let _ = xtest::fake_input(
+                                                &conn,
+                                                4,
+                                                btn,
+                                                x11rb::CURRENT_TIME,
+                                                root,
+                                                0,
+                                                0,
+                                                0,
+                                            );
+                                            let _ = xtest::fake_input(
+                                                &conn,
+                                                5,
+                                                btn,
+                                                x11rb::CURRENT_TIME,
+                                                root,
+                                                0,
+                                                0,
+                                                0,
+                                            );
+                                        }
                                         let _ = conn.flush();
                                     }
                                 }
@@ -552,62 +963,41 @@ impl RemoteGuiBackend for X11Backend {
                                 Self::close_window(&conn, xid);
                             }
                         }
-                        X11Command::Refresh { surface_id } => {
-                            let targets: Vec<(u32, String, u32, u32)> = tracked_windows
-                                .values()
-                                .filter(|w| {
+                        X11Command::Refresh {
+                            surface_id,
+                            force_keyframe,
+                        } => {
+                            let effective_codec = u8_to_codec(codec_atomic.load(Ordering::Relaxed));
+                            let target_xids: Vec<u32> = tracked_windows
+                                .iter()
+                                .filter(|(_, w)| {
                                     if let Some(ref sid) = surface_id {
                                         &w.surface_id == sid
                                     } else {
                                         true
                                     }
                                 })
-                                .map(|w| (w.xid, w.surface_id.clone(), w.width, w.height))
+                                .map(|(&xid, _)| xid)
                                 .collect();
 
-                            for (xid, sid, w, h) in targets {
-                                if w > 0 && h > 0 {
-                                    if let Ok(Ok(reply)) = get_image(
+                            for xid in target_xids {
+                                if let Some(win) = tracked_windows.get_mut(&xid) {
+                                    let w = win.width as u16;
+                                    let h = win.height as u16;
+                                    Self::emit_captured_frame(
                                         &conn,
-                                        ImageFormat::Z_PIXMAP,
-                                        xid,
+                                        win,
                                         0,
                                         0,
-                                        w as u16,
-                                        h as u16,
-                                        !0,
-                                    )
-                                    .map(|c| c.reply())
-                                    {
-                                        if reply.data.len() >= (w as usize) * (h as usize) * 4 {
-                                            let mut data = reply.data;
-                                            bgra_to_rgba_inplace(&mut data);
-                                            if let Some(win) = tracked_windows.get_mut(&xid) {
-                                                win.sequence += 1;
-                                                let seq = win.sequence;
-                                                let timestamp_us = SystemTime::now()
-                                                    .duration_since(UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_micros()
-                                                    as u64;
-
-                                                let frame = SurfaceDamageFrame {
-                                                    surface_id: sid,
-                                                    sequence: seq,
-                                                    x: 0,
-                                                    y: 0,
-                                                    width: w,
-                                                    height: h,
-                                                    codec: "raw_rgba".to_string(),
-                                                    data,
-                                                    timestamp_us,
-                                                    is_full_frame: true,
-                                                };
-
-                                                let _ = frame_tx.send(frame);
-                                            }
-                                        }
-                                    }
+                                        w,
+                                        h,
+                                        true,
+                                        force_keyframe,
+                                        effective_codec,
+                                        h264_available,
+                                        &mut encoders,
+                                        &frame_tx,
+                                    );
                                 }
                             }
                         }
@@ -619,6 +1009,7 @@ impl RemoteGuiBackend for X11Backend {
                                 .collect();
 
                             for xid in xids_to_remove {
+                                encoders.remove(&xid);
                                 if let Some(win) = tracked_windows.remove(&xid) {
                                     damage_to_xid.remove(&win.damage_id);
                                     xid_to_surface_id.remove(&xid);
@@ -647,13 +1038,14 @@ impl RemoteGuiBackend for X11Backend {
                     }
                 }
 
+                let active_codec = u8_to_codec(codec_atomic.load(Ordering::Relaxed));
+
                 // Poll X11 events
                 while let Ok(Some(event)) = conn.poll_for_event() {
                     match event {
-                        x11rb::protocol::Event::CreateNotify(_c) => {
-                            // Unmapped windows are not visible surfaces. Defer registration to MapNotify.
-                        }
+                        x11rb::protocol::Event::CreateNotify(_c) => {}
                         x11rb::protocol::Event::UnmapNotify(u) => {
+                            encoders.remove(&u.window);
                             if let Some(win) = tracked_windows.remove(&u.window) {
                                 damage_to_xid.remove(&win.damage_id);
                                 xid_to_surface_id.remove(&u.window);
@@ -693,46 +1085,23 @@ impl RemoteGuiBackend for X11Backend {
                                         &processes_clone,
                                     );
                                 }
-                                if let Some(win) = tracked_windows.get(&m.window) {
-                                    if win.width > 0 && win.height > 0 {
-                                        if let Ok(Ok(reply)) = get_image(
-                                            &conn,
-                                            ImageFormat::Z_PIXMAP,
-                                            m.window,
-                                            0,
-                                            0,
-                                            win.width as u16,
-                                            win.height as u16,
-                                            !0,
-                                        )
-                                        .map(|c| c.reply())
-                                        {
-                                            let expected_len =
-                                                (win.width as usize) * (win.height as usize) * 4;
-                                            if reply.data.len() >= expected_len {
-                                                let mut data = reply.data;
-                                                bgra_to_rgba_inplace(&mut data);
-                                                let timestamp_us = SystemTime::now()
-                                                    .duration_since(UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_micros()
-                                                    as u64;
-                                                let frame = SurfaceDamageFrame {
-                                                    surface_id: win.surface_id.clone(),
-                                                    sequence: win.sequence,
-                                                    x: 0,
-                                                    y: 0,
-                                                    width: win.width,
-                                                    height: win.height,
-                                                    codec: "raw_rgba".to_string(),
-                                                    data,
-                                                    timestamp_us,
-                                                    is_full_frame: true,
-                                                };
-                                                let _ = frame_tx.send(frame);
-                                            }
-                                        }
-                                    }
+                                if let Some(win) = tracked_windows.get_mut(&m.window) {
+                                    let w = win.width as u16;
+                                    let h = win.height as u16;
+                                    Self::emit_captured_frame(
+                                        &conn,
+                                        win,
+                                        0,
+                                        0,
+                                        w,
+                                        h,
+                                        true,
+                                        true,
+                                        active_codec,
+                                        h264_available,
+                                        &mut encoders,
+                                        &frame_tx,
+                                    );
                                 }
                             }
                         }
@@ -832,6 +1201,7 @@ impl RemoteGuiBackend for X11Backend {
                             }
                         }
                         x11rb::protocol::Event::DestroyNotify(d) => {
+                            encoders.remove(&d.window);
                             if let Some(win) = tracked_windows.remove(&d.window) {
                                 damage_to_xid.remove(&win.damage_id);
                                 xid_to_surface_id.remove(&d.window);
@@ -858,7 +1228,6 @@ impl RemoteGuiBackend for X11Backend {
                         }
                         x11rb::protocol::Event::DamageNotify(d) => {
                             if let Some(&xid) = damage_to_xid.get(&d.damage) {
-                                // Always subtract reported damage to clear server state
                                 let _ = damage::subtract(&conn, d.damage, x11rb::NONE, x11rb::NONE);
 
                                 if let Some(win) = tracked_windows.get_mut(&xid) {
@@ -873,7 +1242,6 @@ impl RemoteGuiBackend for X11Backend {
                                     let raw_w = d.area.width as i32;
                                     let raw_h = d.area.height as i32;
 
-                                    // Intersect damaged rect with window bounds [0, 0, win_w, win_h]
                                     let clip_x0 = raw_x.max(0);
                                     let clip_y0 = raw_y.max(0);
                                     let clip_x1 = (raw_x + raw_w).min(win_w);
@@ -885,7 +1253,6 @@ impl RemoteGuiBackend for X11Backend {
                                         let new_w = (clip_x1 - clip_x0) as u32;
                                         let new_h = (clip_y1 - clip_y0) as u32;
 
-                                        // Coalesce dirty bounding boxes
                                         win.pending_damage = match win.pending_damage {
                                             Some((cur_x, cur_y, cur_w, cur_h)) => {
                                                 let x0 = cur_x.min(new_x);
@@ -906,7 +1273,7 @@ impl RemoteGuiBackend for X11Backend {
                     }
                 }
 
-                for (&xid, win) in tracked_windows.iter_mut() {
+                for win in tracked_windows.values_mut() {
                     let should_capture = win.needs_full_frame
                         || (win.has_sent_initial_frame && win.pending_damage.is_some());
                     if !should_capture || win.width == 0 || win.height == 0 {
@@ -930,57 +1297,22 @@ impl RemoteGuiBackend for X11Backend {
                         continue;
                     };
 
-                    if let Ok(Ok(reply)) = get_image(
+                    Self::emit_captured_frame(
                         &conn,
-                        ImageFormat::Z_PIXMAP,
-                        xid,
+                        win,
                         capture_x,
                         capture_y,
                         capture_w,
                         capture_h,
-                        !0,
-                    )
-                    .map(|c| c.reply())
-                    {
-                        let expected_len = (capture_w as usize) * (capture_h as usize) * 4;
-                        if reply.data.len() < expected_len {
-                            continue;
-                        }
-
-                        let mut data = reply.data;
-                        bgra_to_rgba_inplace(&mut data);
-
-                        win.sequence += 1;
-                        let seq = win.sequence;
-                        let sid = win.surface_id.clone();
-                        if is_full {
-                            win.needs_full_frame = false;
-                            win.has_sent_initial_frame = true;
-                        }
-
-                        let timestamp_us = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_micros() as u64;
-
-                        let frame = SurfaceDamageFrame {
-                            surface_id: sid,
-                            sequence: seq,
-                            x: capture_x as i32,
-                            y: capture_y as i32,
-                            width: capture_w as u32,
-                            height: capture_h as u32,
-                            codec: "raw_rgba".to_string(),
-                            data,
-                            timestamp_us,
-                            is_full_frame: is_full,
-                        };
-
-                        let _ = frame_tx.send(frame);
-                    }
+                        is_full,
+                        is_full,
+                        active_codec,
+                        h264_available,
+                        &mut encoders,
+                        &frame_tx,
+                    );
                 }
 
-                // Sync known surfaces into the shared RwLock
                 let current_surfaces: HashMap<String, RemoteSurface> = tracked_windows
                     .values()
                     .map(|w| {
@@ -1014,7 +1346,12 @@ impl RemoteGuiBackend for X11Backend {
             }
         });
 
-        info!(display = %self.display, "X11 Remote GUI Backend initialized and running");
+        info!(
+            display = %self.display,
+            codec = %self.current_codec().as_str(),
+            h264_available,
+            "X11 Remote GUI Backend initialized and running"
+        );
         Ok(())
     }
 
@@ -1065,8 +1402,11 @@ impl RemoteGuiBackend for X11Backend {
             cmd.arg(arg);
         }
 
+        let dpi = self.dpi_scale.load(Ordering::Relaxed);
+        let scale_factor = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
+
         if !has_scale && (binary.contains("chrome") || app_id.contains("chrome")) {
-            cmd.arg("--force-device-scale-factor=1.25");
+            cmd.arg(format!("--force-device-scale-factor={scale_factor:.2}"));
         }
 
         if !working_directory.is_empty() {
@@ -1078,6 +1418,11 @@ impl RemoteGuiBackend for X11Backend {
         cmd.env("QT_QPA_PLATFORM", "xcb");
         cmd.env("MOZ_ENABLE_WAYLAND", "0");
         cmd.env_remove("WAYLAND_DISPLAY");
+
+        if scale_factor > 1.05 {
+            cmd.env("QT_SCALE_FACTOR", format!("{scale_factor:.2}"));
+            cmd.env("GDK_DPI_SCALE", format!("{scale_factor:.2}"));
+        }
 
         let mut child = cmd
             .spawn()
@@ -1123,7 +1468,14 @@ impl RemoteGuiBackend for X11Backend {
             let _ = cmd_tx_clone.send(X11Command::ProcessExited { pid }).await;
         });
 
-        info!(pid = pid, app = %app_id, exec = %exec, display = %self.display, "Spawned X11 application");
+        info!(
+            pid = pid,
+            app = %app_id,
+            exec = %exec,
+            display = %self.display,
+            dpi = dpi,
+            "Spawned X11 application"
+        );
         Ok(pid)
     }
 
@@ -1135,6 +1487,29 @@ impl RemoteGuiBackend for X11Backend {
         width: u32,
         height: u32,
     ) -> Result<(), GuiError> {
+        let dpi = self.dpi_scale.load(Ordering::Relaxed);
+        let orient = self.orientation.read().await.clone();
+        self.configure_surface_display(surface_id, x, y, width, height, dpi, &orient)
+            .await
+    }
+
+    async fn configure_surface_display(
+        &self,
+        surface_id: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale_dpi: u32,
+        orientation: &str,
+    ) -> Result<(), GuiError> {
+        if !orientation.trim().is_empty() {
+            let mut lock = self.orientation.write().await;
+            *lock = orientation.to_string();
+        }
+        if scale_dpi > 0 {
+            self.dpi_scale.store(scale_dpi, Ordering::Relaxed);
+        }
         self.cmd_tx
             .send(X11Command::Configure {
                 surface_id: surface_id.to_string(),
@@ -1142,9 +1517,36 @@ impl RemoteGuiBackend for X11Backend {
                 y,
                 width,
                 height,
+                scale_dpi,
+                orientation: orientation.to_string(),
             })
             .await
             .map_err(|e| GuiError::BackendError(e.to_string()))
+    }
+
+    async fn set_stream_codec(&self, codec: StreamCodec) -> Result<(), GuiError> {
+        self.stream_codec
+            .store(codec_to_u8(codec), Ordering::Relaxed);
+        let _ = self.cmd_tx.send(X11Command::SetCodec(codec)).await;
+        Ok(())
+    }
+
+    async fn set_dpi_scale(&self, dpi: u32, orientation: &str) -> Result<(), GuiError> {
+        if !orientation.trim().is_empty() {
+            let mut lock = self.orientation.write().await;
+            *lock = orientation.to_string();
+        }
+        if dpi > 0 {
+            self.dpi_scale.store(dpi, Ordering::Relaxed);
+        }
+        let _ = self
+            .cmd_tx
+            .send(X11Command::SetDpiScale {
+                dpi,
+                orientation: orientation.to_string(),
+            })
+            .await;
+        Ok(())
     }
 
     async fn focus_surface(&self, surface_id: &str) -> Result<(), GuiError> {
@@ -1215,6 +1617,17 @@ impl RemoteGuiBackend for X11Backend {
         self.cmd_tx
             .send(X11Command::Refresh {
                 surface_id: surface_id.map(ToString::to_string),
+                force_keyframe: false,
+            })
+            .await
+            .map_err(|e| GuiError::BackendError(e.to_string()))
+    }
+
+    async fn request_keyframe(&self, surface_id: Option<&str>) -> Result<(), GuiError> {
+        self.cmd_tx
+            .send(X11Command::Refresh {
+                surface_id: surface_id.map(ToString::to_string),
+                force_keyframe: true,
             })
             .await
             .map_err(|e| GuiError::BackendError(e.to_string()))

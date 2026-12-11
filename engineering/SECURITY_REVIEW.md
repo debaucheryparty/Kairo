@@ -1,97 +1,51 @@
 # Kairo Security Review
 
-Scope: the code as committed at baseline plus findings from source review on 2026-11-11.
-Updated whenever security-sensitive functionality changes.
+Scope: Baseline code (`21e7d19`) + Phase 0 audit (2026-12-10).  
+**Hard Policy (ADR-0016):** Do **not** expose `kairo-agent` directly on public or untrusted networks until every **Phase 1 Mandatory Blocker** below is resolved and verified by automated tests.
 
-## Threat model
+---
 
-Assets: the remote host (files, processes, services, credentials), the managed Kairo
-environment, client sessions, and audit integrity.
+## Threat Model
+
+Assets: remote host (files, processes, services, SSH/agent credentials), `ManagedUserspace`, active client sessions, and audit integrity.
 
 Adversaries considered:
-1. **Unauthenticated network peer** reaching the agent port.
-2. **Authenticated client with limited authorization** attempting operations above its level.
-3. **Malicious package/artifact** delivered into the managed environment.
-4. **Compromised agent process** attempting to escape the managed boundary into host resources.
-5. **Compromised client** injecting oversized/malformed protocol messages.
+1. Unauthenticated network peer reaching the agent WebSocket/tunnel port.
+2. MITM or eavesdropper on unencrypted transport or unverified SSH onboarding connections.
+3. Authenticated or weakly authenticated client escaping path boundaries or elevating privileges.
+4. Malicious artifact/package delivered into the managed environment.
+5. Oversized or malformed frames exhausting agent memory or mobile client decoder buffers.
 
-## Trust boundaries
+---
 
-| Boundary | Control today | Status |
-|---|---|---|
-| Network → agent listener | bearer auth token; per-IP rate limit (5 failures / 60s window, 300s lockout) | IMPLEMENTED (`server.rs`) |
-| Client session → core APIs | `AuthContext` + `OperationLevel` (Read < Modify < Privileged) | IMPLEMENTED, coarse (`auth.rs`) |
-| Managed → host filesystem | `ExecutionTarget::Managed` path resolution under `managed_root` | PARTIAL — see SEC-01/02 |
-| Privileged host ops | requires `is_elevated` or `has_sudo && confirmed` | IMPLEMENTED |
-| Transport encryption | delegated to reverse proxy / tunnel; agent speaks plain WS on localhost/LAN | NOT VERIFIED in-repo |
-| Secrets at rest | auth token from config/env; no secret store | MISSING (M3/M4 requirement) |
+## Mandatory Phase 1 Security Blockers
 
-## Findings
+| ID | Defect (Verified in Source) | Risk | Mandatory Phase 1 Fix |
+|---|---|---|---|
+| **SEC-06 (Regression)** | [`apps/kairo-agent/src/server.rs:116`](../apps/kairo-agent/src/server.rs#L112-L119) logs `auth_token = ?self.config.auth_token`, printing the plaintext `Option<String>` token and bypassing `AgentConfig`'s redacted `Debug` impl. | High (credential leak in logs) | Remove token value from startup `info!` (log boolean `auth_configured` only) and add a log-redaction regression test. |
+| **SEC-12 (TLS Listener)** | `AgentConfig` defines `tls_cert`/`tls_key` (`config.rs`), but `Server::run` (`server.rs`) binds plain TCP + `tokio_tungstenite::accept_async` only. | Critical (cleartext tokens/frames on network) | Wire `tokio-rustls` TLS termination directly in `Server::run` when certs are configured; refuse non-loopback plain WS unless behind verified tunnel or explicit dev flag. |
+| **SEC-07 (Token Lifecycle)** | Bearer auth tokens in `server.rs`/`session.rs` have no expiry, rotation, or revocation mechanism. | High (permanent compromise if leaked) | Issue scoped/expiring session tokens with explicit revocation list and rotation path. |
+| **SEC-03 (Read Auth)** | [`crates/kairo-core/src/auth.rs:48`](../crates/kairo-core/src/auth.rs#L48) returns `Ok(())` unconditionally for `OperationLevel::Read`. | Medium (bypasses permission layer if called outside session) | Bind `AuthContext` to verified session authentication state and enforce identity checks on `Read`. |
+| **SEC-13 (Legacy FS Bypass)** | [`apps/kairo-agent/src/session.rs`](../apps/kairo-agent/src/session.rs) dispatches file opcodes to legacy [`apps/kairo-agent/src/fs.rs`](../apps/kairo-agent/src/fs.rs) (`sanitize_path` only checks `..` components, missing symlink canonicalization), bypassing hardened `KairoCore::fs()`. | High (symlink traversal outside intended root) | Route all file opcodes through `self.core.fs()` (`ExecutionTarget::Host` / `Managed`) with canonicalization containment, and deprecate `apps/kairo-agent/src/fs.rs`. |
+| **SEC-08 (Bounds & Teardown)** | Socket-level WS caps and unbounded command/PTY output remain partially audited; `ServiceSupervisor` (`runtime.rs`) kills single PID instead of process group. | Medium (DoS / orphaned processes) | Enforce `WebSocketConfig` frame/message caps at accept, cap command output buffers, and use `setsid`/`setpgid` group teardown. |
+| **SEC-14 (SSH Onboarding Contract)** | Legacy `kairo-web` mocked SSH (`BootScreen.tsx`, `AddServerModal.tsx`) and saved `authToken` in `localStorage`. | High (insecure client UX & MITM risk) | New Android SSH onboarding (Phase 3) must require **explicit user confirmation** before host changes, enforce **strict SSH host key/fingerprint verification**, avoid persisting raw SSH passwords/keys outside Android Keystore, and run real provisioning commands. |
 
-### SEC-01 — Managed path traversal is silently clamped instead of rejected (Medium) — **FIXED 2026-11-11**
-`resolve_path` now rejects any `..` that escapes above the managed root and rejects absolute
-platform paths (drive prefixes) with `BoundaryViolation`. Tests:
-`test_filesystem_rejects_escape_attempts` (Windows + Linux).
+---
 
-### SEC-02 — No symlink / canonicalization defense for managed paths (High) — **FIXED 2026-11-11**
-Managed filesystem operations now verify via `canonicalize` that the real path stays inside the
-managed root. Dangling symlinks are rejected as creation targets (writing through one would
-follow the link outside). Tests: `test_filesystem_symlink_containment` (Linux) covers leak,
-dangling, and in-root alias cases.
+## Previously Fixed Findings (Preserved from `2026-11-11` / `TEST_MATRIX.md`)
 
-### SEC-09 — Unreadable apt lock files reported as held locks (High on real Debian) — **FIXED 2026-11-11**
-`is_file_locked` treated `PermissionDenied` as "lock held"; the dpkg locks are root-owned, so
-every unprivileged user (the normal sudo case) was always denied package operations on a real
-host. Found by the Linux verification run — it never reproduces on Windows or in mock-only
-tests. Now only `EWOULDBLOCK`/`EBUSY` count as held.
+- **SEC-01 — Managed path traversal:** `KairoCore::fs()` rejects `..` escapes and drive prefixes (`BoundaryViolation`).
+- **SEC-02 — Symlink / canonicalization containment (Managed):** `KairoCore::fs()` verifies canonical paths and rejects dangling symlink targets (note: bypassed today by `session.rs` using legacy `fs.rs` — tracked as **SEC-13** above).
+- **SEC-04 — Managed package integrity:** Real HTTP/local download, streamed SHA-256 verification, zip-slip/symlink/size-cap tar extraction, persisted receipts.
+- **SEC-05 — Managed state durability:** Single shared `KairoCore` per agent process + SHA-256 checksummed state envelopes (`state.rs`).
+- **SEC-09 — Root-owned apt lock false positives:** Fixed (`EWOULDBLOCK`/`EBUSY` only).
+- **SEC-10 — Xvfb display allocation race:** Fixed via process-wide lock + display claim.
 
-### SEC-10 — Xvfb display allocation raced between backends (Medium) — **FIXED 2026-11-11**
-Three concurrent backends all probed the same display number as free and fought over one Xvfb.
-Spawning is now serialized per process, the display lock file is claimed before spawn, and a
-display claimed elsewhere is shared instead of duplicated.
+---
 
-### SEC-03 — `OperationLevel::Read` authorizes every actor (Medium)
-`PermissionManager::require_level(auth, Read)` returns `Ok(())` unconditionally, so any
-`AuthContext` (including one constructed for an unauthenticated actor) may read managed content.
-Authentication of the *connection* is enforced separately in the session, but the permission model
-itself has no notion of identity strength. **Fix planned: M2 (session-bound identities).**
+## Verified Good Practices Retained
 
-### SEC-04 — Managed package install is a registry write, not an installation (High, integrity) — **FIXED 2026-11-11**
-Managed installation now acquires the artifact (local path or HTTP), verifies its SHA-256 against
-the manifest, extracts with zip-slip/symlink/size-cap defenses into the userspace, and writes a
-persisted receipt. A package is installed only after its artifact is on disk and verified.
-Tests: `package_test.rs`, including a real HTTP acquisition run (env-gated) on Windows and Linux.
-
-### SEC-05 — Managed state is lost on agent restart (Medium, reliability/security) — **FIXED 2026-11-11**
-Package receipts, userspace manifest and service definitions are persisted through the
-integrity-checked state store. Managed services are supervised real processes with persisted
-definitions and autostart; the agent now owns one KairoCore per process shared across sessions,
-so concurrent sessions no longer race on the same state files.
-
-### SEC-06 — Agent logs the auth token in the startup line (Low/Medium)
-`server.rs` `info!(auth_token=[redacted] ...)` — verified that the field is redacted at emit time in
-the current source (`auth_token=[redacted]`); re-check on every change to that macro. Ensure no
-other log statement prints tokens. **Action: grep gate before release.**
-
-### SEC-07 — Session lifecycle lacks expiry/revocation (Medium)
-Tokens are long-lived bearer tokens; there is no expiry, rotation, or revocation list. Required by
-the production scope (§G). **Fix planned: M11.**
-
-### SEC-08 — No protocol size/rate limits beyond handshake rate limiting (Medium)
-Oversized messages and unbounded command output are not uniformly bounded; tunnel buffers are
-32KiB duplex but message-level caps need auditing in `session.rs`. **Fix planned: M11 with tests.**
-
-## Verified good practices
-
-- Workspace denies `unsafe_code`; `unwrap_used` denied by lint config.
-- Service names are validated against an allowlist before reaching `systemctl` (`systemd.rs`).
-- Package name validation module exists in `kairo-bridge/src/package/validation.rs`; host package
-  commands are built as argv arrays, not shell strings (verified for apt/pacman adapters).
-- Per-IP rate limiter prevents trivial auth brute force.
-- Audit log records actor, target, action, severity, and success for every core mutation.
-
-## Open questions to resolve with evidence (not assumptions)
-
-1. Is the reverse tunnel relay authenticating agents with the same token? (read `tunnel.rs` end-to-end)
-2. Does the web client persist tokens in IndexedDB with acceptable lifetime? (audit `packages/kairo-runtime`)
-3. Are TLS roots validated for tunnel connections (`rustls-tls-native-roots` feature implies yes)?
+- Workspace lints deny `unsafe_code` (single scoped allow in `runtime.rs`) and `unwrap_used`.
+- Package and systemd unit names are validated and executed as argv arrays, never shell strings.
+- Per-IP handshake rate limiter (5 failures / 60s window, 300s lockout) active in `server.rs`.
+- Audit ring records actor, target, action, severity, and outcome for `KairoCore` mutations.

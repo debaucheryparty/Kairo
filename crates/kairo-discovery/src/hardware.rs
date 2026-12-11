@@ -76,7 +76,7 @@ pub fn detect_gpu() -> GpuDetection {
     // and supporting user-space driver libraries.
     let (has_hardware_encoder, encoder_type) = if nvidia_present && has_nvenc_library() {
         (true, "nvenc".to_string())
-    } else if drm_present && has_vaapi_driver() {
+    } else if devices.iter().any(|d| d == "drm") && has_vaapi_driver() {
         (true, "vaapi".to_string())
     } else if available {
         (false, "unverified".to_string())

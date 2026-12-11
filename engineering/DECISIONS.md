@@ -172,6 +172,7 @@ Append-only ADR log. Superseded decisions stay here with their replacement noted
 
 
 ## ADR-0012 — Reorient the product to Kairo OS: a streamed Linux desktop accessed from the browser
+- **Status:** SUPERSEDED by ADR-0016 (2026-12-10)
 - **Date:** 2026-11-20
 - **Decision:** The product is a complete desktop operating environment running on an existing
   Linux machine (compositor, window management, workspaces, real applications, terminal,
@@ -206,6 +207,7 @@ Append-only ADR log. Superseded decisions stay here with their replacement noted
 
 
 ## ADR-0013 — Desktop stack: sway headless + wayvnc + agent WS bridge; noVNC client; phased encode
+- **Status:** SUPERSEDED by ADR-0016 (2026-12-10)
 - **Date:** 2026-11-20
 - **Decision:** Each Kairo desktop session runs **sway** as a headless Wayland compositor
   (`WLR_BACKENDS=headless`, no seat/DRM/logind/root required, virtual outputs, XWayland for X11
@@ -283,3 +285,16 @@ Append-only ADR log. Superseded decisions stay here with their replacement noted
 - **Consequences:** New trait surface lives with `kairo-bridge` until size justifies a split
   crate; the capability report becomes part of `SystemProfile` (versioned protobuf); the
   TEST_MATRIX gains a per-trait platform matrix so "partial" claims stay honest.
+
+## ADR-0016 — Mobile-first Android client (Kotlin + Compose + Material 3), X11-first encoded streaming, UniFFI CI gate, and mandatory Phase 1 security blockers
+- **Date:** 2026-12-10
+- **Supersedes:** ADR-0012 (browser-first / Tauri-coupled direction) and ADR-0013 (sway + wayvnc + noVNC v1 stack).
+- **Preserves:** Existing Rust backend/protocol/transport crates (`ADR-0004`), `M0–M9` foundations, `ADR-0014` isolation tier model, and `ADR-0015` platform trait family.
+- **Decision:**
+  1. **Primary Client Foundation:** Build **Kairo Mobile** and **Kairo OS** as a native Android application (`apps/kairo-android`, targeting Snapdragon 662 / 4 GB RAM, `minSdk = 29`, `targetSdk = 35`) using **Kotlin + Jetpack Compose + Material 3** and selective **Lawnchair / AOSP Launcher3** UX patterns (without pulling heavy AOSP `Quickstep` privileged dependencies).
+  2. **Frozen Legacy Clients:** Freeze `apps/kairo-web`, `packages/kairo-runtime`, and `apps/kairo-desktop` without deleting them; exclude `apps/kairo-desktop/src-tauri` from root `Cargo.toml` so clean workspace builds and CI do not require desktop WebKit libraries or a pre-built sidecar binary.
+  3. **FFI Gate:** Validate **UniFFI** + `cargo-ndk` (`arm64-v8a`) cross-compilation in GitHub Actions CI (Phase 1 spike) *before* committing to extensive FFI bindings.
+  4. **Graphics Evolution:** Improve the existing `apps/kairo-agent/src/gui/x11.rs` (`Xvfb`) backend first (encoded H.264 stream, dynamic surface resize/DPI/orientation, Android IME/touch injection) before attempting a full Wayland compositor replacement (Phase 5). Encoded streaming must use **codec-aware GOP buffering and IDR keyframe recovery** rather than blindly dropping dependent frames.
+  5. **Secure SSH Onboarding:** Initial VPS provisioning over SSH must execute real installation/enrollment commands with explicit user permission and strict SSH host key verification (replacing the fake `BootScreen` / local `IndexedDB` fallback in `kairo-web`).
+  6. **Mandatory Security Gate:** Do not expose `kairo-agent` publicly until all Phase 1 security blockers in `SECURITY_REVIEW.md` (token logging, TLS listener, token expiry/revocation, `OperationLevel::Read` auth, `KairoCore::fs()` routing in `session.rs`, output bounds, process-group teardown) are resolved.
+- **Consequences:** All heavy Rust and Android APK builds run in free-tier GitHub Actions (`ubuntu-latest`), keeping development feasible solely from an Android smartphone and storage-constrained remote boxes.
