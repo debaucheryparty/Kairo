@@ -29,6 +29,12 @@ git -C "${LAWNCHAIR_DIR}" sparse-checkout set --no-cone \
     '/*' \
     '!/prebuilts/' \
     '/prebuilts/libs/README.md' \
+    '/prebuilts/libs/framework-10.jar' \
+    '/prebuilts/libs/framework-11.jar' \
+    '/prebuilts/libs/framework-12.jar' \
+    '/prebuilts/libs/framework-13.jar' \
+    '/prebuilts/libs/framework-14.jar' \
+    '/prebuilts/libs/framework-15.jar' \
     '/prebuilts/libs/framework-16.jar' \
     '/prebuilts/libs/SystemUI-core-16.jar' \
     '/prebuilts/libs/SystemUI-statsd-16.jar' \
@@ -39,6 +45,7 @@ git -C "${LAWNCHAIR_DIR}" sparse-checkout set --no-cone \
 if [ "${LAWNCHAIR_FRESH}" = "1" ] \
     || [ "$(git -C "${LAWNCHAIR_DIR}" rev-parse HEAD 2>/dev/null || true)" != "${LAWNCHAIR_COMMIT}" ] \
     || [ ! -f "${LAWNCHAIR_DIR}/gradlew" ] \
+    || [ ! -f "${LAWNCHAIR_DIR}/prebuilts/libs/framework-10.jar" ] \
     || [ ! -f "${LAWNCHAIR_DIR}/prebuilts/libs/framework-16.jar" ]; then
     git -C "${LAWNCHAIR_DIR}" fetch --depth 1 --filter=blob:none origin "${LAWNCHAIR_COMMIT}"
     git -C "${LAWNCHAIR_DIR}" checkout --force "${LAWNCHAIR_COMMIT}"
@@ -66,6 +73,7 @@ if [ "${SYSTEMUI_FRESH}" = "1" ] \
 fi
 
 test -f "${LAWNCHAIR_DIR}/gradlew"
+test -f "${LAWNCHAIR_DIR}/prebuilts/libs/framework-10.jar"
 test -f "${LAWNCHAIR_DIR}/prebuilts/libs/framework-16.jar"
 test -d "${SYSTEMUI_DIR}/viewcapturelib"
 test -d "${SYSTEMUI_DIR}/iconloaderlib"

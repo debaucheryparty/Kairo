@@ -5,9 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import dev.kairo.mobile.core.ConnectionState
+import dev.kairo.mobile.core.KairoRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.kairo_client_ffi.FfiLinuxApp
@@ -23,6 +25,9 @@ object KairoRemoteAppLauncher {
     const val EXTRA_APP_NAME = "dev.kairo.os.EXTRA_APP_NAME"
     const val EXTRA_EXEC = "dev.kairo.os.EXTRA_EXEC"
     const val EXTRA_WORKING_DIR = "dev.kairo.os.EXTRA_WORKING_DIR"
+
+    private const val SURFACE_WAIT_ATTEMPTS = 40
+    private const val SURFACE_WAIT_INTERVAL_MS = 150L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val launching = AtomicBoolean(false)
@@ -95,6 +100,7 @@ object KairoRemoteAppLauncher {
 
         scope.launch {
             try {
+                val existingSurfaceIds = repo.surfaces.value.mapTo(HashSet()) { it.surfaceId }
                 val result = withContext(Dispatchers.IO) {
                     repo.launchApp(
                         appId = appId,
@@ -103,11 +109,7 @@ object KairoRemoteAppLauncher {
                     )
                 }
                 val surfaceId = result.surfaceId.takeIf { it.isNotBlank() }
-                    ?: withContext(Dispatchers.IO) {
-                        runCatching {
-                            repo.listSurfaces().firstOrNull { it.appId == appId }?.surfaceId
-                        }.getOrNull()
-                    }
+                    ?: awaitSurfaceId(repo, appId, existingSurfaceIds)
                 if (surfaceId.isNullOrBlank()) {
                     Toast.makeText(
                         appContext,
@@ -143,5 +145,36 @@ object KairoRemoteAppLauncher {
                 launching.set(false)
             }
         }
+    }
+
+    private suspend fun awaitSurfaceId(
+        repo: KairoRepository,
+        appId: String,
+        existingSurfaceIds: Set<String>,
+    ): String? {
+        for (attempt in 0 until SURFACE_WAIT_ATTEMPTS) {
+            val cached = repo.surfaces.value
+            cached.firstOrNull { it.appId == appId && it.surfaceId !in existingSurfaceIds }?.let {
+                return it.surfaceId
+            }
+            cached.firstOrNull { it.surfaceId !in existingSurfaceIds }?.let {
+                return it.surfaceId
+            }
+
+            if (attempt == 0 || attempt % 3 == 2) {
+                val polled = runCatching { repo.listSurfaces() }.getOrDefault(emptyList())
+                polled.firstOrNull { it.appId == appId && it.surfaceId !in existingSurfaceIds }?.let {
+                    return it.surfaceId
+                }
+                polled.firstOrNull { it.surfaceId !in existingSurfaceIds }?.let {
+                    return it.surfaceId
+                }
+                polled.firstOrNull { it.appId == appId }?.let {
+                    return it.surfaceId
+                }
+            }
+            delay(SURFACE_WAIT_INTERVAL_MS)
+        }
+        return repo.surfaces.value.firstOrNull { it.appId == appId }?.surfaceId
     }
 }
