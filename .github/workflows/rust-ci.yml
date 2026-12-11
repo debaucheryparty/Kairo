@@ -44,15 +44,19 @@ jobs:
 
       - name: Install protobuf compiler and headless X11 test deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler \
-            xvfb \
-            xterm \
-            x11-utils \
-            x11-xserver-utils \
-            xfonts-base \
-            ffmpeg
+          for attempt in 1 2 3; do
+            sudo apt-get update --fix-missing && \
+              sudo apt-get install -y --no-install-recommends \
+                protobuf-compiler \
+                xvfb \
+                xterm \
+                x11-utils \
+                x11-xserver-utils \
+                xfonts-base \
+                ffmpeg && break
+            sleep 5
+          done
+          protoc --version
 
       - name: Format check
         run: cargo fmt --all -- --check
