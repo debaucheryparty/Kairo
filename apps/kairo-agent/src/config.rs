@@ -4,6 +4,15 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum GuiBackendPreference {
+    #[default]
+    Auto,
+    X11,
+    Wayland,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct AgentConfig {
     pub bind_address: String,
@@ -21,6 +30,8 @@ pub struct AgentConfig {
     pub log_dir: Option<String>,
     #[serde(default)]
     pub log_json: bool,
+    #[serde(default)]
+    pub gui_backend: GuiBackendPreference,
 }
 
 impl AgentConfig {
@@ -96,6 +107,7 @@ impl fmt::Debug for AgentConfig {
             )
             .field("log_dir", &self.log_dir)
             .field("log_json", &self.log_json)
+            .field("gui_backend", &self.gui_backend)
             .finish()
     }
 }
@@ -115,6 +127,7 @@ impl Default for AgentConfig {
             tunnel_token: None,
             log_dir: None,
             log_json: false,
+            gui_backend: GuiBackendPreference::Auto,
         }
     }
 }

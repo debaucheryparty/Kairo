@@ -52,6 +52,13 @@ impl AppManager {
     }
 
     #[must_use]
+    pub fn from_preference(pref: crate::config::GuiBackendPreference) -> Self {
+        Self {
+            gui_backend: crate::gui::select_gui_backend(pref),
+        }
+    }
+
+    #[must_use]
     pub fn with_backend(gui_backend: Arc<dyn RemoteGuiBackend>) -> Self {
         Self { gui_backend }
     }
@@ -522,7 +529,7 @@ impl AppManager {
                 title: s.title,
                 width: s.width,
                 height: s.height,
-                backend: "x11-composite-damage".to_string(),
+                backend: self.gui_backend.backend_name().to_string(),
                 state: s.state.as_str().to_string(),
             })
             .collect()

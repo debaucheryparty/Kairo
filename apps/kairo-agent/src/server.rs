@@ -185,12 +185,13 @@ impl Server {
             },
         ));
 
+        let gui_backend = config.gui_backend;
         Self {
             config,
             tokens,
             core,
             pty: Arc::new(PtyManager::new()),
-            app: Arc::new(AppManager::new()),
+            app: Arc::new(AppManager::from_preference(gui_backend)),
             gpu: Arc::new(GpuManager::new()),
             media: Arc::new(MediaManager::new()),
             notification: Arc::new(NotificationManager::new()),

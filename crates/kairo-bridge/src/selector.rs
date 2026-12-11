@@ -1,9 +1,12 @@
 use crate::capability::PlatformCapabilities;
 use crate::common::{CommandRunner, CommonProcessManager};
 use crate::linux::GenericLinuxAdapter;
-use crate::package::{AptPackageManager, PacmanPackageManager, UnsupportedPackageManager};
+use crate::package::{
+    AptPackageManager, DnfPackageManager, PacmanPackageManager, UnsupportedPackageManager,
+};
 use crate::service::{OpenRcServiceManager, SystemdServiceManager, UnsupportedServiceManager};
 use crate::traits::{PackageOps, PlatformAdapter, ServiceOps};
+use crate::windows::WindowsPlatformAdapter;
 use kairo_protocol::v1::{InitSystem, OsFamily, SystemProfile};
 use std::sync::Arc;
 
@@ -12,6 +15,12 @@ pub fn select_adapter(
     runner: Arc<dyn CommandRunner>,
 ) -> Box<dyn PlatformAdapter> {
     let is_elevated = profile.is_elevated;
+    let os_id = profile.os_id.to_lowercase();
+
+    if profile.os_family == OsFamily::Windows as i32 || os_id == "windows" {
+        return Box::new(WindowsPlatformAdapter::with_runner(runner, is_elevated));
+    }
+
     let has_sudo = profile.sudo_passwordless || profile.has_sudo;
     let can_modify = is_elevated || has_sudo;
     let sudo_prefix = !is_elevated && has_sudo;
@@ -35,8 +44,6 @@ pub fn select_adapter(
             .any(|p| p.name.eq_ignore_ascii_case(name))
     };
 
-    let os_id = profile.os_id.to_lowercase();
-
     let package_mgr: Box<dyn PackageOps> =
         if has_pkg("pacman") || os_id == "arch" || os_id == "archarm" {
             Box::new(PacmanPackageManager::new(
@@ -49,6 +56,17 @@ pub fn select_adapter(
             || matches!(os_id.as_str(), "ubuntu" | "debian" | "parrot")
         {
             Box::new(AptPackageManager::new(
+                runner.clone(),
+                sudo_prefix,
+                can_modify,
+            ))
+        } else if has_pkg("dnf")
+            || matches!(
+                os_id.as_str(),
+                "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "alma"
+            )
+        {
+            Box::new(DnfPackageManager::new(
                 runner.clone(),
                 sudo_prefix,
                 can_modify,
@@ -80,6 +98,11 @@ pub fn select_adapter(
         "ubuntu" => "ubuntu",
         "debian" => "debian",
         "arch" | "archarm" => "arch",
+        "fedora" => "fedora",
+        "rhel" => "rhel",
+        "centos" => "centos",
+        "rocky" => "rocky",
+        "almalinux" | "alma" => "almalinux",
         _ => {
             if profile.os_family == OsFamily::Linux as i32 {
                 "generic-linux"
@@ -96,4 +119,73 @@ pub fn select_adapter(
         Box::new(CommonProcessManager::new()),
         capabilities,
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::common::MockCommandRunner;
+    use kairo_protocol::v1::PackageManager;
+
+    fn base_profile(os_family: OsFamily, os_id: &str) -> SystemProfile {
+        SystemProfile {
+            os_family: os_family as i32,
+            os_id: os_id.to_string(),
+            init_system: InitSystem::Systemd as i32,
+            is_elevated: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn selects_dnf_adapter_for_fedora_profile() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.set_response("systemctl", "--version", 0, b"systemd 255\n", b"");
+        mock.set_response("dnf", "--version", 0, b"4.19.0\n", b"");
+
+        let mut profile = base_profile(OsFamily::Linux, "fedora");
+        profile.package_managers.push(PackageManager {
+            name: "dnf".to_string(),
+            version: "4.19.0".to_string(),
+            is_usable: true,
+            path: "/usr/bin/dnf".to_string(),
+        });
+
+        let adapter = select_adapter(&profile, mock);
+        assert_eq!(adapter.name(), "fedora");
+        let caps = adapter.capabilities();
+        assert_eq!(caps.package_manager_name, "dnf");
+        assert!(caps.can_query_packages);
+        assert!(caps.can_install_packages);
+        assert_eq!(caps.service_manager_name, "systemd");
+    }
+
+    #[test]
+    fn selects_dnf_when_dnf_tool_present_on_rhel_clone() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.set_response("dnf", "--version", 0, b"4.14.0\n", b"");
+
+        let profile = base_profile(OsFamily::Linux, "rocky");
+        let adapter = select_adapter(&profile, mock);
+        assert_eq!(adapter.name(), "rocky");
+        assert_eq!(adapter.packages().manager_name(), "dnf");
+    }
+
+    #[test]
+    fn selects_windows_adapter_for_windows_profile() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.set_response("powershell.exe", "-NoProfile", 0, b"5\n", b"");
+        mock.set_response("winget", "--version", 0, b"v1.8.1911\n", b"");
+
+        let profile = base_profile(OsFamily::Windows, "windows");
+        let adapter = select_adapter(&profile, mock);
+        assert_eq!(adapter.name(), "windows");
+        let caps = adapter.capabilities();
+        assert_eq!(caps.service_manager_name, "windows-scm");
+        assert_eq!(caps.package_manager_name, "winget");
+        assert!(caps.can_manage_services);
+        assert!(caps.can_query_packages);
+        assert!(caps.can_install_packages);
+    }
 }

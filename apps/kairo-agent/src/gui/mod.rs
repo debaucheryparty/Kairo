@@ -1,10 +1,18 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
+use crate::config::GuiBackendPreference;
+
 pub mod encoder;
+pub mod wayland;
 pub mod x11;
+
+use wayland::WaylandBackend;
+use x11::X11Backend;
 
 #[derive(Debug, Error)]
 pub enum GuiError {
@@ -171,6 +179,11 @@ pub enum GuiInputEvent {
 
 #[async_trait]
 pub trait RemoteGuiBackend: Send + Sync {
+    /// Human-readable backend identifier surfaced in `RemoteSurface.backend`
+    fn backend_name(&self) -> &'static str {
+        "x11-composite-damage"
+    }
+
     /// Launch or connect the GUI backend display server
     async fn start(&self) -> Result<(), GuiError>;
 
@@ -246,4 +259,77 @@ pub trait RemoteGuiBackend: Send + Sync {
 
     /// Subscribe to surface lifecycle events
     fn subscribe_lifecycle(&self) -> broadcast::Receiver<SurfaceLifecycleNotification>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedBackendKind {
+    X11,
+    Wayland,
+}
+
+#[must_use]
+pub fn resolve_backend_kind(
+    pref: GuiBackendPreference,
+    has_xvfb: bool,
+    has_wayland_compositor: bool,
+) -> SelectedBackendKind {
+    match pref {
+        GuiBackendPreference::X11 => SelectedBackendKind::X11,
+        GuiBackendPreference::Wayland => SelectedBackendKind::Wayland,
+        GuiBackendPreference::Auto => {
+            if has_xvfb {
+                SelectedBackendKind::X11
+            } else if has_wayland_compositor {
+                SelectedBackendKind::Wayland
+            } else {
+                SelectedBackendKind::X11
+            }
+        }
+    }
+}
+
+fn path_has_binary(bin: &str) -> bool {
+    let Ok(path_var) = std::env::var("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+#[must_use]
+pub fn select_gui_backend(pref: GuiBackendPreference) -> Arc<dyn RemoteGuiBackend> {
+    let has_xvfb = path_has_binary("Xvfb");
+    let has_wayland = path_has_binary("sway") || path_has_binary("cage");
+    match resolve_backend_kind(pref, has_xvfb, has_wayland) {
+        SelectedBackendKind::X11 => Arc::new(X11Backend::new(None)),
+        SelectedBackendKind::Wayland => Arc::new(WaylandBackend::new(None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_prefers_x11_when_xvfb_available_and_falls_back_to_wayland() {
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, true, true),
+            SelectedBackendKind::X11
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, false, true),
+            SelectedBackendKind::Wayland
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Auto, false, false),
+            SelectedBackendKind::X11
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::Wayland, true, false),
+            SelectedBackendKind::Wayland
+        );
+        assert_eq!(
+            resolve_backend_kind(GuiBackendPreference::X11, false, true),
+            SelectedBackendKind::X11
+        );
+    }
 }

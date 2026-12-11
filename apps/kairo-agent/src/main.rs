@@ -1,4 +1,4 @@
-use kairo_agent::{AgentConfig, Server};
+use kairo_agent::{AgentConfig, GuiBackendPreference, Server};
 
 use anyhow::Result;
 use clap::Parser;
@@ -41,6 +41,9 @@ struct Cli {
 
     #[arg(long)]
     log_json: bool,
+
+    #[arg(long, value_enum, default_value_t = GuiBackendPreference::Auto)]
+    gui_backend: GuiBackendPreference,
 }
 
 #[tokio::main]
@@ -57,6 +60,7 @@ async fn main() -> Result<()> {
         tunnel_token: cli.tunnel_token,
         log_dir: cli.log_dir,
         log_json: cli.log_json,
+        gui_backend: cli.gui_backend,
         ..Default::default()
     };
     if let Some(dir) = cli.data_dir {

@@ -80,6 +80,7 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
             tunnel_token: None,
             log_dir: None,
             log_json: false,
+            gui_backend: kairo_agent::GuiBackendPreference::Auto,
         });
 
         let handle = tokio::spawn(async move {
