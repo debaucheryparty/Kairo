@@ -12,6 +12,8 @@ on:
       - 'crates/kairo-common/**'
       - 'proto/**'
       - 'apps/kairo-android/**'
+      - 'scripts/fetch-lawnchair.sh'
+      - 'scripts/apply-kairo-os-overlay.sh'
       - '.github/workflows/android-ci.yml'
   pull_request:
     branches: [main]
@@ -24,6 +26,8 @@ on:
       - 'crates/kairo-common/**'
       - 'proto/**'
       - 'apps/kairo-android/**'
+      - 'scripts/fetch-lawnchair.sh'
+      - 'scripts/apply-kairo-os-overlay.sh'
       - '.github/workflows/android-ci.yml'
   workflow_dispatch:
 
@@ -32,7 +36,7 @@ env:
 
 jobs:
   android-build:
-    name: Build Rust FFI + UniFFI Kotlin + Android Debug APK
+    name: Build Rust FFI + Kairo Core Tests + Kairo OS APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -63,13 +67,13 @@ jobs:
           echo "Using Android NDK at ${NDK_PATH}"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
 
-      - name: Setup JDK 17
+      - name: Setup JDK 17 for Kairo Core & App
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
+      - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
@@ -87,30 +91,68 @@ jobs:
         with:
           tool: cargo-ndk
 
-      - name: Build Android JNI native libraries (arm64-v8a + x86_64)
+      - name: Build Android JNI native libraries into kairo-core (arm64-v8a + x86_64)
         run: |
-          mkdir -p apps/kairo-android/app/src/main/jniLibs
+          mkdir -p apps/kairo-android/kairo-core/src/main/jniLibs
           cargo ndk \
-            --platform 29 \
+            --platform 26 \
             -t arm64-v8a \
             -t x86_64 \
-            -o apps/kairo-android/app/src/main/jniLibs \
+            -o apps/kairo-android/kairo-core/src/main/jniLibs \
             build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
-          ls -lh apps/kairo-android/app/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so
-          ls -lh apps/kairo-android/app/src/main/jniLibs/x86_64/libkairo_client_ffi.so
+          ls -lh apps/kairo-android/kairo-core/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so
+          ls -lh apps/kairo-android/kairo-core/src/main/jniLibs/x86_64/libkairo_client_ffi.so
 
-      - name: Generate Kotlin UniFFI bindings into app source
+      - name: Generate Kotlin UniFFI bindings into kairo-core
         run: |
           cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
-            generate --library apps/kairo-android/app/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so \
-            --language kotlin --out-dir apps/kairo-android/app/src/main/java --no-format
-          test -f apps/kairo-android/app/src/main/java/uniffi/kairo_client_ffi/kairo_client_ffi.kt
+            generate --library apps/kairo-android/kairo-core/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so \
+            --language kotlin --out-dir apps/kairo-android/kairo-core/src/main/java --no-format
+          test -f apps/kairo-android/kairo-core/src/main/java/uniffi/kairo_client_ffi/kairo_client_ffi.kt
 
-      - name: Run Android JVM unit tests and assemble debug APK
+      - name: Run Kairo Core & Legacy App unit tests + debug APK
         working-directory: apps/kairo-android
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
 
-      - name: Upload Kairo Mobile Debug APK artifact
+      - name: Cache upstream Lawnchair checkout
+        uses: actions/cache@v4
+        with:
+          path: third_party/lawnchair
+          key: lawnchair-${{ hashFiles('scripts/fetch-lawnchair.sh') }}
+
+      - name: Fetch pinned upstream Lawnchair and apply Kairo OS overlay
+        run: |
+          ./scripts/fetch-lawnchair.sh
+          ./scripts/apply-kairo-os-overlay.sh
+
+      - name: Setup JDK 21 for Kairo OS (Lawnchair AGP 9)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - name: Build Kairo OS Debug APK
+        working-directory: third_party/lawnchair
+        run: ./gradlew --no-daemon assembleLawnWithQuickstepGithubDebug --stacktrace
+
+      - name: Verify Kairo OS APK contents
+        run: |
+          APK_PATH="$(find third_party/lawnchair/build/outputs/apk -type f -name 'KairoOS*.apk' | head -n 1)"
+          test -n "${APK_PATH}" && test -f "${APK_PATH}"
+          echo "Built Kairo OS APK: ${APK_PATH}"
+          ls -lh "${APK_PATH}"
+          unzip -l "${APK_PATH}" | grep -E 'libkairo_client_ffi\.so|libjnidispatch\.so'
+          AAPT2="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
+          "${AAPT2}" dump xmltree "${APK_PATH}" --file AndroidManifest.xml | grep -E 'dev\.kairo\.os|LawnchairLauncher|KairoGatewayActivity|KairoSurfaceActivity|KairoLaunchTrampolineActivity'
+
+      - name: Upload Kairo OS Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-os-debug-apk
+          path: third_party/lawnchair/build/outputs/apk/**/debug/KairoOS*.apk
+          if-no-files-found: error
+
+      - name: Upload Legacy Kairo Mobile Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: kairo-mobile-debug-apk

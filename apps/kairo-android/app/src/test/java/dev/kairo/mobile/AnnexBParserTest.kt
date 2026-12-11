@@ -60,7 +60,7 @@ class AnnexBParserTest {
     @Test
     fun `detects non-idr slices and reports no keyframe`() {
         val deltaFrame = byteArrayOf(
-            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x02, // non-IDR slice (1)
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x02, // non-IDR slice (1)
         )
 
         val nalTypes = findAnnexBNalTypes(deltaFrame)

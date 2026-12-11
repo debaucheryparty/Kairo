@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="kairo_app_name">Kairo</string>
+    <string name="kairo_gateway_label">Kairo Gateway</string>
+    <string name="kairo_os_label">Kairo OS</string>
+    <string name="kairo_surface_label">Kairo Remote App</string>
+</resources>

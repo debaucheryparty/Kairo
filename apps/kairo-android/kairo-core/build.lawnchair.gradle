@@ -1,0 +1,38 @@
+plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+android {
+    namespace = "dev.kairo.core"
+
+    defaultConfig {
+        consumerProguardFiles("proguard-rules.pro")
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+
+dependencies {
+    api platform(libs.compose.bom)
+    api libs.androidx.core.ktx
+    api libs.androidx.activity.compose
+    api libs.compose.ui
+    api libs.compose.ui.graphics
+    api libs.compose.ui.tooling.preview
+    api libs.compose.material3
+    api libs.compose.material.icons
+    api libs.kotlinx.coroutines.android
+    api libs.kotlinx.serialization.json
+    api "androidx.lifecycle:lifecycle-runtime-compose:${libs.versions.androidx.lifecycle.get()}"
+
+    // JNA is required at runtime by UniFFI Kotlin bindings.
+    api "net.java.dev.jna:jna:5.15.0@aar"
+}

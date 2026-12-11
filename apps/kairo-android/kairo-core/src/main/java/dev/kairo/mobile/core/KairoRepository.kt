@@ -161,7 +161,6 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             }
             val connectedProfile = profile.copy(lastConnectedEpochMs = System.currentTimeMillis())
             _activeProfile.value = connectedProfile
-            _pinnedAppIds.value = connectedProfile.pinnedApps.toSet()
             _handshakeInfo.value = handshake
             _savedProfiles.update { current ->
                 current.map { if (it.id == connectedProfile.id) connectedProfile else it }

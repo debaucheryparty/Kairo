@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "KairoMobile"
-include(":app")
+include(":kairo-core", ":app")

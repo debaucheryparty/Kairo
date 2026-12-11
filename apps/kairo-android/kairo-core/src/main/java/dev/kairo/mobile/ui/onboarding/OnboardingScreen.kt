@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.core.probeSshHostKey
 import dev.kairo.mobile.core.probeTls
@@ -99,16 +100,26 @@ private const val AUTH_PASSWORD = 1
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OnboardingScreen(repo: KairoRepository, onConnected: () -> Unit) {
+fun OnboardingScreen(
+    repo: KairoRepository,
+    onConnected: () -> Unit,
+    onEnterKairoOs: (() -> Unit)? = null,
+) {
     var selectedTab by rememberSaveable { mutableStateOf(TAB_SAVED) }
+    val connectionState by repo.connectionState.collectAsStateWithLifecycle()
+    val gatewayScope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Connect to Kairo") },
+                title = {
+                    Text(if (onEnterKairoOs != null) "Kairo Gateway" else "Connect to Kairo")
+                },
                 navigationIcon = {
-                    IconButton(onClick = { selectedTab = TAB_SAVED }) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Saved hosts")
+                    if (selectedTab != TAB_SAVED) {
+                        IconButton(onClick = { selectedTab = TAB_SAVED }) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Saved hosts")
+                        }
                     }
                 },
             )
@@ -119,6 +130,44 @@ fun OnboardingScreen(repo: KairoRepository, onConnected: () -> Unit) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
+            val connected = connectionState as? ConnectionState.Connected
+            if (connected != null && onEnterKairoOs != null) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Connected: ${connected.profile.name}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = connected.profile.endpoint,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = onEnterKairoOs) {
+                                Text("Enter Kairo OS")
+                            }
+                            OutlinedButton(
+                                onClick = { gatewayScope.launch { runCatching { repo.disconnect() } } },
+                            ) {
+                                Text("Disconnect")
+                            }
+                        }
+                    }
+                }
+            }
             TabRow(selectedTabIndex = selectedTab) {
                 Tab(
                     selected = selectedTab == TAB_SAVED,

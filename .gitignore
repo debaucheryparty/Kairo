@@ -35,8 +35,14 @@ apps/kairo-android/local.properties
 apps/kairo-android/app/build/
 apps/kairo-android/app/src/main/jniLibs/
 apps/kairo-android/app/src/main/java/uniffi/
+apps/kairo-android/kairo-core/build/
+apps/kairo-android/kairo-core/src/main/jniLibs/
+apps/kairo-android/kairo-core/src/main/java/uniffi/
 *.apk
 *.aab
+
+# Upstream AOSP/Lawnchair sparse checkout (fetched via scripts/fetch-lawnchair.sh)
+third_party/
 
 # Protobuf generated (tracked separately)
 # proto/gen/
