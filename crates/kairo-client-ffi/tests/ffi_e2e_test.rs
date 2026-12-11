@@ -29,6 +29,15 @@ impl KairoEventListener for RecordingListener {
     }
 }
 
+fn binary_on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(name);
+            candidate.is_file()
+        })
+    })
+}
+
 #[test]
 fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
     let temp = tempdir().expect("create tempdir");
@@ -227,10 +236,85 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
     );
     client.pty_close(pty_id).expect("pty_close");
 
-    // 7. Metrics + Apps query
+    // 7. Metrics + Apps discovery + real X11 app launch -> surface -> frame roundtrip
     let metrics = client.get_metrics().expect("get_metrics");
     assert!(metrics.memory_total_bytes > 0);
-    let _apps = client.list_apps().expect("list_apps");
+    let apps = client.list_apps().expect("list_apps");
+
+    if binary_on_path("Xvfb") && binary_on_path("xterm") {
+        let (target_app_id, target_exec) = apps
+            .iter()
+            .find(|app| app.app_id.contains("xterm") || app.exec == "xterm")
+            .map(|app| (app.app_id.clone(), app.exec.clone()))
+            .unwrap_or_else(|| ("xterm".to_string(), "xterm".to_string()));
+
+        let launched = client
+            .launch_app(
+                target_app_id.clone(),
+                target_exec,
+                Vec::new(),
+                String::new(),
+            )
+            .expect("launch_app xterm");
+        assert!(!launched.process_id.is_empty());
+
+        let surface_deadline = Instant::now() + Duration::from_secs(8);
+        let mut surface_id = if launched.surface_id.is_empty() {
+            None
+        } else {
+            Some(launched.surface_id)
+        };
+        while surface_id.is_none() && Instant::now() < surface_deadline {
+            let surfaces = client.list_surfaces().expect("list_surfaces");
+            if let Some(found) = surfaces
+                .iter()
+                .find(|s| s.app_id == target_app_id)
+                .or_else(|| surfaces.first())
+            {
+                surface_id = Some(found.surface_id.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let surface_id = surface_id.expect("xterm X11 surface should appear");
+
+        let configured = client
+            .configure_surface(
+                surface_id.clone(),
+                0,
+                0,
+                720,
+                1280,
+                160,
+                "portrait".to_string(),
+            )
+            .expect("configure_surface");
+        assert!(configured, "configure_surface should succeed");
+
+        let frame_deadline = Instant::now() + Duration::from_secs(8);
+        let mut saw_surface_frame = false;
+        while Instant::now() < frame_deadline {
+            if let Ok(guard) = recorded.lock() {
+                saw_surface_frame = guard.iter().any(|ev| match ev {
+                    FfiClientEvent::SurfaceFrame {
+                        surface_id: id,
+                        data,
+                        ..
+                    } => id == &surface_id && !data.is_empty(),
+                    _ => false,
+                });
+                if saw_surface_frame {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_surface_frame,
+            "did not receive SurfaceFrame for launched remote Linux app ({target_app_id})"
+        );
+        let _ = client.close_surface(surface_id);
+    }
 
     client.disconnect();
     assert!(!client.is_connected());

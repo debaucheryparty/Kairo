@@ -7,7 +7,6 @@ import dev.kairo.mobile.security.KeystoreProfileStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 
@@ -36,7 +35,6 @@ object KairoOsSession {
             initialized = true
         }
         repo.connectionState
-            .distinctUntilChanged()
             .onEach { state ->
                 if (state is ConnectionState.Connected) {
                     runCatching { repo.refreshHomeData() }
