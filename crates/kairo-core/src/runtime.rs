@@ -13,15 +13,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::error::CoreError;
+use crate::scope::{
+    ScopeCategory, build_scoped_tokio_command, cleanup_scoped_descendants, signal_kill_scoped,
+    signal_terminate_scoped,
+};
 use crate::state::{load_state, store_state};
 use crate::userspace::ManagedUserspace;
 
 const SERVICES_KIND: &str = "kairo-managed-services";
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const SERVICE_TASKS_MAX: u64 = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -415,8 +419,8 @@ async fn supervise(entry: Arc<ServiceEntry>, logs_dir: PathBuf, backoff: Duratio
             return;
         }
 
-        let mut child = match spawn_service(&entry.spec).await {
-            Ok(child) => child,
+        let (mut child, scope_unit) = match spawn_service(&entry.spec).await {
+            Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(
                     service = %entry.spec.name,
@@ -433,7 +437,10 @@ async fn supervise(entry: Arc<ServiceEntry>, logs_dir: PathBuf, backoff: Duratio
         let log_path = logs_dir.join(format!("{}.log", entry.spec.name));
         spawn_log_forwarders(&mut child, &log_path);
 
-        let status = wait_supervised(&mut child, &mut stop_rx, pid).await;
+        let status = wait_supervised(&mut child, &mut stop_rx, pid, scope_unit.as_deref()).await;
+        if let Some(pid) = pid {
+            cleanup_scoped_descendants(pid, scope_unit.as_deref());
+        }
         let success = status.as_ref().is_ok_and(|s| s.success());
 
         if *stop_rx.borrow_and_update() {
@@ -485,13 +492,12 @@ async fn wait_supervised(
     child: &mut tokio::process::Child,
     stop_rx: &mut watch::Receiver<bool>,
     pid: Option<u32>,
+    scope_unit: Option<&str>,
 ) -> Result<std::process::ExitStatus, std::io::Error> {
     let mut escalated = false;
     loop {
         if *stop_rx.borrow_and_update() && !escalated {
-            if let Some(pid) = pid {
-                signal_terminate(pid);
-            }
+            signal_terminate_scoped(pid, scope_unit);
             escalated = true;
         }
 
@@ -499,9 +505,7 @@ async fn wait_supervised(
             match tokio::time::timeout(STOP_GRACE, child.wait()).await {
                 Ok(status) => return status,
                 Err(_) => {
-                    if let Some(pid) = pid {
-                        signal_kill_group(pid);
-                    }
+                    signal_kill_scoped(pid, scope_unit);
                     let _ = child.start_kill();
                     return child.wait().await;
                 }
@@ -515,25 +519,27 @@ async fn wait_supervised(
     }
 }
 
-async fn spawn_service(spec: &ManagedServiceSpec) -> Result<tokio::process::Child, CoreError> {
-    let mut command = Command::new(&spec.command);
-    command.args(&spec.args);
+async fn spawn_service(
+    spec: &ManagedServiceSpec,
+) -> Result<(tokio::process::Child, Option<String>), CoreError> {
+    let (mut command, scope_unit) = build_scoped_tokio_command(
+        ScopeCategory::Service,
+        &spec.name,
+        &spec.command,
+        &spec.args,
+        SERVICE_TASKS_MAX,
+    );
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        // Isolate managed services in their own process group so teardown stops
-        // child workers along with the root process.
-        command.process_group(0);
-    }
     if let Some(dir) = &spec.working_dir {
         command.current_dir(dir);
     }
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    command.spawn().map_err(CoreError::Io)
+    let child = command.spawn().map_err(CoreError::Io)?;
+    Ok((child, scope_unit))
 }
 
 /// Appends stdout and stderr to the service log file for this run.
@@ -607,42 +613,5 @@ fn drain(stream: Option<impl tokio::io::AsyncRead + Send + Unpin + 'static>) {
                 }
             }
         });
-    }
-}
-
-fn signal_terminate(pid: u32) {
-    #[cfg(unix)]
-    {
-        // Send SIGTERM to the entire process group (-pid); fallback to pid if
-        // the group no longer exists.
-        //
-        // Safety: libc::kill only sends a signal to the given pid/pgid; it
-        // cannot cause memory unsafety. Stale ids fail with ESRCH.
-        #[allow(unsafe_code)]
-        let rc = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
-        if rc != 0 {
-            #[allow(unsafe_code)]
-            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-    }
-}
-
-fn signal_kill_group(pid: u32) {
-    #[cfg(unix)]
-    {
-        // Escalate to SIGKILL on the full process group after STOP_GRACE.
-        //
-        // Safety: libc::kill only signals the process group and cannot cause
-        // memory unsafety.
-        #[allow(unsafe_code)]
-        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
     }
 }

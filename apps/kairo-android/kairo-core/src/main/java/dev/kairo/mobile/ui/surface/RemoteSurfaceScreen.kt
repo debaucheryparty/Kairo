@@ -10,23 +10,30 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -37,12 +44,15 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +66,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,12 +74,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -79,6 +94,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -93,7 +109,9 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.kairo_client_ffi.FfiClientEvent
+import uniffi.kairo_client_ffi.FfiRemoteSurface
 import uniffi.kairo_client_ffi.FfiSurfaceInput
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val CODEC_H264 = "h264"
@@ -114,7 +132,11 @@ private const val BUTTON_LEFT = 0
 private const val BUTTON_RIGHT = 2
 
 private const val DPI_DEFAULT = 96
-private val DPI_OPTIONS = listOf(96, 144, 192)
+private val DPI_OPTIONS = listOf(96, 144, 192, 240)
+
+private const val MIN_ZOOM = 1f
+private const val MAX_ZOOM = 3f
+private const val ZOOM_ACTIVE_THRESHOLD = 1.05f
 
 private const val CONFIGURE_DEBOUNCE_MS = 250L
 private const val MAX_IME_BUFFER = 64
@@ -130,8 +152,9 @@ private const val DEFAULT_ASPECT = 16f / 9f
  *
  * Input is sent through [KairoRepository.sendInput] in either *Direct Touch* mode (absolute
  * widget → remote frame coordinates) or *Virtual Trackpad* mode (relative deltas, tap to
- * click, two finger wheel scrolling). A real IME bridge plus a compact quick key bar cover
- * keyboard driven remote apps.
+ * click, two finger wheel scrolling). A multi-surface switcher strip, pinch/zoom virtual canvas
+ * fallback, floating trackpad cursor overlay, IME bridge, and quick key bar complete the
+ * compositor.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -139,6 +162,8 @@ fun RemoteSurfaceScreen(
     surfaceId: String,
     repo: KairoRepository,
     onBack: () -> Unit,
+    onSelectSurface: (String) -> Unit = {},
+    onOpenOverview: (() -> Unit)? = null,
 ) {
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val remoteSurface = surfaces.firstOrNull { it.surfaceId == surfaceId }
@@ -154,10 +179,15 @@ fun RemoteSurfaceScreen(
     val scope = rememberCoroutineScope()
 
     var trackpadMode by rememberSaveable { mutableStateOf(false) }
+    var panZoomMode by rememberSaveable { mutableStateOf(false) }
     var dpi by rememberSaveable { mutableStateOf(DPI_DEFAULT) }
     var showImeBar by rememberSaveable { mutableStateOf(false) }
 
+    var zoomScale by remember { mutableFloatStateOf(MIN_ZOOM) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
     var streamSize by remember { mutableStateOf(IntSize.Zero) }
     var codecName by remember { mutableStateOf(CODEC_H264) }
     var hasFrame by remember { mutableStateOf(false) }
@@ -190,6 +220,11 @@ fun RemoteSurfaceScreen(
         DEFAULT_ASPECT
     }
 
+    val resetZoom: () -> Unit = {
+        zoomScale = MIN_ZOOM
+        panOffset = Offset.Zero
+    }
+
     // --- lifecycle -------------------------------------------------------------------
 
     LaunchedEffect(surfaceId) {
@@ -198,6 +233,8 @@ fun RemoteSurfaceScreen(
         streamSize = IntSize.Zero
         fallbackBitmap = null
         trackpadCursor.value = Offset.Unspecified
+        zoomScale = MIN_ZOOM
+        panOffset = Offset.Zero
         runCatching { repo.focusSurface(surfaceId) }
     }
 
@@ -370,79 +407,92 @@ fun RemoteSurfaceScreen(
         }
     }
 
+    val showSurfaceBar = surfaces.size > 1 || onOpenOverview != null
+
     // --- composition -----------------------------------------------------------------
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = remoteSurface?.title?.takeIf { it.isNotBlank() } ?: "Remote surface",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = buildString {
-                                append(if (trackpadMode) "Trackpad" else "Direct touch")
-                                append(" · ")
-                                append(orientationLabel)
-                                if (remoteWidth > 0 && remoteHeight > 0) {
+            Column {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = remoteSurface?.title?.takeIf { it.isNotBlank() } ?: "Remote surface",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = buildString {
+                                    append(if (trackpadMode) "Trackpad" else "Direct touch")
                                     append(" · ")
-                                    append(remoteWidth)
-                                    append("×")
-                                    append(remoteHeight)
-                                }
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { trackpadMode = !trackpadMode }) {
-                        Icon(
-                            imageVector = if (trackpadMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                            contentDescription = "Toggle pointer mode",
-                        )
-                    }
-                    Box {
-                        TextButton(onClick = { dpiMenuExpanded = true }) {
-                            Text("$dpi dpi")
+                                    append(orientationLabel)
+                                    if (remoteWidth > 0 && remoteHeight > 0) {
+                                        append(" · ")
+                                        append(remoteWidth)
+                                        append("×")
+                                        append(remoteHeight)
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                            )
                         }
-                        DropdownMenu(
-                            expanded = dpiMenuExpanded,
-                            onDismissRequest = { dpiMenuExpanded = false },
-                        ) {
-                            DPI_OPTIONS.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text("$option dpi") },
-                                    onClick = {
-                                        dpi = option
-                                        dpiMenuExpanded = false
-                                    },
-                                    trailingIcon = {
-                                        if (dpi == option) {
-                                            Icon(Icons.Rounded.Check, contentDescription = null)
-                                        }
-                                    },
-                                )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { trackpadMode = !trackpadMode }) {
+                            Icon(
+                                imageVector = if (trackpadMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                contentDescription = "Toggle pointer mode",
+                            )
+                        }
+                        Box {
+                            TextButton(onClick = { dpiMenuExpanded = true }) {
+                                Text("$dpi dpi")
+                            }
+                            DropdownMenu(
+                                expanded = dpiMenuExpanded,
+                                onDismissRequest = { dpiMenuExpanded = false },
+                            ) {
+                                DPI_OPTIONS.forEach { option ->
+                                    DropdownMenuItem(
+                                        text = { Text("$option dpi") },
+                                        onClick = {
+                                            dpi = option
+                                            dpiMenuExpanded = false
+                                        },
+                                        trailingIcon = {
+                                            if (dpi == option) {
+                                                Icon(Icons.Rounded.Check, contentDescription = null)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
-                    }
-                    IconButton(onClick = { showImeBar = !showImeBar }) {
-                        Icon(
-                            imageVector = if (showImeBar) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                            contentDescription = "Toggle keyboard",
-                        )
-                    }
-                },
-            )
+                        IconButton(onClick = { showImeBar = !showImeBar }) {
+                            Icon(
+                                imageVector = if (showImeBar) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                                contentDescription = "Toggle keyboard",
+                            )
+                        }
+                    },
+                )
+                if (showSurfaceBar) {
+                    SurfaceSwitcherBar(
+                        surfaces = surfaces,
+                        activeSurfaceId = surfaceId,
+                        onSelectSurface = onSelectSurface,
+                        onOpenOverview = onOpenOverview,
+                    )
+                }
+            }
         },
         bottomBar = {
             Column {
@@ -456,8 +506,12 @@ fun RemoteSurfaceScreen(
                 QuickKeyBar(
                     ctrlLatched = ctrlLatched,
                     altLatched = altLatched,
+                    panZoomMode = panZoomMode,
+                    zoomScale = zoomScale,
                     onToggleCtrl = { ctrlLatched = !ctrlLatched },
                     onToggleAlt = { altLatched = !altLatched },
+                    onTogglePanZoom = { panZoomMode = !panZoomMode },
+                    onResetZoom = resetZoom,
                     onKey = onQuickKey,
                     onRightClick = onRightClick,
                     onRequestIdr = onSyncKeyframe,
@@ -466,17 +520,41 @@ fun RemoteSurfaceScreen(
             }
         },
     ) { innerPadding ->
+        val viewportTransformModifier = if (panZoomMode) {
+            Modifier.pointerInput(panZoomMode, viewportSize) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (zoomScale * zoom).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    val maxPanX = (viewportSize.width * (nextScale - 1f)) / 2f
+                    val maxPanY = (viewportSize.height * (nextScale - 1f)) / 2f
+                    zoomScale = nextScale
+                    panOffset = if (nextScale <= 1.01f) {
+                        Offset.Zero
+                    } else {
+                        Offset(
+                            x = (panOffset.x + pan.x).coerceIn(-maxPanX, maxPanX),
+                            y = (panOffset.y + pan.y).coerceIn(-maxPanY, maxPanY),
+                        )
+                    }
+                }
+            }
+        } else {
+            Modifier
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(Color.Black)
-                .onSizeChanged { viewportSize = it },
+                .clipToBounds()
+                .onSizeChanged { viewportSize = it }
+                .then(viewportTransformModifier),
             contentAlignment = Alignment.Center,
         ) {
-            val videoModifier = Modifier
-                .aspectRatio(aspect)
-                .pointerInput(trackpadMode, remoteWidth, remoteHeight) {
+            val interactionModifier = if (panZoomMode) {
+                Modifier
+            } else {
+                Modifier.pointerInput(trackpadMode, remoteWidth, remoteHeight) {
                     coroutineScope {
                         val inputQueue = Channel<FfiSurfaceInput>(Channel.UNLIMITED)
                         val senderJob = launch {
@@ -510,23 +588,56 @@ fun RemoteSurfaceScreen(
                         }
                     }
                 }
+            }
 
-            if (codecName == CODEC_H264) {
-                AndroidView(
-                    factory = { surfaceView },
-                    modifier = videoModifier,
-                )
-            } else {
-                val bitmap = fallbackBitmap
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap,
-                        contentDescription = "Remote surface",
+            Box(
+                modifier = Modifier
+                    .aspectRatio(aspect)
+                    .onSizeChanged { videoBoxSize = it }
+                    .graphicsLayer {
+                        scaleX = zoomScale
+                        scaleY = zoomScale
+                        translationX = panOffset.x
+                        translationY = panOffset.y
+                    },
+            ) {
+                val videoModifier = Modifier
+                    .fillMaxSize()
+                    .then(interactionModifier)
+
+                if (codecName == CODEC_H264) {
+                    AndroidView(
+                        factory = { surfaceView },
                         modifier = videoModifier,
-                        contentScale = ContentScale.FillBounds,
                     )
                 } else {
-                    Box(modifier = videoModifier.background(Color.Black))
+                    val bitmap = fallbackBitmap
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = "Remote surface",
+                            modifier = videoModifier,
+                            contentScale = ContentScale.FillBounds,
+                        )
+                    } else {
+                        Box(modifier = videoModifier.background(Color.Black))
+                    }
+                }
+
+                if (
+                    trackpadMode &&
+                    trackpadCursor.value != Offset.Unspecified &&
+                    remoteWidth > 0 &&
+                    remoteHeight > 0 &&
+                    videoBoxSize.width > 0 &&
+                    videoBoxSize.height > 0
+                ) {
+                    val fx = (trackpadCursor.value.x / remoteWidth.toFloat()).coerceIn(0f, 1f)
+                    val fy = (trackpadCursor.value.y / remoteHeight.toFloat()).coerceIn(0f, 1f)
+                    TrackpadCursorOverlay(
+                        xPx = (fx * videoBoxSize.width).roundToInt(),
+                        yPx = (fy * videoBoxSize.height).roundToInt(),
+                    )
                 }
             }
 
@@ -546,20 +657,171 @@ fun RemoteSurfaceScreen(
                 }
             }
 
-            Surface(
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(8.dp),
-                color = Color.Black.copy(alpha = 0.5f),
-                shape = MaterialTheme.shapes.small,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = if (trackpadMode) "Trackpad" else "Direct touch",
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                Surface(
+                    color = Color.Black.copy(alpha = 0.55f),
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = if (trackpadMode) "Trackpad" else "Direct touch",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+
+                Surface(
+                    color = if (panZoomMode) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                    } else {
+                        Color.Black.copy(alpha = 0.55f)
+                    },
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.clickable { panZoomMode = !panZoomMode },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomIn,
+                            contentDescription = null,
+                            tint = if (panZoomMode) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                Color.White
+                            },
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = if (panZoomMode) {
+                                "Pan/Zoom ${String.format(Locale.US, "%.1fx", zoomScale)}"
+                            } else {
+                                "Fit"
+                            },
+                            color = if (panZoomMode) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                Color.White
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+
+                if (zoomScale > ZOOM_ACTIVE_THRESHOLD) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f),
+                        shape = CircleShape,
+                        modifier = Modifier.clickable(onClick = resetZoom),
+                    ) {
+                        Text(
+                            text = "Reset 1x",
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SurfaceSwitcherBar(
+    surfaces: List<FfiRemoteSurface>,
+    activeSurfaceId: String,
+    onSelectSurface: (String) -> Unit,
+    onOpenOverview: (() -> Unit)?,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 1.dp,
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                surfaces.forEach { surface ->
+                    val selected = surface.surfaceId == activeSurfaceId
+                    val label = surface.title.ifBlank {
+                        surface.appId.ifBlank { surface.surfaceId.take(8) }
+                    }
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectSurface(surface.surfaceId) },
+                        label = {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
+                if (onOpenOverview != null) {
+                    AssistChip(
+                        onClick = onOpenOverview,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.ViewCarousel,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("Overview") },
+                    )
+                }
+            }
+            HorizontalDivider()
+        }
+    }
+}
+
+@Composable
+private fun TrackpadCursorOverlay(
+    xPx: Int,
+    yPx: Int,
+) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Canvas(
+            modifier = Modifier
+                .offset { IntOffset(xPx, yPx) }
+                .size(22.dp),
+        ) {
+            val pointer = Path().apply {
+                moveTo(0f, 0f)
+                lineTo(0f, size.height * 0.85f)
+                lineTo(size.width * 0.30f, size.height * 0.64f)
+                lineTo(size.width * 0.56f, size.height * 0.96f)
+                lineTo(size.width * 0.72f, size.height * 0.86f)
+                lineTo(size.width * 0.48f, size.height * 0.54f)
+                lineTo(size.width * 0.82f, size.height * 0.50f)
+                close()
+            }
+            drawPath(
+                path = pointer,
+                color = Color(0xFF0B0F14),
+                style = Stroke(width = 4.5f),
+            )
+            drawPath(
+                path = pointer,
+                color = Color(0xFF8CF7E4),
+            )
         }
     }
 }
@@ -921,8 +1183,12 @@ private fun ImeInputBar(
 private fun QuickKeyBar(
     ctrlLatched: Boolean,
     altLatched: Boolean,
+    panZoomMode: Boolean,
+    zoomScale: Float,
     onToggleCtrl: () -> Unit,
     onToggleAlt: () -> Unit,
+    onTogglePanZoom: () -> Unit,
+    onResetZoom: () -> Unit,
     onKey: (String) -> Unit,
     onRightClick: () -> Unit,
     onRequestIdr: () -> Unit,
@@ -942,6 +1208,14 @@ private fun QuickKeyBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            FilterChip(
+                selected = panZoomMode,
+                onClick = onTogglePanZoom,
+                label = { Text(if (panZoomMode) "Pan/Zoom" else "Fit") },
+            )
+            if (zoomScale > ZOOM_ACTIVE_THRESHOLD) {
+                QuickKeyChip(label = "Reset 1x", onClick = onResetZoom)
+            }
             QuickKeyChip(label = "Esc") { onKey("Escape") }
             QuickKeyChip(label = "Tab") { onKey("Tab") }
             FilterChip(

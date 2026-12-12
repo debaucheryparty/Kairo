@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::encoder::{H264StreamEncoder, is_ffmpeg_x264_available};
@@ -57,9 +57,6 @@ enum WaylandCommand {
     Input {
         event: GuiInputEvent,
     },
-    Close {
-        surface_id: String,
-    },
     Refresh {
         surface_id: Option<String>,
         force_keyframe: bool,
@@ -70,18 +67,20 @@ enum WaylandCommand {
         orientation: String,
     },
     SpawnedApp {
+        surface_id: String,
         pid: u32,
         app_id: String,
         title: String,
     },
     ProcessExited {
-        pid: u32,
+        surface_id: String,
     },
 }
 
 #[derive(Clone, Debug)]
 struct WaylandTrackedSurface {
     surface_id: String,
+    pid: u32,
     app_id: String,
     title: String,
     width: u32,
@@ -93,14 +92,15 @@ struct WaylandTrackedSurface {
 
 pub struct WaylandBackend {
     wayland_display: RwLock<String>,
-    runtime_dir: PathBuf,
+    runtime_dir: Mutex<Option<tempfile::TempDir>>,
+    start_lock: Mutex<()>,
+    running_apps: Arc<RwLock<HashMap<String, watch::Sender<()>>>>,
     running: Arc<AtomicBool>,
     compositor_child: RwLock<Option<tokio::process::Child>>,
     frame_tx: broadcast::Sender<SurfaceDamageFrame>,
     lifecycle_tx: broadcast::Sender<SurfaceLifecycleNotification>,
     surfaces: Arc<RwLock<HashMap<String, RemoteSurface>>>,
     processes: Arc<RwLock<HashMap<u32, ApplicationProcess>>>,
-    pid_to_app: Arc<RwLock<HashMap<u32, String>>>,
     cmd_tx: mpsc::Sender<WaylandCommand>,
     cmd_rx: Mutex<Option<mpsc::Receiver<WaylandCommand>>>,
     stream_codec: Arc<AtomicU8>,
@@ -111,7 +111,6 @@ pub struct WaylandBackend {
 impl WaylandBackend {
     #[must_use]
     pub fn new(wayland_display: Option<String>) -> Self {
-        let runtime_dir = default_runtime_dir();
         let display = wayland_display
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| format!("kairo-wayland-{}", std::process::id()));
@@ -121,14 +120,15 @@ impl WaylandBackend {
 
         Self {
             wayland_display: RwLock::new(display),
-            runtime_dir,
+            runtime_dir: Mutex::new(None),
+            start_lock: Mutex::new(()),
+            running_apps: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             compositor_child: RwLock::new(None),
             frame_tx,
             lifecycle_tx,
             surfaces: Arc::new(RwLock::new(HashMap::new())),
             processes: Arc::new(RwLock::new(HashMap::new())),
-            pid_to_app: Arc::new(RwLock::new(HashMap::new())),
             cmd_tx,
             cmd_rx: Mutex::new(Some(cmd_rx)),
             stream_codec: Arc::new(AtomicU8::new(codec_to_u8(StreamCodec::RawRgba))),
@@ -141,19 +141,18 @@ impl WaylandBackend {
         u8_to_codec(self.stream_codec.load(Ordering::Relaxed))
     }
 
-    async fn ensure_compositor_running(&self) -> Result<(), GuiError> {
-        let display_name = self.wayland_display.read().await.clone();
-        if self.runtime_dir.join(&display_name).exists() {
-            debug!(%display_name, "Wayland socket already exists");
-            return Ok(());
+    async fn start_compositor(&self) -> Result<tempfile::TempDir, GuiError> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("kairo-wl-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-
-        if let Err(e) = std::fs::create_dir_all(&self.runtime_dir) {
-            return Err(GuiError::SpawnError(format!(
-                "cannot create XDG_RUNTIME_DIR {}: {e}",
-                self.runtime_dir.display()
-            )));
-        }
+        let runtime = builder.tempdir().map_err(|e| {
+            GuiError::SpawnError(format!("cannot create Wayland runtime directory: {e}"))
+        })?;
+        let runtime_dir = runtime.path();
 
         let compositor = detect_wayland_compositor().ok_or_else(|| {
             GuiError::SpawnError(
@@ -161,7 +160,7 @@ impl WaylandBackend {
             )
         })?;
 
-        let sway_cfg_path = self.runtime_dir.join("kairo-sway.conf");
+        let sway_cfg_path = runtime_dir.join("kairo-sway.conf");
         if compositor == WaylandCompositor::Sway {
             let cfg = build_sway_headless_config(DEFAULT_WIDTH, DEFAULT_HEIGHT);
             std::fs::write(&sway_cfg_path, cfg).map_err(|e| {
@@ -174,64 +173,60 @@ impl WaylandBackend {
 
         let spec = build_compositor_launch_spec(
             compositor,
-            &self.runtime_dir,
+            runtime_dir,
             Some(&sway_cfg_path),
             DEFAULT_WIDTH,
             DEFAULT_HEIGHT,
         );
 
-        let before = list_wayland_sockets(&self.runtime_dir);
         let mut cmd = tokio::process::Command::new(spec.program);
-        cmd.args(&spec.args);
+        cmd.args(&spec.args)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("SWAYSOCK")
+            .kill_on_drop(true);
+        kairo_core::apply_unix_process_fallback(&mut cmd);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             GuiError::SpawnError(format!(
                 "failed to launch headless compositor {}: {e}",
                 spec.program
             ))
         })?;
 
-        {
-            let mut lock = self.compositor_child.write().await;
-            *lock = Some(child);
-        }
-
         for _ in 0..50 {
-            let current = list_wayland_sockets(&self.runtime_dir);
-            if let Some(created) = current.into_iter().find(|s| !before.contains(s)) {
-                let mut d = self.wayland_display.write().await;
-                *d = created;
-                return Ok(());
+            if let Some(display) = list_wayland_sockets(runtime_dir).into_iter().next() {
+                *self.wayland_display.write().await = display;
+                *self.compositor_child.write().await = Some(child);
+                return Ok(runtime);
             }
-            if self.runtime_dir.join("wayland-0").exists() {
-                let mut d = self.wayland_display.write().await;
-                *d = "wayland-0".to_string();
-                return Ok(());
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         Err(GuiError::ConnectionError(format!(
-            "Wayland compositor {} started without creating a socket in {}",
-            spec.program,
-            self.runtime_dir.display()
+            "Wayland compositor {} did not create a socket",
+            spec.program
         )))
     }
 }
 
-fn default_runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+impl Drop for WaylandBackend {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        let child = self.compositor_child.get_mut();
+        if let Some(child) = child {
+            kairo_core::signal_kill_scoped(child.id(), None);
         }
     }
-    std::env::temp_dir().join(format!("kairo-xdg-{}", std::process::id()))
 }
 
 fn list_wayland_sockets(runtime_dir: &Path) -> Vec<String> {
@@ -498,6 +493,8 @@ fn capture_grim_frame(runtime_dir: &Path, display: &str) -> Option<(u32, u32, Ve
         .args(["-t", "ppm", "-"])
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", display)
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("SWAYSOCK")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .output()
@@ -509,10 +506,29 @@ fn capture_grim_frame(runtime_dir: &Path, display: &str) -> Option<(u32, u32, Ve
 }
 
 fn run_wayland_tool(program: &str, args: &[String], runtime_dir: &Path, display: &str) -> bool {
-    let Ok(status) = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command.env_remove("SWAYSOCK");
+    if program == "swaymsg" {
+        let socket = std::fs::read_dir(runtime_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("sway-ipc.") && name.ends_with(".sock"))
+            });
+        let Some(socket) = socket else { return false };
+        command.arg("-s").arg(socket);
+    }
+    let Ok(status) = command
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", display)
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("SWAYSOCK")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -658,11 +674,14 @@ impl RemoteGuiBackend for WaylandBackend {
     }
 
     async fn start(&self) -> Result<(), GuiError> {
+        let _start = self.start_lock.lock().await;
         if self.running.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        self.ensure_compositor_running().await?;
+        let runtime = self.start_compositor().await?;
+        let runtime_dir = runtime.path().to_path_buf();
+        *self.runtime_dir.lock().await = Some(runtime);
 
         let cmd_rx_opt = self.cmd_rx.lock().await.take();
         let Some(mut cmd_rx) = cmd_rx_opt else {
@@ -671,7 +690,6 @@ impl RemoteGuiBackend for WaylandBackend {
 
         self.running.store(true, Ordering::Relaxed);
         let running_clone = self.running.clone();
-        let runtime_dir = self.runtime_dir.clone();
         let display_name = self.wayland_display.read().await.clone();
         let dpi_atomic = self.dpi_scale.clone();
         let codec_atomic = self.stream_codec.clone();
@@ -688,10 +706,15 @@ impl RemoteGuiBackend for WaylandBackend {
             while running_clone.load(Ordering::Relaxed) {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        WaylandCommand::SpawnedApp { pid, app_id, title } => {
-                            let surface_id = format!("wl-{pid}");
+                        WaylandCommand::SpawnedApp {
+                            surface_id,
+                            pid,
+                            app_id,
+                            title,
+                        } => {
                             let entry = WaylandTrackedSurface {
                                 surface_id: surface_id.clone(),
+                                pid,
                                 app_id: app_id.clone(),
                                 title: title.clone(),
                                 width: DEFAULT_WIDTH,
@@ -712,6 +735,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                 state: SurfaceLifecycleState::Created,
                                 is_transient: false,
                                 parent_surface_id: None,
+                                pid: Some(pid),
                             };
                             let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
                                 surface,
@@ -756,6 +780,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                         state: SurfaceLifecycleState::Configured,
                                         is_transient: false,
                                         parent_surface_id: None,
+                                        pid: Some(surf.pid),
                                     },
                                     state: SurfaceLifecycleState::Configured,
                                 });
@@ -793,6 +818,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                         state: SurfaceLifecycleState::Focused,
                                         is_transient: false,
                                         parent_surface_id: None,
+                                        pid: Some(surf.pid),
                                     },
                                     state: SurfaceLifecycleState::Focused,
                                 });
@@ -800,26 +826,6 @@ impl RemoteGuiBackend for WaylandBackend {
                         }
                         WaylandCommand::Input { event } => {
                             dispatch_wayland_input(&runtime_dir, &display_name, event);
-                        }
-                        WaylandCommand::Close { surface_id } => {
-                            encoders.remove(&surface_id);
-                            if let Some(surf) = tracked.remove(&surface_id) {
-                                let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
-                                    surface: RemoteSurface {
-                                        surface_id: surf.surface_id,
-                                        app_id: surf.app_id,
-                                        title: surf.title,
-                                        x: 0,
-                                        y: 0,
-                                        width: surf.width,
-                                        height: surf.height,
-                                        state: SurfaceLifecycleState::Destroyed,
-                                        is_transient: false,
-                                        parent_surface_id: None,
-                                    },
-                                    state: SurfaceLifecycleState::Destroyed,
-                                });
-                            }
                         }
                         WaylandCommand::Refresh {
                             surface_id,
@@ -834,10 +840,9 @@ impl RemoteGuiBackend for WaylandBackend {
                                 }
                             }
                         }
-                        WaylandCommand::ProcessExited { pid } => {
-                            let target_sid = format!("wl-{pid}");
-                            encoders.remove(&target_sid);
-                            if let Some(surf) = tracked.remove(&target_sid) {
+                        WaylandCommand::ProcessExited { surface_id } => {
+                            encoders.remove(&surface_id);
+                            if let Some(surf) = tracked.remove(&surface_id) {
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
                                     surface: RemoteSurface {
                                         surface_id: surf.surface_id,
@@ -850,6 +855,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                         state: SurfaceLifecycleState::Destroyed,
                                         is_transient: false,
                                         parent_surface_id: None,
+                                        pid: Some(surf.pid),
                                     },
                                     state: SurfaceLifecycleState::Destroyed,
                                 });
@@ -963,6 +969,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                 state: SurfaceLifecycleState::Created,
                                 is_transient: false,
                                 parent_surface_id: None,
+                                pid: Some(s.pid),
                             },
                         )
                     })
@@ -994,18 +1001,35 @@ impl RemoteGuiBackend for WaylandBackend {
         args: &[String],
         working_directory: &str,
     ) -> Result<u32, GuiError> {
+        self.spawn_app_owned(app_id, exec, args, working_directory, None)
+            .await
+    }
+
+    async fn spawn_app_owned(
+        &self,
+        app_id: &str,
+        exec: &str,
+        args: &[String],
+        working_directory: &str,
+        owner_id: Option<&str>,
+    ) -> Result<u32, GuiError> {
         let mut parts = exec.split_whitespace();
         let binary = parts.next().unwrap_or(app_id);
-        let mut cmd = tokio::process::Command::new(binary);
-
-        for arg in parts {
-            if !arg.starts_with('%') {
-                cmd.arg(arg);
-            }
-        }
+        let mut resolved_args: Vec<String> = parts
+            .filter(|arg| !arg.starts_with('%'))
+            .map(ToString::to_string)
+            .collect();
         for arg in args {
-            cmd.arg(arg);
+            resolved_args.push(arg.clone());
         }
+
+        let (mut cmd, scope_unit) = kairo_core::build_scoped_tokio_command(
+            kairo_core::ScopeCategory::App,
+            app_id,
+            binary,
+            &resolved_args,
+            256,
+        );
         if !working_directory.is_empty() {
             cmd.current_dir(working_directory);
         }
@@ -1014,7 +1038,13 @@ impl RemoteGuiBackend for WaylandBackend {
         let dpi = self.dpi_scale.load(Ordering::Relaxed);
         let scale_factor = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
 
-        cmd.env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        let runtime = self.runtime_dir.lock().await;
+        let runtime_dir = runtime.as_ref().ok_or_else(|| {
+            GuiError::ConnectionError("Wayland backend is not running".to_string())
+        })?;
+        cmd.env("XDG_RUNTIME_DIR", runtime_dir.path());
+        cmd.env_remove("WAYLAND_SOCKET");
+        cmd.env_remove("SWAYSOCK");
         cmd.env("WAYLAND_DISPLAY", &display_name);
         cmd.env("GDK_BACKEND", "wayland");
         cmd.env("QT_QPA_PLATFORM", "wayland");
@@ -1031,7 +1061,7 @@ impl RemoteGuiBackend for WaylandBackend {
             .map_err(|e| GuiError::SpawnError(format!("Failed to spawn {exec}: {e}")))?;
 
         let pid = child.id().unwrap_or(0);
-        let surface_id = format!("wl-{pid}");
+        let surface_id = format!("wl-{pid}-{}", uuid::Uuid::new_v4().simple());
         let start_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1043,18 +1073,21 @@ impl RemoteGuiBackend for WaylandBackend {
             state: "running".to_string(),
             start_time,
             exit_code: None,
-            surface_ids: vec![surface_id],
+            surface_ids: vec![surface_id.clone()],
+            owner_id: owner_id.map(ToString::to_string),
         };
 
         self.processes.write().await.insert(pid, app_proc);
-        self.pid_to_app
+        let (close, shutdown) = watch::channel(());
+        self.running_apps
             .write()
             .await
-            .insert(pid, app_id.to_string());
+            .insert(surface_id.clone(), close);
 
         let _ = self
             .cmd_tx
             .send(WaylandCommand::SpawnedApp {
+                surface_id: surface_id.clone(),
                 pid,
                 app_id: app_id.to_string(),
                 title: app_id.to_string(),
@@ -1062,18 +1095,21 @@ impl RemoteGuiBackend for WaylandBackend {
             .await;
 
         let cmd_tx_clone = self.cmd_tx.clone();
-        let pid_to_app_clone = self.pid_to_app.clone();
+        let running_apps = Arc::downgrade(&self.running_apps);
         let processes_clone = self.processes.clone();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let status =
+                super::wait_for_app(&mut child, pid, scope_unit.as_deref(), shutdown).await;
             let exit_code = status.ok().and_then(|s| s.code());
-            pid_to_app_clone.write().await.remove(&pid);
+            if let Some(running_apps) = running_apps.upgrade() {
+                running_apps.write().await.remove(&surface_id);
+            }
             if let Some(p) = processes_clone.write().await.get_mut(&pid) {
                 p.state = "exited".to_string();
                 p.exit_code = exit_code;
             }
             let _ = cmd_tx_clone
-                .send(WaylandCommand::ProcessExited { pid })
+                .send(WaylandCommand::ProcessExited { surface_id })
                 .await;
         });
 
@@ -1166,17 +1202,7 @@ impl RemoteGuiBackend for WaylandBackend {
     }
 
     async fn close_surface(&self, surface_id: &str) -> Result<bool, GuiError> {
-        let existed = {
-            let lock = self.surfaces.read().await;
-            lock.contains_key(surface_id)
-        };
-        let _ = self
-            .cmd_tx
-            .send(WaylandCommand::Close {
-                surface_id: surface_id.to_string(),
-            })
-            .await;
-        Ok(existed)
+        Ok(self.running_apps.write().await.remove(surface_id).is_some())
     }
 
     async fn list_surfaces(&self) -> Vec<RemoteSurface> {

@@ -226,7 +226,12 @@ async fn test_token_lifecycle_and_core_rpcs_over_ws() {
         auth_token: Some("bootstrap-secret-token".to_string()),
         ..Default::default()
     });
-    let tokens = Arc::new(TokenManager::new(config.auth_token.clone(), false));
+    let token_state = temp.path().join("state/tokens.json");
+    let tokens = Arc::new(TokenManager::with_state_path(
+        config.auth_token.clone(),
+        false,
+        token_state.clone(),
+    ));
     let core = make_shared_core(&config.data_dir);
 
     let tokens_srv = Arc::clone(&tokens);
@@ -234,14 +239,23 @@ async fn test_token_lifecycle_and_core_rpcs_over_ws() {
     let cfg_srv = Arc::clone(&config);
     let server_handle = tokio::spawn(async move {
         // Handle 4 sequential client connections
-        for _ in 0..4 {
+        for connection in 0..4 {
+            let tokens = if connection == 3 {
+                Arc::new(TokenManager::with_state_path(
+                    cfg_srv.auth_token.clone(),
+                    false,
+                    token_state.clone(),
+                ))
+            } else {
+                Arc::clone(&tokens_srv)
+            };
             let (stream, _) = listener.accept().await.expect("accept");
             let ws = accept_async_with_config(stream, Some(hardened_ws_config()))
                 .await
                 .expect("ws accept");
             let mut session = Session::with_core_and_tokens(
                 Arc::clone(&cfg_srv),
-                Arc::clone(&tokens_srv),
+                tokens,
                 Arc::clone(&core_srv),
                 Arc::new(kairo_agent::PtyManager::new()),
                 Arc::new(kairo_agent::AppManager::new()),
@@ -379,9 +393,12 @@ async fn test_token_lifecycle_and_core_rpcs_over_ws() {
     .await;
     let revoke_resp = AuthRevokeTokenResponse::decode(revoke_msg.payload).expect("decode revoke");
     assert!(revoke_resp.revoked);
-    ws2.close(None).await.expect("close");
+    let ended = timeout(Duration::from_secs(5), ws2.next())
+        .await
+        .expect("revoked connection should terminate");
+    assert!(!matches!(ended, Some(Ok(WsMessage::Binary(_)))));
 
-    // Connection 4: revoked token rejected
+    // Connection 4: a freshly loaded token manager rejects the revoked token
     let (mut ws3, _) = connect_async(format!("ws://{addr}"))
         .await
         .expect("connect");

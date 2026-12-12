@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,7 +156,6 @@ pub struct Server {
     tokens: Arc<TokenManager>,
     core: Arc<KairoCore>,
     pty: Arc<PtyManager>,
-    app: Arc<AppManager>,
     gpu: Arc<GpuManager>,
     media: Arc<MediaManager>,
     notification: Arc<NotificationManager>,
@@ -165,10 +165,17 @@ pub struct Server {
 impl Server {
     #[must_use]
     pub fn new(mut config: AgentConfig) -> Self {
-        if !config.no_auth && config.auth_token.is_none() {
+        if !config.no_auth {
             config.auth_token = config.resolved_auth_token();
         }
-        let tokens = Arc::new(TokenManager::new(config.auth_token.clone(), config.no_auth));
+        let tokens_state_path = Path::new(&config.data_dir)
+            .join("state")
+            .join("tokens.json");
+        let tokens = Arc::new(TokenManager::with_state_path(
+            config.auth_token.clone(),
+            config.no_auth,
+            tokens_state_path,
+        ));
         let config = Arc::new(config);
 
         // One core per agent process: sessions share the managed userspace,
@@ -185,13 +192,11 @@ impl Server {
             },
         ));
 
-        let gui_backend = config.gui_backend;
         Self {
             config,
             tokens,
             core,
             pty: Arc::new(PtyManager::new()),
-            app: Arc::new(AppManager::from_preference(gui_backend)),
             gpu: Arc::new(GpuManager::new()),
             media: Arc::new(MediaManager::new()),
             notification: Arc::new(NotificationManager::new()),
@@ -295,7 +300,7 @@ impl Server {
                     let tokens = Arc::clone(&self.tokens);
                     let core = Arc::clone(&self.core);
                     let pty = Arc::clone(&self.pty);
-                    let app = Arc::clone(&self.app);
+                    let app = Arc::new(AppManager::from_preference(config.gui_backend));
                     let gpu = Arc::clone(&self.gpu);
                     let media = Arc::clone(&self.media);
                     let notification = Arc::clone(&self.notification);
@@ -369,7 +374,7 @@ impl Server {
                     let tokens = Arc::clone(&self.tokens);
                     let core = Arc::clone(&self.core);
                     let pty = Arc::clone(&self.pty);
-                    let app = Arc::clone(&self.app);
+                    let app = Arc::new(AppManager::from_preference(config.gui_backend));
                     let gpu = Arc::clone(&self.gpu);
                     let media = Arc::clone(&self.media);
                     let notification = Arc::clone(&self.notification);

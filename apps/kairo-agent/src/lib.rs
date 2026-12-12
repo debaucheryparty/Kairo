@@ -8,7 +8,7 @@
 pub mod app_manager;
 pub mod auth;
 pub mod config;
-pub mod fs;
+mod fs_watch;
 pub mod gpu;
 pub mod gui;
 pub mod logging;
@@ -22,9 +22,8 @@ pub mod session;
 pub mod system;
 
 pub use app_manager::{AppError, AppManager};
-pub use auth::TokenManager;
+pub use auth::{ActorPrincipal, TokenManager};
 pub use config::{AgentConfig, GuiBackendPreference};
-pub use fs::{FilesystemHandler, FsError};
 pub use gpu::{GpuError, GpuManager};
 pub use gui::wayland::WaylandBackend;
 pub use gui::x11::X11Backend;

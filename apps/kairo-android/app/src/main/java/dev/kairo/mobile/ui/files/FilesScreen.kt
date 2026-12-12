@@ -707,17 +707,17 @@ internal fun rootPath(scope: FfiFsScope): String = when (scope) {
 
 /** Root-to-leaf breadcrumb pairs of (navigable path, label). */
 internal fun breadcrumbs(path: String): List<Pair<String, String>> {
-    if (path.isBlank()) return listOf("" to "/")
+    if (path.isBlank()) return listOf("" to "root")
     val absolute = path.startsWith("/")
     val segments = path.split('/').filter { it.isNotBlank() }
     val crumbs = mutableListOf<Pair<String, String>>()
-    var current = if (absolute) "" else ""
-    crumbs += current to "/"
+    var current = if (absolute) "/" else ""
+    crumbs += current to "root"
     segments.forEach { segment ->
-        current = if (current.isEmpty()) {
-            if (absolute) "/$segment" else segment
-        } else {
-            "$current/$segment"
+        current = when {
+            current.isEmpty() -> segment
+            current == "/" -> "/$segment"
+            else -> "$current/$segment"
         }
         crumbs += current to segment
     }

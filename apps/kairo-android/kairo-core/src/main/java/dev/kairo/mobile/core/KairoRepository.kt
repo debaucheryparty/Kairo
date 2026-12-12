@@ -106,6 +106,13 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     private val _terminalBacklogs = MutableStateFlow<Map<String, String>>(emptyMap())
     val terminalBacklogs: StateFlow<Map<String, String>> = _terminalBacklogs.asStateFlow()
 
+    private val _ptyOutputEvents = MutableSharedFlow<Pair<String, ByteArray>>(
+        replay = 0,
+        extraBufferCapacity = PTY_OUTPUT_BUFFER,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val ptyOutputEvents: SharedFlow<Pair<String, ByteArray>> = _ptyOutputEvents.asSharedFlow()
+
     private val _activeSurfaceFrames = MutableSharedFlow<FfiClientEvent.SurfaceFrame>(
         replay = 0,
         extraBufferCapacity = SURFACE_FRAME_BUFFER,
@@ -460,7 +467,12 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                 }
             }
             is FfiClientEvent.SurfaceLifecycle -> applySurfaceLifecycle(event)
-            is FfiClientEvent.TerminalOutput -> appendTerminalBytes(event.ptyId, event.data)
+            is FfiClientEvent.TerminalOutput -> {
+                if (event.data.isNotEmpty()) {
+                    _ptyOutputEvents.tryEmit(event.ptyId to event.data)
+                }
+                appendTerminalBytes(event.ptyId, event.data)
+            }
             is FfiClientEvent.Notification -> upsertNotification(event)
             is FfiClientEvent.MediaState -> upsertMediaPlayer(event)
             is FfiClientEvent.KeyframeRequested -> Unit
@@ -599,6 +611,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         const val CLIENT_ID = "kairo-android"
         const val CONNECT_TIMEOUT_MS: ULong = 15_000uL
         const val EVENT_BUFFER = 512
+        const val PTY_OUTPUT_BUFFER = 512
         const val SURFACE_FRAME_BUFFER = 64
         const val TERMINAL_BACKLOG_CHARS = 64 * 1024
         const val MAX_NOTIFICATIONS = 64

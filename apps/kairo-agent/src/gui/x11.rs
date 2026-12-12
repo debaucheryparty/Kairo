@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::composite::{self, Redirect};
@@ -21,6 +23,7 @@ use super::{
 
 const DEFAULT_FPS_HINT: u32 = 30;
 const SHIFT_KEYSYM: u32 = 0xFFE1;
+const X11_COOKIE_AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 enum X11Command {
     Configure {
@@ -98,7 +101,7 @@ fn u8_to_codec(val: u8) -> StreamCodec {
     }
 }
 
-fn apply_xrdb_dpi_blocking(display: &str, dpi: u32) {
+fn apply_xrdb_dpi_blocking(display: &str, auth: &Path, dpi: u32) {
     let dpi = dpi.clamp(72, 480);
     let xrdb_res = format!(
         "Xft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\nXft.rgba: rgb\nXft.dpi: {dpi}\n"
@@ -106,6 +109,7 @@ fn apply_xrdb_dpi_blocking(display: &str, dpi: u32) {
     if let Ok(mut child) = std::process::Command::new("xrdb")
         .arg("-merge")
         .env("DISPLAY", display)
+        .env("XAUTHORITY", auth)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -119,13 +123,14 @@ fn apply_xrdb_dpi_blocking(display: &str, dpi: u32) {
     }
 }
 
-fn try_resize_virtual_screen(display: &str, width: u32, height: u32) {
+fn try_resize_virtual_screen(display: &str, auth: &Path, width: u32, height: u32) {
     let w = width.clamp(320, 3840);
     let h = height.clamp(240, 2160);
     let mode_arg = format!("{w}x{h}");
     let _ = std::process::Command::new("xrandr")
         .args(["--fb", &mode_arg])
         .env("DISPLAY", display)
+        .env("XAUTHORITY", auth)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -283,8 +288,52 @@ impl KeycodeMapper {
     }
 }
 
+struct X11Display {
+    address: String,
+    auth: tempfile::NamedTempFile,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    cookie: [u8; 16],
+}
+
+impl X11Display {
+    fn new(address: String, auth: tempfile::NamedTempFile, cookie: [u8; 16]) -> Self {
+        Self {
+            address,
+            auth,
+            cookie,
+        }
+    }
+
+    #[cfg(unix)]
+    fn connect(&self) -> Result<x11rb::rust_connection::RustConnection, GuiError> {
+        use std::os::unix::net::UnixStream;
+        use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+        let socket = format!("/tmp/.X11-unix/X{}", self.address.trim_start_matches(':'));
+        let stream = UnixStream::connect(socket)
+            .and_then(DefaultStream::from_unix_stream)
+            .map_err(|e| GuiError::ConnectionError(e.to_string()))?;
+        RustConnection::connect_to_stream_with_auth_info(
+            stream.0,
+            0,
+            X11_COOKIE_AUTH.to_vec(),
+            self.cookie.to_vec(),
+        )
+        .map_err(|e| GuiError::ConnectionError(e.to_string()))
+    }
+    #[cfg(not(unix))]
+    fn connect(&self) -> Result<x11rb::rust_connection::RustConnection, GuiError> {
+        Err(GuiError::ConnectionError(
+            "Xvfb requires Unix sockets".into(),
+        ))
+    }
+}
+
 pub struct X11Backend {
-    display: String,
+    preferred_display: Option<String>,
+    display: OnceCell<X11Display>,
+    start_lock: Mutex<()>,
+    shutdown: watch::Sender<()>,
     running: Arc<AtomicBool>,
     stream_codec: Arc<AtomicU8>,
     dpi_scale: Arc<AtomicU32>,
@@ -307,8 +356,6 @@ impl X11Backend {
 
     #[must_use]
     pub fn with_codec(display: Option<String>, codec: StreamCodec) -> Self {
-        let display_str = Self::find_available_display(display.as_deref());
-
         let (cmd_tx, cmd_rx) = mpsc::channel::<X11Command>(256);
         let (frame_tx, _) = broadcast::channel::<SurfaceDamageFrame>(64);
         let (lifecycle_tx, _) = broadcast::channel::<SurfaceLifecycleNotification>(128);
@@ -318,7 +365,10 @@ impl X11Backend {
         let processes = Arc::new(std::sync::RwLock::new(HashMap::new()));
 
         Self {
-            display: display_str,
+            preferred_display: display,
+            display: OnceCell::new(),
+            start_lock: Mutex::new(()),
+            shutdown: watch::channel(()).0,
             running,
             stream_codec: Arc::new(AtomicU8::new(codec_to_u8(codec))),
             dpi_scale: Arc::new(AtomicU32::new(96)),
@@ -339,95 +389,73 @@ impl X11Backend {
         u8_to_codec(self.stream_codec.load(Ordering::Relaxed))
     }
 
-    fn find_available_display(preferred: Option<&str>) -> String {
-        if let Some(p) = preferred {
-            let num = p.trim_start_matches(':');
-            if num != "0" {
-                let lock = format!("/tmp/.X{num}-lock");
-                let sock = format!("/tmp/.X11-unix/X{num}");
-                let is_used = std::path::Path::new(&lock).exists()
-                    || std::path::Path::new(&sock).exists()
-                    || x11rb::connect(Some(p)).is_ok();
-                if !is_used {
-                    return p.to_string();
+    async fn start_xvfb(&self) -> Result<X11Display, GuiError> {
+        use std::io::Write;
+
+        let cookie = *uuid::Uuid::new_v4().as_bytes();
+        let mut auth = tempfile::NamedTempFile::new()
+            .map_err(|e| GuiError::SpawnError(format!("cannot create X authority file: {e}")))?;
+        // Xauthority FamilyWild record with empty address and display fields.
+        // Xvfb assigns the display number when its socket is ready.
+        auth.write_all(&u16::MAX.to_be_bytes())
+            .and_then(|()| {
+                for field in [&[][..], &[][..], X11_COOKIE_AUTH, &cookie] {
+                    auth.write_all(&(field.len() as u16).to_be_bytes())?;
+                    auth.write_all(field)?;
                 }
+                Ok(())
+            })
+            .map_err(|e| GuiError::SpawnError(format!("cannot write X authority file: {e}")))?;
+
+        let mut cmd = tokio::process::Command::new("Xvfb");
+        if let Some(preferred) = &self.preferred_display {
+            if preferred
+                .strip_prefix(':')
+                .and_then(|n| n.parse::<u16>().ok())
+                .is_none()
+            {
+                return Err(GuiError::SpawnError(
+                    "invalid Xvfb display number".to_string(),
+                ));
             }
+            cmd.arg(preferred);
         }
 
-        // Never inherit host DISPLAY (:0). Kairo must always run in an isolated virtual framebuffer.
-        for n in 100..250 {
-            let candidate = format!(":{n}");
-            let lock = format!("/tmp/.X{n}-lock");
-            let sock = format!("/tmp/.X11-unix/X{n}");
-            if !std::path::Path::new(&lock).exists() && !std::path::Path::new(&sock).exists() {
-                if x11rb::connect(Some(&candidate)).is_err() {
-                    return candidate;
-                }
-            }
-        }
-
-        ":199".to_string()
-    }
-
-    fn ensure_xvfb_running(&self) -> Result<Option<tokio::process::Child>, GuiError> {
-        if let Ok((_c, _s)) = x11rb::connect(Some(&self.display)) {
-            debug!(display = %self.display, "X11 display already running");
-            return Ok(None);
-        }
-
-        static XVFB_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = XVFB_SPAWN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Ok((_c, _s)) = x11rb::connect(Some(&self.display)) {
-            debug!(display = %self.display, "X11 display already running");
-            return Ok(None);
-        }
-
-        let display_num = self.display.trim_start_matches(':');
-        let lock_path = format!("/tmp/.X{display_num}-lock");
-        let sock_path = format!("/tmp/.X11-unix/X{display_num}");
-
-        if let Ok(content) = std::fs::read_to_string(&lock_path) {
-            let pid = content.trim().parse::<u32>().unwrap_or(0);
-            let is_alive = pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists();
-            if !is_alive {
-                let _ = std::fs::remove_file(&lock_path);
-                let _ = std::fs::remove_file(&sock_path);
-            }
-        }
-
-        if std::path::Path::new(&lock_path).exists() || std::path::Path::new(&sock_path).exists() {
-            debug!(display = %self.display, "display claimed elsewhere; sharing");
-            return Ok(None);
-        }
-
-        if let Err(e) = std::fs::write(&lock_path, format!("{}", std::process::id())) {
-            return Err(GuiError::SpawnError(format!(
-                "cannot claim display lock {lock_path}: {e}"
-            )));
-        }
-
-        info!(display = %self.display, "Starting headless Xvfb display server");
-        match tokio::process::Command::new("Xvfb")
+        // Xvfb reserves its own display and reports it only once it owns the socket.
+        // Connecting to an already-running server would share another session's desktop.
+        let mut child = cmd
             .args([
-                &self.display,
+                "-displayfd",
+                "1",
                 "-screen",
                 "0",
                 "1920x1080x24",
-                "-ac",
-                "-listen",
+                "-nolisten",
                 "tcp",
             ])
+            .arg("-auth")
+            .arg(auth.path())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
-        {
-            Ok(child) => Ok(Some(child)),
-            Err(e) => {
-                let _ = std::fs::remove_file(&lock_path);
-                Err(GuiError::SpawnError(format!("Failed to start Xvfb: {e}")))
-            }
-        }
+            .map_err(|e| GuiError::SpawnError(format!("failed to start Xvfb: {e}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| GuiError::SpawnError("missing Xvfb display pipe".to_string()))?;
+        let mut reply = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(stdout).read_line(&mut reply),
+        )
+        .await
+        .map_err(|_| GuiError::ConnectionError("Xvfb display startup timed out".to_string()))?
+        .map_err(|e| GuiError::ConnectionError(e.to_string()))?;
+        let number: u16 = reply.trim().parse().map_err(|_| {
+            GuiError::ConnectionError("Xvfb did not allocate a display".to_string())
+        })?;
+        *self.xvfb_child.write().await = Some(child);
+        Ok(X11Display::new(format!(":{number}"), auth, cookie))
     }
 
     fn emit_captured_frame(
@@ -561,33 +589,14 @@ impl X11Backend {
 #[async_trait]
 impl RemoteGuiBackend for X11Backend {
     async fn start(&self) -> Result<(), GuiError> {
+        let _start = self.start_lock.lock().await;
         if self.running.load(Ordering::Relaxed) {
             return Ok(());
         }
-
-        if let Some(xvfb) = self.ensure_xvfb_running()? {
-            let mut lock = self.xvfb_child.write().await;
-            *lock = Some(xvfb);
-        }
-
-        let mut conn_opt = None;
-        for _ in 0..50 {
-            match x11rb::connect(Some(&self.display)) {
-                Ok(c) => {
-                    conn_opt = Some(c);
-                    break;
-                }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-
-        let (conn, screen_num) = conn_opt.ok_or_else(|| {
-            GuiError::ConnectionError(format!("{}: connection timed out", self.display))
-        })?;
-
-        let screen = &conn.setup().roots[screen_num];
+        let display = self.display.get_or_try_init(|| self.start_xvfb()).await?;
+        let display_addr = &display.address;
+        let conn = display.connect()?;
+        let screen = &conn.setup().roots[0];
         let root = screen.root;
 
         composite::query_version(&conn, 0, 4)
@@ -616,9 +625,13 @@ impl RemoteGuiBackend for X11Backend {
 
         let mut keymapper = KeycodeMapper::new(&conn)?;
 
-        let display_for_xrdb = self.display.clone();
+        let display_for_xrdb = display_addr.clone();
         let init_dpi = self.dpi_scale.load(Ordering::Relaxed);
-        std::thread::spawn(move || apply_xrdb_dpi_blocking(&display_for_xrdb, init_dpi));
+        let auth_path = display.auth.path().to_path_buf();
+        let auth_for_xrdb = auth_path.clone();
+        std::thread::spawn(move || {
+            apply_xrdb_dpi_blocking(&display_for_xrdb, &auth_for_xrdb, init_dpi)
+        });
 
         let cmd_rx_opt = self.cmd_rx.lock().await.take();
         let Some(mut cmd_rx) = cmd_rx_opt else {
@@ -627,7 +640,7 @@ impl RemoteGuiBackend for X11Backend {
 
         self.running.store(true, Ordering::Relaxed);
         let running_clone = self.running.clone();
-        let display_name = self.display.clone();
+        let display_name = display_addr.clone();
         let dpi_atomic = self.dpi_scale.clone();
         let codec_atomic = self.stream_codec.clone();
         let frame_tx = self.frame_tx.clone();
@@ -664,12 +677,13 @@ impl RemoteGuiBackend for X11Backend {
                             if scale_dpi > 0 {
                                 let prev = dpi_atomic.swap(scale_dpi, Ordering::Relaxed);
                                 if prev != scale_dpi {
-                                    apply_xrdb_dpi_blocking(&display_name, scale_dpi);
+                                    apply_xrdb_dpi_blocking(&display_name, &auth_path, scale_dpi);
                                 }
                             }
                             if width >= 1920 || height >= 1080 {
                                 try_resize_virtual_screen(
                                     &display_name,
+                                    &auth_path,
                                     width.max(1920),
                                     height.max(1080),
                                 );
@@ -704,7 +718,7 @@ impl RemoteGuiBackend for X11Backend {
                             if dpi > 0 {
                                 let prev = dpi_atomic.swap(dpi, Ordering::Relaxed);
                                 if prev != dpi {
-                                    apply_xrdb_dpi_blocking(&display_name, dpi);
+                                    apply_xrdb_dpi_blocking(&display_name, &auth_path, dpi);
                                 }
                             }
                         }
@@ -1026,6 +1040,7 @@ impl RemoteGuiBackend for X11Backend {
                                         state: SurfaceLifecycleState::Destroyed,
                                         is_transient: win.is_transient,
                                         parent_surface_id: win.parent_surface_id.clone(),
+                                        pid: win.pid,
                                     };
 
                                     let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1062,6 +1077,7 @@ impl RemoteGuiBackend for X11Backend {
                                     state: SurfaceLifecycleState::Destroyed,
                                     is_transient: win.is_transient,
                                     parent_surface_id: win.parent_surface_id.clone(),
+                                    pid: win.pid,
                                 };
 
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1126,6 +1142,7 @@ impl RemoteGuiBackend for X11Backend {
                                     state: SurfaceLifecycleState::Configured,
                                     is_transient: win.is_transient,
                                     parent_surface_id: win.parent_surface_id.clone(),
+                                    pid: win.pid,
                                 };
 
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1147,6 +1164,7 @@ impl RemoteGuiBackend for X11Backend {
                                     state: SurfaceLifecycleState::Focused,
                                     is_transient: win.is_transient,
                                     parent_surface_id: win.parent_surface_id.clone(),
+                                    pid: win.pid,
                                 };
 
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1168,6 +1186,7 @@ impl RemoteGuiBackend for X11Backend {
                                     state: SurfaceLifecycleState::Unfocused,
                                     is_transient: win.is_transient,
                                     parent_surface_id: win.parent_surface_id.clone(),
+                                    pid: win.pid,
                                 };
 
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1192,6 +1211,7 @@ impl RemoteGuiBackend for X11Backend {
                                         state: SurfaceLifecycleState::Configured,
                                         is_transient: win.is_transient,
                                         parent_surface_id: win.parent_surface_id.clone(),
+                                        pid: win.pid,
                                     };
                                     let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
                                         surface,
@@ -1218,6 +1238,7 @@ impl RemoteGuiBackend for X11Backend {
                                     state: SurfaceLifecycleState::Destroyed,
                                     is_transient: win.is_transient,
                                     parent_surface_id: win.parent_surface_id.clone(),
+                                    pid: win.pid,
                                 };
 
                                 let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
@@ -1333,6 +1354,7 @@ impl RemoteGuiBackend for X11Backend {
                                 },
                                 is_transient: w.is_transient,
                                 parent_surface_id: w.parent_surface_id.clone(),
+                                pid: w.pid,
                             },
                         )
                     })
@@ -1347,7 +1369,7 @@ impl RemoteGuiBackend for X11Backend {
         });
 
         info!(
-            display = %self.display,
+            display = %display_addr,
             codec = %self.current_codec().as_str(),
             h264_available,
             "X11 Remote GUI Backend initialized and running"
@@ -1362,11 +1384,27 @@ impl RemoteGuiBackend for X11Backend {
         args: &[String],
         working_directory: &str,
     ) -> Result<u32, GuiError> {
+        self.spawn_app_owned(app_id, exec, args, working_directory, None)
+            .await
+    }
+
+    async fn spawn_app_owned(
+        &self,
+        app_id: &str,
+        exec: &str,
+        args: &[String],
+        working_directory: &str,
+        owner_id: Option<&str>,
+    ) -> Result<u32, GuiError> {
         let existing_target = {
             if let Ok(procs) = self.processes.read() {
                 procs
                     .values()
-                    .find(|p| p.app_id == app_id && p.state == "running")
+                    .find(|p| {
+                        p.app_id == app_id
+                            && p.state == "running"
+                            && p.owner_id.as_deref() == owner_id
+                    })
                     .and_then(|p| p.surface_ids.first().map(|s| (p.pid, s.clone())))
             } else {
                 None
@@ -1386,34 +1424,45 @@ impl RemoteGuiBackend for X11Backend {
 
         let mut parts = exec.split_whitespace();
         let binary = parts.next().unwrap_or(app_id);
-        let mut cmd = tokio::process::Command::new(binary);
-
-        for arg in parts {
-            if !arg.starts_with('%') {
-                cmd.arg(arg);
-            }
-        }
+        let mut resolved_args: Vec<String> = parts
+            .filter(|arg| !arg.starts_with('%'))
+            .map(ToString::to_string)
+            .collect();
 
         let mut has_scale = false;
         for arg in args {
             if arg.starts_with("--force-device-scale-factor") {
                 has_scale = true;
             }
-            cmd.arg(arg);
+            resolved_args.push(arg.clone());
         }
 
         let dpi = self.dpi_scale.load(Ordering::Relaxed);
         let scale_factor = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
 
         if !has_scale && (binary.contains("chrome") || app_id.contains("chrome")) {
-            cmd.arg(format!("--force-device-scale-factor={scale_factor:.2}"));
+            resolved_args.push(format!("--force-device-scale-factor={scale_factor:.2}"));
         }
+
+        let (mut cmd, scope_unit) = kairo_core::build_scoped_tokio_command(
+            kairo_core::ScopeCategory::App,
+            app_id,
+            binary,
+            &resolved_args,
+            256,
+        );
 
         if !working_directory.is_empty() {
             cmd.current_dir(working_directory);
         }
 
-        cmd.env("DISPLAY", &self.display);
+        let display = self
+            .display
+            .get()
+            .ok_or_else(|| GuiError::ConnectionError("X11 backend is not running".to_string()))?;
+        let display_addr = &display.address;
+        cmd.env("DISPLAY", display_addr);
+        cmd.env("XAUTHORITY", display.auth.path());
         cmd.env("GDK_BACKEND", "x11");
         cmd.env("QT_QPA_PLATFORM", "xcb");
         cmd.env("MOZ_ENABLE_WAYLAND", "0");
@@ -1441,6 +1490,7 @@ impl RemoteGuiBackend for X11Backend {
             start_time,
             exit_code: None,
             surface_ids: Vec::new(),
+            owner_id: owner_id.map(ToString::to_string),
         };
 
         if let Ok(mut procs) = self.processes.write() {
@@ -1453,8 +1503,10 @@ impl RemoteGuiBackend for X11Backend {
         let cmd_tx_clone = self.cmd_tx.clone();
         let pid_to_app_clone = self.pid_to_app.clone();
         let processes_clone = self.processes.clone();
+        let shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let status =
+                super::wait_for_app(&mut child, pid, scope_unit.as_deref(), shutdown).await;
             let exit_code = status.ok().and_then(|s| s.code());
             if let Ok(mut map) = pid_to_app_clone.write() {
                 map.remove(&pid);
@@ -1472,7 +1524,7 @@ impl RemoteGuiBackend for X11Backend {
             pid = pid,
             app = %app_id,
             exec = %exec,
-            display = %self.display,
+            display = %display_addr,
             dpi = dpi,
             "Spawned X11 application"
         );
@@ -1762,7 +1814,7 @@ impl X11Backend {
             ),
         );
 
-        let surface_id = format!("x11-win-0x{win:x}");
+        let surface_id = format!("x11-win-0x{win:x}-{}", uuid::Uuid::new_v4().simple());
         let state = if is_transient {
             SurfaceLifecycleState::Transient
         } else {
@@ -1814,6 +1866,7 @@ impl X11Backend {
             state,
             is_transient,
             parent_surface_id,
+            pid: matched_pid,
         };
 
         let _ = lifecycle_tx.send(SurfaceLifecycleNotification { surface, state });
@@ -1958,13 +2011,5 @@ impl X11Backend {
 impl Drop for X11Backend {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
-        let display_num = self.display.trim_start_matches(':').to_string();
-        if let Ok(mut lock) = self.xvfb_child.try_write() {
-            if let Some(mut child) = lock.take() {
-                let _ = child.start_kill();
-            }
-        }
-        let _ = std::fs::remove_file(format!("/tmp/.X{display_num}-lock"));
-        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display_num}"));
     }
 }

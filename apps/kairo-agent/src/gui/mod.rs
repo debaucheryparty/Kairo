@@ -86,6 +86,8 @@ pub struct RemoteSurface {
     pub state: SurfaceLifecycleState,
     pub is_transient: bool,
     pub parent_surface_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +116,8 @@ pub struct ApplicationProcess {
     pub start_time: u64,
     pub exit_code: Option<i32>,
     pub surface_ids: Vec<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +199,20 @@ pub trait RemoteGuiBackend: Send + Sync {
         args: &[String],
         working_directory: &str,
     ) -> Result<u32, GuiError>;
+
+    /// Spawn a GUI application associated with an optional authenticated session owner.
+    /// Backends that support single-instance reuse MUST NOT reuse an existing
+    /// instance belonging to a different owner.
+    async fn spawn_app_owned(
+        &self,
+        app_id: &str,
+        exec: &str,
+        args: &[String],
+        working_directory: &str,
+        _owner_id: Option<&str>,
+    ) -> Result<u32, GuiError> {
+        self.spawn_app(app_id, exec, args, working_directory).await
+    }
 
     /// Request the window manager / X11 server to configure surface dimensions/position
     async fn configure_surface(
@@ -302,6 +320,25 @@ pub fn select_gui_backend(pref: GuiBackendPreference) -> Arc<dyn RemoteGuiBacken
     match resolve_backend_kind(pref, has_xvfb, has_wayland) {
         SelectedBackendKind::X11 => Arc::new(X11Backend::new(None)),
         SelectedBackendKind::Wayland => Arc::new(WaylandBackend::new(None)),
+    }
+}
+
+async fn wait_for_app(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    scope: Option<&str>,
+    mut shutdown: tokio::sync::watch::Receiver<()>,
+) -> std::io::Result<std::process::ExitStatus> {
+    tokio::select! {
+        status = child.wait() => {
+            kairo_core::cleanup_scoped_descendants(pid, scope);
+            status
+        }
+        _ = shutdown.changed() => {
+            kairo_core::signal_kill_scoped(child.id(), scope);
+            let _ = child.start_kill();
+            child.wait().await
+        }
     }
 }
 

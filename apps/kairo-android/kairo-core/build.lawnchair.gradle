@@ -35,4 +35,7 @@ dependencies {
 
     // JNA is required at runtime by UniFFI Kotlin bindings.
     api "net.java.dev.jna:jna:5.15.0@aar"
+
+    // ConnectBot terminal emulator library for KairoTerminalActivity.
+    api "org.connectbot:termlib:0.4.0"
 }

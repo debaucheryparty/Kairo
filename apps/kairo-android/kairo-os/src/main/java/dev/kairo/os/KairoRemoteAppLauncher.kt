@@ -16,8 +16,9 @@ import uniffi.kairo_client_ffi.FfiLinuxApp
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Handles launches of remote Linux applications initiated from Launcher3/Lawnchair
- * (AllApps drawer, Search, Workspace shortcuts, or Hotseat) and opens [KairoSurfaceActivity].
+ * Handles launches of remote Linux applications and built-in Kairo OS tools initiated
+ * from Launcher3/Lawnchair (AllApps drawer, Search, Workspace shortcuts, or Hotseat)
+ * and opens the corresponding host activity.
  */
 object KairoRemoteAppLauncher {
     const val ACTION_LAUNCH_REMOTE_APP = "dev.kairo.os.ACTION_LAUNCH_REMOTE_APP"
@@ -26,11 +27,30 @@ object KairoRemoteAppLauncher {
     const val EXTRA_EXEC = "dev.kairo.os.EXTRA_EXEC"
     const val EXTRA_WORKING_DIR = "dev.kairo.os.EXTRA_WORKING_DIR"
 
+    const val TOOL_APP_ID_PREFIX = "kairo-tool:"
+    const val TOOL_TERMINAL_ID = "kairo-tool:terminal"
+    const val TOOL_FILES_ID = "kairo-tool:files"
+    const val TOOL_RECENTS_ID = "kairo-tool:recents"
+    const val TOOL_SYSTEM_ID = "kairo-tool:system"
+
+    private const val PREFS_NAME = "kairo_os_control_center"
+    private const val KEY_PREFERRED_DPI = "preferred_dpi"
+    private val VALID_DPIS = setOf(96, 144, 192, 240)
+
     private const val SURFACE_WAIT_ATTEMPTS = 40
     private const val SURFACE_WAIT_INTERVAL_MS = 150L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val launching = AtomicBoolean(false)
+
+    @JvmStatic
+    fun isRemoteAppIntent(intent: Intent?): Boolean {
+        if (intent == null || intent.action != ACTION_LAUNCH_REMOTE_APP) {
+            return false
+        }
+        val appId = intent.getStringExtra(EXTRA_APP_ID)
+        return !appId.isNullOrBlank()
+    }
 
     fun createLaunchIntent(context: Context, app: FfiLinuxApp): Intent =
         Intent(context, KairoLaunchTrampolineActivity::class.java).apply {
@@ -47,12 +67,46 @@ object KairoRemoteAppLauncher {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
+    fun createToolLaunchIntent(context: Context, toolId: String, label: String): Intent =
+        Intent(context, KairoLaunchTrampolineActivity::class.java).apply {
+            action = ACTION_LAUNCH_REMOTE_APP
+            data = Uri.Builder()
+                .scheme("kairo")
+                .authority("tool")
+                .appendPath(toolId.removePrefix(TOOL_APP_ID_PREFIX))
+                .build()
+            putExtra(EXTRA_APP_ID, toolId)
+            putExtra(EXTRA_APP_NAME, label)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+    @JvmStatic
     fun maybeLaunchFromIntent(context: Context, intent: Intent?): Boolean {
         if (intent == null || intent.action != ACTION_LAUNCH_REMOTE_APP) {
             return false
         }
         val appId = intent.getStringExtra(EXTRA_APP_ID)?.takeIf { it.isNotBlank() }
             ?: return false
+
+        when (appId) {
+            TOOL_TERMINAL_ID -> {
+                KairoAppsBridge.openTerminal(context)
+                return true
+            }
+            TOOL_FILES_ID -> {
+                KairoAppsBridge.openFiles(context)
+                return true
+            }
+            TOOL_RECENTS_ID -> {
+                KairoAppsBridge.openRecents(context)
+                return true
+            }
+            TOOL_SYSTEM_ID -> {
+                KairoAppsBridge.openSystemCenter(context)
+                return true
+            }
+        }
+
         val appName = intent.getStringExtra(EXTRA_APP_NAME)?.takeIf { it.isNotBlank() } ?: appId
         val exec = intent.getStringExtra(EXTRA_EXEC).orEmpty()
         val workingDir = intent.getStringExtra(EXTRA_WORKING_DIR).orEmpty()
@@ -122,7 +176,11 @@ object KairoRemoteAppLauncher {
                 val dm = appContext.resources.displayMetrics
                 val widthPx = dm.widthPixels.coerceAtLeast(360)
                 val heightPx = dm.heightPixels.coerceAtLeast(480)
-                val dpi = dm.densityDpi.coerceIn(96, 240)
+                val savedDpi = appContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getInt(KEY_PREFERRED_DPI, 0)
+                    .takeIf { it in VALID_DPIS }
+                val dpi = savedDpi ?: dm.densityDpi.coerceIn(96, 240)
                 val orientation = if (widthPx > heightPx) "landscape" else "portrait"
 
                 withContext(Dispatchers.IO) {
