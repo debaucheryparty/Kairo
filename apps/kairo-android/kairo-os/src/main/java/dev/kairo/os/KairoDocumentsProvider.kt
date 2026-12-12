@@ -44,7 +44,7 @@ class KairoDocumentsProvider : DocumentsProvider() {
     }
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
-        val ctx = requireContext()
+        val ctx = providerContext()
         val repo = KairoOsSession.repo(ctx)
         val connectionState = repo.connectionState.value
         val summarySuffix = when (connectionState) {
@@ -102,7 +102,7 @@ class KairoDocumentsProvider : DocumentsProvider() {
         projection: Array<out String>?,
         sortOrder: String?,
     ): Cursor {
-        val ctx = requireContext()
+        val ctx = providerContext()
         val (scope, parentPath) = parseDocumentId(parentDocumentId)
         val result = MatrixCursor(resolveDocumentProjection(projection))
         result.setNotificationUri(
@@ -157,7 +157,7 @@ class KairoDocumentsProvider : DocumentsProvider() {
         signal: CancellationSignal?,
     ): ParcelFileDescriptor {
         signal?.throwIfCanceled()
-        val ctx = requireContext()
+        val ctx = providerContext()
         val (scope, path) = parseDocumentId(documentId)
         if (isRootPath(scope, path)) {
             throw FileNotFoundException("Cannot open root directory as a file: $documentId")
@@ -244,7 +244,7 @@ class KairoDocumentsProvider : DocumentsProvider() {
         mimeType: String,
         displayName: String,
     ): String {
-        val ctx = requireContext()
+        val ctx = providerContext()
         val (scope, parentPath) = parseDocumentId(parentDocumentId)
         val cleanName = displayName.trim()
         if (cleanName.isEmpty() || cleanName.contains('/') || cleanName.contains('\\') ||
@@ -284,7 +284,7 @@ class KairoDocumentsProvider : DocumentsProvider() {
     }
 
     override fun deleteDocument(documentId: String) {
-        val ctx = requireContext()
+        val ctx = providerContext()
         val (scope, path) = parseDocumentId(documentId)
         if (isRootPath(scope, path)) {
             throw FileNotFoundException("Cannot delete root directory: $documentId")
@@ -309,11 +309,11 @@ class KairoDocumentsProvider : DocumentsProvider() {
         )
     }
 
-    private fun requireContext(): Context =
+    private fun providerContext(): Context =
         checkNotNull(context) { "DocumentsProvider context is not attached" }
 
     private fun requireConnectedRepo(): KairoRepository {
-        val repo = KairoOsSession.repo(requireContext())
+        val repo = KairoOsSession.repo(providerContext())
         if (repo.connectionState.value !is ConnectionState.Connected) {
             throw FileNotFoundException("Not connected to a Kairo host")
         }
