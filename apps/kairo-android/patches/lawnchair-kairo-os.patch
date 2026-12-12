@@ -42,7 +42,7 @@ index efaca3a..d18aa53 100644
          Launcher activity for secondary display
          -->
 diff --git a/build.gradle b/build.gradle
-index 7682c2d..6133829 100644
+index 7682c2d..771d533 100644
 --- a/build.gradle
 +++ b/build.gradle
 @@ -30,7 +30,7 @@ allprojects {
@@ -134,15 +134,14 @@ index 7682c2d..6133829 100644
      implementation projects.iconloaderlib
      implementation projects.searchuilib
      implementation projects.animationlib
-@@ -528,6 +536,8 @@ spotless {
+@@ -535,6 +543,7 @@ licensee {
+     allowUrl("https://github.com/patrykmichalik/opto/blob/master/LICENSE")
+     allowUrl("https://github.com/RikkaApps/HiddenApiRefinePlugin/blob/main/LICENSE")
+     allowUrl("https://opensource.org/licenses/mit-license.php")
++    allowUrl("https://opensource.org/license/mit")
  
- licensee {
-     allow(SpdxId.Apache_20)
-+    allow(SpdxId.MIT)
-+    allow(SpdxId.LGPL_21_or_later)
-     allow(SpdxId.BSD_3_Clause)
-     allow(SpdxId.GPL_20_or_later)
-     allowDependency(libs.libsu.core)
+     bundleAndroidAsset = true
+     androidAssetReportPath = 'licenses.json'
 diff --git a/github/AndroidManifest.xml b/github/AndroidManifest.xml
 index 5035d02..51e5aa3 100644
 --- a/github/AndroidManifest.xml
