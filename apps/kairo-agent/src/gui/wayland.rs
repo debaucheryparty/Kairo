@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
+use serde::Deserialize;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use super::encoder::{H264StreamEncoder, is_ffmpeg_x264_available};
@@ -19,6 +20,8 @@ const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_DPI: u32 = 96;
 const DEFAULT_WAYLAND_OUTPUT: &str = "HEADLESS-1";
+const XWAYLAND_DISPLAY_FILE: &str = "kairo-xwayland-display";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaylandCompositor {
@@ -53,9 +56,12 @@ enum WaylandCommand {
     },
     Focus {
         surface_id: String,
+        result: oneshot::Sender<Result<(), GuiError>>,
     },
     Input {
+        surface_id: String,
         event: GuiInputEvent,
+        result: oneshot::Sender<Result<(), GuiError>>,
     },
     Refresh {
         surface_id: Option<String>,
@@ -88,10 +94,41 @@ struct WaylandTrackedSurface {
     sequence: u64,
     needs_full_frame: bool,
     last_frame_hash: Option<u64>,
+    state: SurfaceLifecycleState,
+}
+
+impl WaylandTrackedSurface {
+    fn snapshot(&self, state: SurfaceLifecycleState) -> RemoteSurface {
+        RemoteSurface {
+            surface_id: self.surface_id.clone(),
+            app_id: self.app_id.clone(),
+            title: self.title.clone(),
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+            state,
+            is_transient: false,
+            parent_surface_id: None,
+            pid: Some(self.pid),
+        }
+    }
+
+    fn notify(
+        &self,
+        lifecycle_tx: &broadcast::Sender<SurfaceLifecycleNotification>,
+        state: SurfaceLifecycleState,
+    ) {
+        let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
+            surface: self.snapshot(state),
+            state,
+        });
+    }
 }
 
 pub struct WaylandBackend {
     wayland_display: RwLock<String>,
+    xwayland_display: RwLock<Option<String>>,
     runtime_dir: Mutex<Option<tempfile::TempDir>>,
     start_lock: Mutex<()>,
     running_apps: Arc<RwLock<HashMap<String, watch::Sender<()>>>>,
@@ -120,6 +157,7 @@ impl WaylandBackend {
 
         Self {
             wayland_display: RwLock::new(display),
+            xwayland_display: RwLock::new(None),
             runtime_dir: Mutex::new(None),
             start_lock: Mutex::new(()),
             running_apps: Arc::new(RwLock::new(HashMap::new())),
@@ -155,8 +193,9 @@ impl WaylandBackend {
         let runtime_dir = runtime.path();
 
         let compositor = detect_wayland_compositor().ok_or_else(|| {
-            GuiError::SpawnError(
-                "no headless Wayland compositor found (expected sway or cage in PATH)".to_string(),
+            GuiError::CapabilityUnavailable(
+                "Wayland compositor",
+                "sway is required in PATH".to_string(),
             )
         })?;
 
@@ -182,6 +221,7 @@ impl WaylandBackend {
         let mut cmd = tokio::process::Command::new(spec.program);
         cmd.args(&spec.args)
             .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("SWAYSOCK")
@@ -201,7 +241,13 @@ impl WaylandBackend {
         })?;
 
         for _ in 0..50 {
-            if let Some(display) = list_wayland_sockets(runtime_dir).into_iter().next() {
+            if let (Some(display), Ok(xwayland)) = (
+                list_wayland_sockets(runtime_dir).into_iter().next(),
+                tokio::fs::read_to_string(runtime_dir.join(XWAYLAND_DISPLAY_FILE)).await,
+            ) {
+                validate_runtime(runtime_dir, &display).await?;
+                *self.xwayland_display.write().await =
+                    (!xwayland.trim().is_empty()).then(|| xwayland.trim().to_owned());
                 *self.wayland_display.write().await = display;
                 *self.compositor_child.write().await = Some(child);
                 return Ok(runtime);
@@ -213,7 +259,7 @@ impl WaylandBackend {
         }
 
         Err(GuiError::ConnectionError(format!(
-            "Wayland compositor {} did not create a socket",
+            "Wayland compositor {} did not initialize its private session",
             spec.program
         )))
     }
@@ -248,21 +294,37 @@ fn list_wayland_sockets(runtime_dir: &Path) -> Vec<String> {
 
 #[must_use]
 pub fn detect_wayland_compositor() -> Option<WaylandCompositor> {
-    select_compositor_from_availability(command_exists("sway"), command_exists("cage"))
+    select_compositor_from_availability(
+        super::path_has_binary("sway"),
+        super::path_has_binary("cage"),
+    )
+}
+
+pub(super) fn check_dependencies() -> Result<(), GuiError> {
+    for (capability, binary) in [
+        ("Wayland compositor", "sway"),
+        ("Wayland capture", "grim"),
+        ("Wayland surface focus and pointer input", "swaymsg"),
+        ("Wayland keyboard input", "wtype"),
+    ] {
+        if !super::path_has_binary(binary) {
+            return Err(GuiError::CapabilityUnavailable(
+                capability,
+                format!("{binary} is required in PATH"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
 pub fn select_compositor_from_availability(
     has_sway: bool,
-    has_cage: bool,
+    _has_cage: bool,
 ) -> Option<WaylandCompositor> {
-    if has_sway {
-        Some(WaylandCompositor::Sway)
-    } else if has_cage {
-        Some(WaylandCompositor::Cage)
-    } else {
-        None
-    }
+    // Only Sway provides `swaymsg` multi-window IPC and output management;
+    // avoid advertising Cage until a single-surface fallback without `swaymsg` exists.
+    has_sway.then_some(WaylandCompositor::Sway)
 }
 
 #[must_use]
@@ -270,8 +332,35 @@ pub fn build_sway_headless_config(width: u32, height: u32) -> String {
     let w = width.max(320);
     let h = height.max(240);
     format!(
-        "output * resolution {w}x{h}\nfocus_follows_mouse no\ndefault_border none\nbar {{ mode invisible }}\n"
+        "output * resolution {w}x{h}\nfocus_follows_mouse no\ndefault_border none\nworkspace_layout tabbed\n\
+         exec printf '%s\\n' \"$DISPLAY\" > \"$XDG_RUNTIME_DIR/{XWAYLAND_DISPLAY_FILE}.tmp\" && mv \"$XDG_RUNTIME_DIR/{XWAYLAND_DISPLAY_FILE}.tmp\" \"$XDG_RUNTIME_DIR/{XWAYLAND_DISPLAY_FILE}\"\n"
     )
+}
+
+#[must_use]
+pub fn build_wayland_app_env(
+    runtime_dir: &Path,
+    display: &str,
+    xwayland_display: Option<&str>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let xwayland_display = xwayland_display.filter(|display| !display.trim().is_empty());
+    let (gdk_backend, qt_platform) = if xwayland_display.is_some() {
+        ("wayland,x11", "wayland;xcb")
+    } else {
+        ("wayland", "wayland")
+    };
+    let mut env = vec![
+        ("XDG_RUNTIME_DIR", runtime_dir.as_os_str().to_owned()),
+        ("XDG_SESSION_TYPE", "wayland".into()),
+        ("WAYLAND_DISPLAY", display.into()),
+        ("GDK_BACKEND", gdk_backend.into()),
+        ("QT_QPA_PLATFORM", qt_platform.into()),
+        ("MOZ_ENABLE_WAYLAND", "1".into()),
+    ];
+    if let Some(xwayland_display) = xwayland_display {
+        env.push(("DISPLAY", xwayland_display.into()));
+    }
+    env
 }
 
 #[must_use]
@@ -461,19 +550,6 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn command_exists(bin: &str) -> bool {
-    let Ok(path_var) = std::env::var("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(bin);
-        if full.is_file() {
-            return true;
-        }
-    }
-    false
-}
-
 fn codec_to_u8(codec: StreamCodec) -> u8 {
     match codec {
         StreamCodec::RawRgba => 0,
@@ -488,15 +564,134 @@ fn u8_to_codec(val: u8) -> StreamCodec {
     }
 }
 
-fn capture_grim_frame(runtime_dir: &Path, display: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let output = std::process::Command::new("grim")
-        .args(["-t", "ppm", "-"])
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("WAYLAND_DISPLAY", display)
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("SWAYSOCK")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+async fn validate_runtime(runtime_dir: &Path, display: &str) -> Result<(), GuiError> {
+    let sway_socket = sway_ipc_socket(runtime_dir).ok_or_else(|| {
+        GuiError::CapabilityUnavailable(
+            "Wayland surface focus and pointer input",
+            "the private Sway IPC socket is missing".to_string(),
+        )
+    })?;
+    for (capability, program, args) in [
+        ("Wayland capture", "grim", &["-t", "ppm", "-"][..]),
+        ("Wayland keyboard input", "wtype", &["-s", "1"][..]),
+        (
+            "Wayland surface focus and pointer input",
+            "swaymsg",
+            &["seat", "-", "cursor", "set", "0", "0"][..],
+        ),
+    ] {
+        let mut command = tokio::process::Command::new(program);
+        if program == "swaymsg" {
+            command.arg("-s").arg(&sway_socket);
+        }
+        command
+            .args(args)
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("WAYLAND_DISPLAY", display)
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("SWAYSOCK")
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(PROBE_TIMEOUT, command.output()).await;
+        match result {
+            Ok(Ok(output))
+                if output.status.success()
+                    && (program != "grim" || parse_ppm_p6(&output.stdout).is_some()) => {}
+            Ok(Ok(output)) => {
+                return Err(GuiError::CapabilityUnavailable(
+                    capability,
+                    format!(
+                        "{program} probe failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err(GuiError::CapabilityUnavailable(
+                    capability,
+                    format!("{program}: {error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(GuiError::CapabilityUnavailable(
+                    capability,
+                    format!("{program} probe timed out"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+struct ViewRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct SwayNode {
+    id: u64,
+    pid: Option<i64>,
+    focused: bool,
+    rect: ViewRect,
+    #[serde(default)]
+    nodes: Vec<Self>,
+    #[serde(default)]
+    floating_nodes: Vec<Self>,
+}
+
+impl SwayNode {
+    fn pid(&self) -> Option<u32> {
+        u32::try_from(self.pid?).ok().filter(|pid| *pid > 0)
+    }
+
+    fn find_view(&self, matches: &impl Fn(&Self, u32) -> bool) -> Option<&Self> {
+        if self.pid().is_some_and(|pid| matches(self, pid)) {
+            return Some(self);
+        }
+        self.nodes
+            .iter()
+            .chain(&self.floating_nodes)
+            .find_map(|node| node.find_view(matches))
+    }
+}
+
+fn process_belongs_to(mut pid: u32, app_pid: u32) -> bool {
+    for _ in 0..64 {
+        if pid == app_pid {
+            return true;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(parent) = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if parent <= 1 || parent == pid {
+            return false;
+        }
+        pid = parent;
+    }
+    false
+}
+
+fn capture_grim_frame(
+    runtime_dir: &Path,
+    display: &str,
+    rect: ViewRect,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let geometry = format!("{},{} {}x{}", rect.x, rect.y, rect.width, rect.height);
+    let output = wayland_tool("grim", runtime_dir, display)?
+        .args(["-g", &geometry, "-s", "1", "-t", "ppm", "-"])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -505,37 +700,51 @@ fn capture_grim_frame(runtime_dir: &Path, display: &str) -> Option<(u32, u32, Ve
     parse_ppm_p6(&output.stdout)
 }
 
-fn run_wayland_tool(program: &str, args: &[String], runtime_dir: &Path, display: &str) -> bool {
+fn sway_ipc_socket(runtime_dir: &Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(runtime_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sway-ipc.") && name.ends_with(".sock"))
+        })
+}
+
+fn wayland_tool(program: &str, runtime_dir: &Path, display: &str) -> Option<std::process::Command> {
     let mut command = std::process::Command::new(program);
-    command.env_remove("SWAYSOCK");
     if program == "swaymsg" {
-        let socket = std::fs::read_dir(runtime_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("sway-ipc.") && name.ends_with(".sock"))
-            });
-        let Some(socket) = socket else { return false };
-        command.arg("-s").arg(socket);
+        command.arg("-s").arg(sway_ipc_socket(runtime_dir)?);
     }
-    let Ok(status) = command
-        .args(args)
+    command
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", display)
         .env_remove("WAYLAND_SOCKET")
         .env_remove("SWAYSOCK")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    else {
-        return false;
-    };
-    status.success()
+        .stderr(std::process::Stdio::null());
+    Some(command)
+}
+
+fn sway_tree(runtime_dir: &Path, display: &str) -> Option<SwayNode> {
+    let output = wayland_tool("swaymsg", runtime_dir, display)?
+        .args(["-r", "-t", "get_tree"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn run_wayland_tool(program: &str, args: &[String], runtime_dir: &Path, display: &str) -> bool {
+    wayland_tool(program, runtime_dir, display).is_some_and(|mut command| {
+        command
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
 }
 
 fn apply_wayland_resize(runtime_dir: &Path, display: &str, width: u32, height: u32, dpi: u32) {
@@ -547,124 +756,102 @@ fn apply_wayland_resize(runtime_dir: &Path, display: &str, width: u32, height: u
     let _ = run_wayland_tool("wlr-randr", &wlr_args, runtime_dir, display);
 }
 
-fn dispatch_wayland_input(runtime_dir: &Path, display: &str, event: GuiInputEvent) {
+fn dispatch_wayland_input(
+    runtime_dir: &Path,
+    display: &str,
+    rect: ViewRect,
+    event: GuiInputEvent,
+) -> Result<(), GuiError> {
+    let run = |program, args: &[String]| {
+        run_wayland_tool(program, args, runtime_dir, display)
+            .then_some(())
+            .ok_or_else(|| {
+                GuiError::CapabilityUnavailable(
+                    "Wayland input",
+                    format!("{program} could not inject input"),
+                )
+            })
+    };
+    let cursor = |args: &[String]| {
+        let mut command = vec!["seat".into(), "-".into(), "cursor".into()];
+        command.extend_from_slice(args);
+        run("swaymsg", &command)
+    };
+    let move_cursor = |x: i32, y: i32| {
+        let x = x.clamp(0, rect.width.saturating_sub(1) as i32);
+        let y = y.clamp(0, rect.height.saturating_sub(1) as i32);
+        cursor(&[
+            "set".into(),
+            rect.x.saturating_add(x).to_string(),
+            rect.y.saturating_add(y).to_string(),
+        ])
+    };
+    let click = |button, pressed| {
+        let button = match button {
+            2 => "button273",
+            1 => "button274",
+            _ => "button272",
+        };
+        cursor(&[
+            (if pressed { "press" } else { "release" }).into(),
+            button.into(),
+        ])
+    };
+
     match event {
-        GuiInputEvent::MouseMove { x, y } => {
-            let args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "set".to_string(),
-                x.to_string(),
-                y.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &args, runtime_dir, display);
-        }
+        GuiInputEvent::MouseMove { x, y } => move_cursor(x, y),
         GuiInputEvent::MouseDown { button, x, y } => {
-            let move_args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "set".to_string(),
-                x.to_string(),
-                y.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &move_args, runtime_dir, display);
-            let btn = match button {
-                2 => "button273",
-                1 => "button274",
-                _ => "button272",
-            };
-            let click_args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "press".to_string(),
-                btn.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &click_args, runtime_dir, display);
+            move_cursor(x, y)?;
+            click(button, true)
         }
         GuiInputEvent::MouseUp { button, x, y } => {
-            let move_args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "set".to_string(),
-                x.to_string(),
-                y.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &move_args, runtime_dir, display);
-            let btn = match button {
-                2 => "button273",
-                1 => "button274",
-                _ => "button272",
-            };
-            let rel_args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "release".to_string(),
-                btn.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &rel_args, runtime_dir, display);
+            move_cursor(x, y)?;
+            click(button, false)
         }
-        GuiInputEvent::KeyDown { key, .. } => {
-            let args = build_wtype_key_args(&key, true);
-            let _ = run_wayland_tool("wtype", &args, runtime_dir, display);
-        }
-        GuiInputEvent::KeyUp { key, .. } => {
-            let args = build_wtype_key_args(&key, false);
-            let _ = run_wayland_tool("wtype", &args, runtime_dir, display);
-        }
-        GuiInputEvent::TextInput { text } => {
-            let args = vec![text];
-            let _ = run_wayland_tool("wtype", &args, runtime_dir, display);
-        }
-        GuiInputEvent::Wheel { delta_y, .. } => {
-            let dir = if delta_y >= 0 { "down" } else { "up" };
-            let args = vec![
-                "mousemove".to_string(),
-                "--wheel".to_string(),
-                dir.to_string(),
-            ];
-            let _ = run_wayland_tool("ydotool", &args, runtime_dir, display);
-        }
+        GuiInputEvent::KeyDown { key, .. } => run("wtype", &build_wtype_key_args(&key, true)),
+        GuiInputEvent::KeyUp { key, .. } => run("wtype", &build_wtype_key_args(&key, false)),
+        GuiInputEvent::TextInput { text } => run("wtype", &["--".into(), text]),
+        GuiInputEvent::Wheel { .. } => Err(GuiError::CapabilityUnavailable(
+            "Wayland wheel input",
+            "the private headless seat has no scroll input device".to_string(),
+        )),
         GuiInputEvent::Touch { action, x, y, .. } => {
-            let action_lower = action.to_lowercase();
-            let pos_args = vec![
-                "seat".to_string(),
-                "-".to_string(),
-                "cursor".to_string(),
-                "set".to_string(),
-                x.to_string(),
-                y.to_string(),
-            ];
-            let _ = run_wayland_tool("swaymsg", &pos_args, runtime_dir, display);
-            if action_lower == "touchstart" || action_lower == "down" {
-                let press_args = vec![
-                    "seat".to_string(),
-                    "-".to_string(),
-                    "cursor".to_string(),
-                    "press".to_string(),
-                    "button272".to_string(),
-                ];
-                let _ = run_wayland_tool("swaymsg", &press_args, runtime_dir, display);
-            } else if action_lower == "touchend"
-                || action_lower == "touchcancel"
-                || action_lower == "up"
-                || action_lower == "cancel"
-            {
-                let rel_args = vec![
-                    "seat".to_string(),
-                    "-".to_string(),
-                    "cursor".to_string(),
-                    "release".to_string(),
-                    "button272".to_string(),
-                ];
-                let _ = run_wayland_tool("swaymsg", &rel_args, runtime_dir, display);
+            move_cursor(x, y)?;
+            match action.to_ascii_lowercase().as_str() {
+                "touchstart" | "down" => click(0, true),
+                "touchend" | "touchcancel" | "up" | "cancel" => click(0, false),
+                _ => Ok(()),
             }
         }
     }
+}
+
+fn sync_focus(
+    tracked: &mut HashMap<String, WaylandTrackedSurface>,
+    surfaces: &RwLock<HashMap<String, RemoteSurface>>,
+    lifecycle_tx: &broadcast::Sender<SurfaceLifecycleNotification>,
+    active: &mut Option<String>,
+    target: Option<String>,
+) {
+    if *active == target {
+        return;
+    }
+    let mut surfaces = surfaces.blocking_write();
+    if let Some(previous) = active.as_ref().and_then(|id| tracked.get_mut(id)) {
+        previous.state = SurfaceLifecycleState::Unfocused;
+        surfaces.insert(
+            previous.surface_id.clone(),
+            previous.snapshot(previous.state),
+        );
+        previous.notify(lifecycle_tx, previous.state);
+    }
+    if let Some(next) = target.as_ref().and_then(|id| tracked.get_mut(id)) {
+        next.state = SurfaceLifecycleState::Focused;
+        next.needs_full_frame = true;
+        surfaces.insert(next.surface_id.clone(), next.snapshot(next.state));
+        next.notify(lifecycle_tx, next.state);
+    }
+    *active = target;
 }
 
 #[async_trait]
@@ -676,16 +863,35 @@ impl RemoteGuiBackend for WaylandBackend {
     async fn start(&self) -> Result<(), GuiError> {
         let _start = self.start_lock.lock().await;
         if self.running.load(Ordering::Relaxed) {
+            if let Some(child) = self.compositor_child.write().await.as_mut()
+                && let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| GuiError::ConnectionError(e.to_string()))?
+            {
+                return Err(GuiError::ConnectionError(format!(
+                    "the private Wayland compositor exited with {status}"
+                )));
+            }
             return Ok(());
         }
 
+        check_dependencies()?;
         let runtime = self.start_compositor().await?;
         let runtime_dir = runtime.path().to_path_buf();
         *self.runtime_dir.lock().await = Some(runtime);
 
         let cmd_rx_opt = self.cmd_rx.lock().await.take();
         let Some(mut cmd_rx) = cmd_rx_opt else {
-            return Ok(());
+            if let Some(mut child) = self.compositor_child.write().await.take() {
+                kairo_core::signal_kill_scoped(child.id(), None);
+                let _ = child.kill().await;
+            }
+            *self.runtime_dir.lock().await = None;
+            *self.xwayland_display.write().await = None;
+            self.wayland_display.write().await.clear();
+            return Err(GuiError::BackendError(
+                "Wayland command receiver is unavailable".to_string(),
+            ));
         };
 
         self.running.store(true, Ordering::Relaxed);
@@ -696,12 +902,12 @@ impl RemoteGuiBackend for WaylandBackend {
         let frame_tx = self.frame_tx.clone();
         let lifecycle_tx = self.lifecycle_tx.clone();
         let surfaces_store = self.surfaces.clone();
-        let has_grim = command_exists("grim");
         let h264_available = is_ffmpeg_x264_available();
 
         std::thread::spawn(move || {
             let mut tracked: HashMap<String, WaylandTrackedSurface> = HashMap::new();
             let mut encoders: HashMap<String, H264StreamEncoder> = HashMap::new();
+            let mut active_surface = None;
 
             while running_clone.load(Ordering::Relaxed) {
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -722,25 +928,13 @@ impl RemoteGuiBackend for WaylandBackend {
                                 sequence: 0,
                                 needs_full_frame: true,
                                 last_frame_hash: None,
-                            };
-                            tracked.insert(surface_id.clone(), entry);
-                            let surface = RemoteSurface {
-                                surface_id,
-                                app_id,
-                                title,
-                                x: 0,
-                                y: 0,
-                                width: DEFAULT_WIDTH,
-                                height: DEFAULT_HEIGHT,
                                 state: SurfaceLifecycleState::Created,
-                                is_transient: false,
-                                parent_surface_id: None,
-                                pid: Some(pid),
                             };
-                            let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
-                                surface,
-                                state: SurfaceLifecycleState::Created,
-                            });
+                            surfaces_store
+                                .blocking_write()
+                                .insert(surface_id.clone(), entry.snapshot(entry.state));
+                            entry.notify(&lifecycle_tx, entry.state);
+                            tracked.insert(surface_id, entry);
                         }
                         WaylandCommand::Configure {
                             surface_id,
@@ -768,22 +962,10 @@ impl RemoteGuiBackend for WaylandBackend {
                                 surf.height = height.max(240);
                                 surf.needs_full_frame = true;
                                 encoders.remove(&surface_id);
-                                let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
-                                    surface: RemoteSurface {
-                                        surface_id: surf.surface_id.clone(),
-                                        app_id: surf.app_id.clone(),
-                                        title: surf.title.clone(),
-                                        x: 0,
-                                        y: 0,
-                                        width: surf.width,
-                                        height: surf.height,
-                                        state: SurfaceLifecycleState::Configured,
-                                        is_transient: false,
-                                        parent_surface_id: None,
-                                        pid: Some(surf.pid),
-                                    },
-                                    state: SurfaceLifecycleState::Configured,
-                                });
+                                surfaces_store
+                                    .blocking_write()
+                                    .insert(surface_id, surf.snapshot(surf.state));
+                                surf.notify(&lifecycle_tx, SurfaceLifecycleState::Configured);
                             }
                         }
                         WaylandCommand::SetCodec(new_codec) => {
@@ -804,28 +986,91 @@ impl RemoteGuiBackend for WaylandBackend {
                                 dpi_atomic.store(dpi, Ordering::Relaxed);
                             }
                         }
-                        WaylandCommand::Focus { surface_id } => {
-                            if let Some(surf) = tracked.get(&surface_id) {
-                                let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
-                                    surface: RemoteSurface {
-                                        surface_id: surf.surface_id.clone(),
-                                        app_id: surf.app_id.clone(),
-                                        title: surf.title.clone(),
-                                        x: 0,
-                                        y: 0,
-                                        width: surf.width,
-                                        height: surf.height,
-                                        state: SurfaceLifecycleState::Focused,
-                                        is_transient: false,
-                                        parent_surface_id: None,
-                                        pid: Some(surf.pid),
-                                    },
-                                    state: SurfaceLifecycleState::Focused,
+                        WaylandCommand::Focus { surface_id, result } => {
+                            let outcome = tracked
+                                .get(&surface_id)
+                                .ok_or_else(|| GuiError::SurfaceNotFound(surface_id.clone()))
+                                .and_then(|surface| {
+                                    let tree = sway_tree(&runtime_dir, &display_name);
+                                    let view =
+                                        tree.as_ref()
+                                            .and_then(|tree| {
+                                                tree.find_view(&|node, pid| {
+                                                    node.focused
+                                                        && process_belongs_to(pid, surface.pid)
+                                                })
+                                                .or_else(|| {
+                                                    tree.find_view(&|_, pid| {
+                                                        process_belongs_to(pid, surface.pid)
+                                                    })
+                                                })
+                                            })
+                                            .ok_or_else(|| {
+                                                GuiError::BackendError(format!(
+                                                    "no compositor window for surface {surface_id}"
+                                                ))
+                                            })?;
+                                    let args =
+                                        vec![format!("[con_id={}]", view.id), "focus".into()];
+                                    let focused = view.focused
+                                        || (run_wayland_tool(
+                                            "swaymsg",
+                                            &args,
+                                            &runtime_dir,
+                                            &display_name,
+                                        ) && sway_tree(&runtime_dir, &display_name)
+                                            .is_some_and(|tree| {
+                                                tree.find_view(&|node, _| node.focused)
+                                                    .is_some_and(|node| node.id == view.id)
+                                            }));
+                                    if !focused {
+                                        return Err(GuiError::BackendError(format!(
+                                            "Sway could not focus surface {surface_id}"
+                                        )));
+                                    }
+                                    Ok(())
                                 });
+                            if outcome.is_ok() {
+                                sync_focus(
+                                    &mut tracked,
+                                    &surfaces_store,
+                                    &lifecycle_tx,
+                                    &mut active_surface,
+                                    Some(surface_id),
+                                );
                             }
+                            let _ = result.send(outcome);
                         }
-                        WaylandCommand::Input { event } => {
-                            dispatch_wayland_input(&runtime_dir, &display_name, event);
+                        WaylandCommand::Input {
+                            surface_id,
+                            event,
+                            result,
+                        } => {
+                            let outcome = tracked
+                                .get(&surface_id)
+                                .ok_or_else(|| GuiError::SurfaceNotFound(surface_id.clone()))
+                                .and_then(|surface| {
+                                    let tree = sway_tree(&runtime_dir, &display_name);
+                                    let view = tree
+                                        .as_ref()
+                                        .and_then(|tree| {
+                                            tree.find_view(&|node, pid| {
+                                                node.focused && process_belongs_to(pid, surface.pid)
+                                            })
+                                        })
+                                        .ok_or_else(|| {
+                                            GuiError::BackendError(format!(
+                                                "Wayland surface {surface_id} is not focused"
+                                            ))
+                                        })?;
+                                    dispatch_wayland_input(
+                                        &runtime_dir,
+                                        &display_name,
+                                        view.rect,
+                                        event,
+                                    )
+                                });
+                            let _ = result.send(outcome);
                         }
                         WaylandCommand::Refresh {
                             surface_id,
@@ -843,29 +1088,50 @@ impl RemoteGuiBackend for WaylandBackend {
                         WaylandCommand::ProcessExited { surface_id } => {
                             encoders.remove(&surface_id);
                             if let Some(surf) = tracked.remove(&surface_id) {
-                                let _ = lifecycle_tx.send(SurfaceLifecycleNotification {
-                                    surface: RemoteSurface {
-                                        surface_id: surf.surface_id,
-                                        app_id: surf.app_id,
-                                        title: surf.title,
-                                        x: 0,
-                                        y: 0,
-                                        width: surf.width,
-                                        height: surf.height,
-                                        state: SurfaceLifecycleState::Destroyed,
-                                        is_transient: false,
-                                        parent_surface_id: None,
-                                        pid: Some(surf.pid),
-                                    },
-                                    state: SurfaceLifecycleState::Destroyed,
-                                });
+                                if active_surface.as_deref() == Some(&surface_id) {
+                                    active_surface = None;
+                                }
+                                surfaces_store.blocking_write().remove(&surface_id);
+                                surf.notify(&lifecycle_tx, SurfaceLifecycleState::Destroyed);
                             }
                         }
                     }
                 }
 
-                if has_grim && !tracked.is_empty() {
-                    if let Some((w, h, rgba)) = capture_grim_frame(&runtime_dir, &display_name) {
+                if !tracked.is_empty() {
+                    let tree = sway_tree(&runtime_dir, &display_name);
+                    let active_view = tree
+                        .as_ref()
+                        .and_then(|tree| tree.find_view(&|node, _| node.focused));
+                    let target = active_view.and_then(|view| {
+                        tracked
+                            .values()
+                            .find(|surface| {
+                                view.pid()
+                                    .is_some_and(|pid| process_belongs_to(pid, surface.pid))
+                            })
+                            .map(|surface| surface.surface_id.clone())
+                    });
+                    sync_focus(
+                        &mut tracked,
+                        &surfaces_store,
+                        &lifecycle_tx,
+                        &mut active_surface,
+                        target,
+                    );
+
+                    if let Some(view) = active_view
+                        && let Some(surf) =
+                            active_surface.as_ref().and_then(|id| tracked.get_mut(id))
+                        && let Some((w, h, rgba)) =
+                            capture_grim_frame(&runtime_dir, &display_name, view.rect)
+                        && sway_tree(&runtime_dir, &display_name).is_some_and(|tree| {
+                            tree.find_view(&|node, _| node.focused)
+                                .is_some_and(|focused| {
+                                    focused.id == view.id && focused.rect == view.rect
+                                })
+                        })
+                    {
                         let active_codec = u8_to_codec(codec_atomic.load(Ordering::Relaxed));
                         let use_h264 = active_codec == StreamCodec::H264 && h264_available;
                         let frame_hash = fnv1a64(&rgba);
@@ -874,14 +1140,18 @@ impl RemoteGuiBackend for WaylandBackend {
                             .unwrap_or_default()
                             .as_micros() as u64;
 
-                        for surf in tracked.values_mut() {
-                            let changed = surf.last_frame_hash != Some(frame_hash);
-                            if !surf.needs_full_frame && !changed {
-                                continue;
-                            }
+                        let changed = surf.last_frame_hash != Some(frame_hash);
+                        if surf.needs_full_frame || changed {
                             surf.last_frame_hash = Some(frame_hash);
-                            surf.width = w;
-                            surf.height = h;
+                            if surf.width != w || surf.height != h {
+                                surf.width = w;
+                                surf.height = h;
+                                surfaces_store
+                                    .blocking_write()
+                                    .insert(surf.surface_id.clone(), surf.snapshot(surf.state));
+                                encoders.remove(&surf.surface_id);
+                                surf.needs_full_frame = true;
+                            }
                             let force_idr = surf.needs_full_frame;
 
                             if use_h264 {
@@ -923,9 +1193,13 @@ impl RemoteGuiBackend for WaylandBackend {
                                             is_keyframe: au.is_keyframe,
                                             fps_hint: DEFAULT_FPS_HINT,
                                         });
+                                        std::thread::sleep(Duration::from_millis(33));
                                         continue;
                                     }
-                                    Ok(None) => continue,
+                                    Ok(None) => {
+                                        std::thread::sleep(Duration::from_millis(33));
+                                        continue;
+                                    }
                                     Err(e) => {
                                         warn!(surface_id = %surf.surface_id, error = %e, "Wayland H.264 encode failed, falling back to raw_rgba");
                                         encoders.remove(&surf.surface_id);
@@ -943,7 +1217,7 @@ impl RemoteGuiBackend for WaylandBackend {
                                 width: w,
                                 height: h,
                                 codec: "raw_rgba".to_string(),
-                                data: rgba.clone(),
+                                data: rgba,
                                 timestamp_us,
                                 is_full_frame: true,
                                 is_keyframe: true,
@@ -951,32 +1225,6 @@ impl RemoteGuiBackend for WaylandBackend {
                             });
                         }
                     }
-                }
-
-                let current_surfaces: HashMap<String, RemoteSurface> = tracked
-                    .values()
-                    .map(|s| {
-                        (
-                            s.surface_id.clone(),
-                            RemoteSurface {
-                                surface_id: s.surface_id.clone(),
-                                app_id: s.app_id.clone(),
-                                title: s.title.clone(),
-                                x: 0,
-                                y: 0,
-                                width: s.width,
-                                height: s.height,
-                                state: SurfaceLifecycleState::Created,
-                                is_transient: false,
-                                parent_surface_id: None,
-                                pid: Some(s.pid),
-                            },
-                        )
-                    })
-                    .collect();
-
-                if let Ok(mut lock) = surfaces_store.try_write() {
-                    *lock = current_surfaces;
                 }
 
                 std::thread::sleep(Duration::from_millis(33));
@@ -987,7 +1235,6 @@ impl RemoteGuiBackend for WaylandBackend {
         info!(
             wayland_display = %active_display,
             codec = %self.current_codec().as_str(),
-            has_grim,
             h264_available,
             "Wayland Remote GUI Backend initialized and running"
         );
@@ -1023,17 +1270,6 @@ impl RemoteGuiBackend for WaylandBackend {
             resolved_args.push(arg.clone());
         }
 
-        let (mut cmd, scope_unit) = kairo_core::build_scoped_tokio_command(
-            kairo_core::ScopeCategory::App,
-            app_id,
-            binary,
-            &resolved_args,
-            256,
-        );
-        if !working_directory.is_empty() {
-            cmd.current_dir(working_directory);
-        }
-
         let display_name = self.wayland_display.read().await.clone();
         let dpi = self.dpi_scale.load(Ordering::Relaxed);
         let scale_factor = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
@@ -1042,19 +1278,55 @@ impl RemoteGuiBackend for WaylandBackend {
         let runtime_dir = runtime.as_ref().ok_or_else(|| {
             GuiError::ConnectionError("Wayland backend is not running".to_string())
         })?;
-        cmd.env("XDG_RUNTIME_DIR", runtime_dir.path());
-        cmd.env_remove("WAYLAND_SOCKET");
-        cmd.env_remove("SWAYSOCK");
-        cmd.env("WAYLAND_DISPLAY", &display_name);
-        cmd.env("GDK_BACKEND", "wayland");
-        cmd.env("QT_QPA_PLATFORM", "wayland");
-        cmd.env("MOZ_ENABLE_WAYLAND", "1");
-        cmd.env_remove("DISPLAY");
-
+        let xwayland_display = self.xwayland_display.read().await;
+        let mut app_env = build_wayland_app_env(
+            runtime_dir.path(),
+            &display_name,
+            xwayland_display.as_deref(),
+        );
         if scale_factor > 1.05 {
-            cmd.env("QT_SCALE_FACTOR", format!("{scale_factor:.2}"));
-            cmd.env("GDK_DPI_SCALE", format!("{scale_factor:.2}"));
+            app_env.push(("QT_SCALE_FACTOR", format!("{scale_factor:.2}").into()));
+            app_env.push(("GDK_DPI_SCALE", format!("{scale_factor:.2}").into()));
         }
+
+        let use_systemd_scope = kairo_core::systemd_user_scope_available();
+        let (program, args) = if use_systemd_scope {
+            ("env", &[][..])
+        } else {
+            (binary, resolved_args.as_slice())
+        };
+        let (mut cmd, scope_unit) = kairo_core::build_scoped_tokio_command(
+            kairo_core::ScopeCategory::App,
+            app_id,
+            program,
+            args,
+            256,
+        );
+        let clear = ["WAYLAND_SOCKET", "SWAYSOCK", "XAUTHORITY", "DISPLAY"];
+        if use_systemd_scope {
+            // systemd-run needs the user runtime directory to connect to its manager.
+            // Apply the private compositor environment after entering the scope.
+            for key in clear {
+                cmd.args(["-u", key]);
+            }
+            cmd.arg("--");
+            for (key, value) in app_env {
+                let mut assignment = std::ffi::OsString::from(key);
+                assignment.push("=");
+                assignment.push(value);
+                cmd.arg(assignment);
+            }
+            cmd.arg(binary).args(&resolved_args);
+        } else {
+            for key in clear {
+                cmd.env_remove(key);
+            }
+            cmd.envs(app_env);
+        }
+        if !working_directory.is_empty() {
+            cmd.current_dir(working_directory);
+        }
+        cmd.kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -1185,20 +1457,38 @@ impl RemoteGuiBackend for WaylandBackend {
     }
 
     async fn focus_surface(&self, surface_id: &str) -> Result<(), GuiError> {
+        if !self.surfaces.read().await.contains_key(surface_id) {
+            return Err(GuiError::SurfaceNotFound(surface_id.to_string()));
+        }
+        let (result, response) = oneshot::channel();
         self.cmd_tx
             .send(WaylandCommand::Focus {
                 surface_id: surface_id.to_string(),
+                result,
             })
             .await
-            .map_err(|e| GuiError::BackendError(e.to_string()))
+            .map_err(|e| GuiError::BackendError(e.to_string()))?;
+        response
+            .await
+            .map_err(|e| GuiError::BackendError(e.to_string()))?
     }
 
     async fn send_input(&self, surface_id: &str, event: GuiInputEvent) -> Result<(), GuiError> {
-        let _ = surface_id;
+        if !self.surfaces.read().await.contains_key(surface_id) {
+            return Err(GuiError::SurfaceNotFound(surface_id.to_string()));
+        }
+        let (result, response) = oneshot::channel();
         self.cmd_tx
-            .send(WaylandCommand::Input { event })
+            .send(WaylandCommand::Input {
+                surface_id: surface_id.to_string(),
+                event,
+                result,
+            })
             .await
-            .map_err(|e| GuiError::BackendError(e.to_string()))
+            .map_err(|e| GuiError::BackendError(e.to_string()))?;
+        response
+            .await
+            .map_err(|e| GuiError::BackendError(e.to_string()))?
     }
 
     async fn close_surface(&self, surface_id: &str) -> Result<bool, GuiError> {
@@ -1274,15 +1564,12 @@ mod tests {
     }
 
     #[test]
-    fn selects_compositor_with_sway_preferred_over_cage() {
+    fn requires_sway_compositor_for_multi_window_ipc() {
         assert_eq!(
             select_compositor_from_availability(true, true),
             Some(WaylandCompositor::Sway)
         );
-        assert_eq!(
-            select_compositor_from_availability(false, true),
-            Some(WaylandCompositor::Cage)
-        );
+        assert_eq!(select_compositor_from_availability(false, true), None);
         assert_eq!(select_compositor_from_availability(false, false), None);
     }
 

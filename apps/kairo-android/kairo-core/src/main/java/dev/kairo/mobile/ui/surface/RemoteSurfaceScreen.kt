@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.graphics.Color as AndroidColor
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -13,7 +13,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -28,10 +27,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,23 +70,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -92,9 +98,14 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -104,14 +115,19 @@ import dev.kairo.mobile.video.H264StreamDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.kairo_client_ffi.FfiClientEvent
 import uniffi.kairo_client_ffi.FfiRemoteSurface
 import uniffi.kairo_client_ffi.FfiSurfaceInput
 import java.util.Locale
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
 private const val CODEC_H264 = "h264"
@@ -139,6 +155,7 @@ private const val MAX_ZOOM = 3f
 private const val ZOOM_ACTIVE_THRESHOLD = 1.05f
 
 private const val CONFIGURE_DEBOUNCE_MS = 250L
+private const val STREAM_STALL_MS = 5_000L
 private const val MAX_IME_BUFFER = 64
 private const val WHEEL_STEP_PX = 24f
 private const val RGBA_BYTES_PER_PIXEL = 4
@@ -188,10 +205,13 @@ fun RemoteSurfaceScreen(
 
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
-    var streamSize by remember { mutableStateOf(IntSize.Zero) }
-    var codecName by remember { mutableStateOf(CODEC_H264) }
-    var hasFrame by remember { mutableStateOf(false) }
-    var fallbackBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var streamSize by remember(surfaceId) { mutableStateOf(IntSize.Zero) }
+    var codecName by remember(surfaceId) { mutableStateOf(CODEC_H264) }
+    var hasFrame by remember(surfaceId) { mutableStateOf(false) }
+    var lastFrameMs by remember(surfaceId) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var streamStalled by remember(surfaceId) { mutableStateOf(false) }
+    var fallbackBitmap by remember(surfaceId) { mutableStateOf<ImageBitmap?>(null) }
+    var bitmapGeneration by remember(surfaceId) { mutableLongStateOf(0L) }
     var imeBuffer by remember { mutableStateOf("") }
     var ctrlLatched by remember { mutableStateOf(false) }
     var altLatched by remember { mutableStateOf(false) }
@@ -228,10 +248,6 @@ fun RemoteSurfaceScreen(
     // --- lifecycle -------------------------------------------------------------------
 
     LaunchedEffect(surfaceId) {
-        hasFrame = false
-        codecName = CODEC_H264
-        streamSize = IntSize.Zero
-        fallbackBitmap = null
         trackpadCursor.value = Offset.Unspecified
         zoomScale = MIN_ZOOM
         panOffset = Offset.Zero
@@ -267,7 +283,6 @@ fun RemoteSurfaceScreen(
 
     val surfaceView = remember {
         SurfaceView(context).apply {
-            setBackgroundColor(AndroidColor.BLACK)
             holder.setKeepScreenOn(true)
         }
     }
@@ -297,30 +312,73 @@ fun RemoteSurfaceScreen(
         }
     }
 
+    LaunchedEffect(surfaceId) {
+        while (true) {
+            delay(1_000L)
+            streamStalled = SystemClock.elapsedRealtime() - lastFrameMs >= STREAM_STALL_MS
+        }
+    }
+
     LaunchedEffect(surfaceId, decoder) {
+        val rgbaBuffer = RgbaFrameBuffer()
+        val rgbaLock = Mutex()
+        val rgbaUpdates = Channel<Unit>(Channel.CONFLATED)
+        var bitmap: Bitmap? = null
+        launch {
+            for (update in rgbaUpdates) {
+                withFrameNanos { }
+                rgbaLock.withLock {
+                    rgbaBuffer.consumeDamage { pixels, width, height, damage ->
+                        val target = bitmap?.takeIf { it.width == width && it.height == height }
+                            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                                bitmap = it
+                                fallbackBitmap = it.asImageBitmap()
+                                streamSize = IntSize(width, height)
+                            }
+                        target.setPixels(
+                            pixels, damage.top * width + damage.left, width,
+                            damage.left, damage.top, damage.width, damage.height,
+                        )
+                        bitmapGeneration++
+                        hasFrame = true
+                    }
+                }
+            }
+        }
+
         repo.activeSurfaceFrames
             .filter { it.surfaceId == surfaceId }
             .collect { frame ->
+                lastFrameMs = SystemClock.elapsedRealtime()
+                streamStalled = false
+                if (codecName == CODEC_RAW_RGBA && frame.codec != CODEC_RAW_RGBA) {
+                    rgbaLock.withLock {
+                        rgbaBuffer.clear()
+                        bitmap = null
+                        fallbackBitmap = null
+                    }
+                }
                 codecName = frame.codec
-                hasFrame = true
                 when (frame.codec) {
-                    CODEC_H264 -> withContext(Dispatchers.Default) {
-                        decoder.feed(
-                            frame.data,
-                            frame.width.toInt(),
-                            frame.height.toInt(),
-                            frame.isKeyframe,
-                        )
+                    CODEC_H264 -> {
+                        hasFrame = true
+                        withContext(Dispatchers.Default) {
+                            decoder.feed(
+                                frame.data,
+                                frame.width.toInt(),
+                                frame.height.toInt(),
+                                frame.isKeyframe,
+                                sequence = frame.sequence,
+                            )
+                        }
                     }
 
                     CODEC_RAW_RGBA -> {
-                        if (frame.isFullFrame) {
-                            streamSize = IntSize(frame.width.toInt(), frame.height.toInt())
+                        val staged = withContext(Dispatchers.Default) {
+                            val decodeContext = currentCoroutineContext()
+                            rgbaLock.withLock { rgbaBuffer.decodeRgbaFrame(frame, decodeContext) }
                         }
-                        val bitmap = withContext(Dispatchers.Default) {
-                            decodeRgbaFrame(frame, fallbackBitmap?.asAndroidBitmap())
-                        }
-                        if (bitmap != null) fallbackBitmap = bitmap
+                        if (staged) rgbaUpdates.trySend(Unit)
                     }
                 }
             }
@@ -495,7 +553,7 @@ fun RemoteSurfaceScreen(
             }
         },
         bottomBar = {
-            Column {
+            Column(modifier = Modifier.imePadding().navigationBarsPadding()) {
                 if (showImeBar) {
                     ImeInputBar(
                         value = imeBuffer,
@@ -520,6 +578,9 @@ fun RemoteSurfaceScreen(
             }
         },
     ) { innerPadding ->
+        val videoBackground = MaterialTheme.colorScheme.scrim
+        val overlayBackground = MaterialTheme.colorScheme.inverseSurface
+        val overlayContent = MaterialTheme.colorScheme.inverseOnSurface
         val viewportTransformModifier = if (panZoomMode) {
             Modifier.pointerInput(panZoomMode, viewportSize) {
                 detectTransformGestures { _, pan, zoom, _ ->
@@ -545,7 +606,7 @@ fun RemoteSurfaceScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(Color.Black)
+                .background(videoBackground)
                 .clipToBounds()
                 .onSizeChanged { viewportSize = it }
                 .then(viewportTransformModifier),
@@ -608,19 +669,25 @@ fun RemoteSurfaceScreen(
                 if (codecName == CODEC_H264) {
                     AndroidView(
                         factory = { surfaceView },
-                        modifier = videoModifier,
+                        modifier = videoModifier.semantics { contentDescription = "Remote surface" },
+                        update = { it.setBackgroundColor(videoBackground.toArgb()) },
                     )
                 } else {
                     val bitmap = fallbackBitmap
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap,
-                            contentDescription = "Remote surface",
-                            modifier = videoModifier,
+                            contentDescription = null,
+                            modifier = videoModifier
+                                .semantics { contentDescription = "Remote surface" }
+                                .drawWithContent {
+                                    // Redraw when pixels change in the same ImageBitmap.
+                                    if (bitmapGeneration > 0L) drawContent()
+                                },
                             contentScale = ContentScale.FillBounds,
                         )
                     } else {
-                        Box(modifier = videoModifier.background(Color.Black))
+                        Box(modifier = videoModifier)
                     }
                 }
 
@@ -641,19 +708,60 @@ fun RemoteSurfaceScreen(
                 }
             }
 
-            if (!hasFrame) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(32.dp),
-                        strokeWidth = 3.dp,
-                        color = Color.White,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Waiting for video stream…",
-                        color = Color.White.copy(alpha = 0.8f),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+            if (!hasFrame && !streamStalled) {
+                Surface(
+                    color = overlayBackground,
+                    contentColor = overlayContent,
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(32.dp),
+                            strokeWidth = 3.dp,
+                            color = overlayContent,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Waiting for video stream…",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
+            if (streamStalled) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(8.dp)
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    color = overlayBackground,
+                    contentColor = overlayContent,
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "No recent video updates",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        TextButton(
+                            onClick = onSyncKeyframe,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.inversePrimary,
+                            ),
+                        ) {
+                            Text("Retry")
+                        }
+                    }
                 }
             }
 
@@ -665,39 +773,40 @@ fun RemoteSurfaceScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
-                    color = Color.Black.copy(alpha = 0.55f),
+                    color = overlayBackground,
+                    contentColor = overlayContent,
                     shape = MaterialTheme.shapes.small,
                 ) {
                     Text(
                         text = if (trackpadMode) "Trackpad" else "Direct touch",
-                        color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
 
                 Surface(
+                    onClick = { panZoomMode = !panZoomMode },
                     color = if (panZoomMode) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                        MaterialTheme.colorScheme.primaryContainer
                     } else {
-                        Color.Black.copy(alpha = 0.55f)
+                        overlayBackground
+                    },
+                    contentColor = if (panZoomMode) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        overlayContent
                     },
                     shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.clickable { panZoomMode = !panZoomMode },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ZoomIn,
                             contentDescription = null,
-                            tint = if (panZoomMode) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                Color.White
-                            },
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
@@ -706,11 +815,6 @@ fun RemoteSurfaceScreen(
                             } else {
                                 "Fit"
                             },
-                            color = if (panZoomMode) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                Color.White
-                            },
                             style = MaterialTheme.typography.labelSmall,
                         )
                     }
@@ -718,16 +822,19 @@ fun RemoteSurfaceScreen(
 
                 if (zoomScale > ZOOM_ACTIVE_THRESHOLD) {
                     Surface(
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f),
+                        onClick = resetZoom,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                         shape = CircleShape,
-                        modifier = Modifier.clickable(onClick = resetZoom),
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                     ) {
-                        Text(
-                            text = "Reset 1x",
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Reset 1x",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -763,6 +870,7 @@ private fun SurfaceSwitcherBar(
                     }
                     FilterChip(
                         selected = selected,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                         onClick = { onSelectSurface(surface.surfaceId) },
                         label = {
                             Text(
@@ -776,6 +884,7 @@ private fun SurfaceSwitcherBar(
                 if (onOpenOverview != null) {
                     AssistChip(
                         onClick = onOpenOverview,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.ViewCarousel,
@@ -1073,52 +1182,71 @@ private fun Context.findActivity(): Activity? {
     return current as? Activity
 }
 
-/**
- * Converts one BGRA/RGBA frame from the agent into an [ImageBitmap].
- *
- * The host already validates the codec payload as RGBA (`raw_rgba`), so the byte order is
- * `R, G, B, A`. Partial damage rectangles (when [FfiClientEvent.SurfaceFrame.isFullFrame] is
- * false) are blitted into the previous bitmap instead of allocating a new one.
- */
-private fun decodeRgbaFrame(
-    frame: FfiClientEvent.SurfaceFrame,
-    previous: Bitmap?,
-): ImageBitmap? {
-    val width = frame.width.toInt()
-    val height = frame.height.toInt()
-    if (width <= 0 || height <= 0) return null
-    val required = width * height * RGBA_BYTES_PER_PIXEL
-    if (frame.data.size < required) return null
+/** Stages RGBA updates in a reusable pixel buffer and merges damage until the next draw. */
+internal class RgbaFrameBuffer {
+    private var pixels = IntArray(0)
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
+    private var pendingDamage: IntRect? = null
 
-    val pixels = IntArray(width * height)
-    var source = 0
-    for (index in pixels.indices) {
-        val r = frame.data[source].toInt() and 0xFF
-        val g = frame.data[source + 1].toInt() and 0xFF
-        val b = frame.data[source + 2].toInt() and 0xFF
-        val a = frame.data[source + 3].toInt() and 0xFF
-        pixels[index] = (a shl 24) or (r shl 16) or (g shl 8) or b
-        source += RGBA_BYTES_PER_PIXEL
+    fun decodeRgbaFrame(frame: FfiClientEvent.SurfaceFrame, context: CoroutineContext): Boolean {
+        val width = frame.width.toInt()
+        val height = frame.height.toInt()
+        val pixelCount = width.toLong() * height
+        if (width <= 0 || height <= 0 || pixelCount > frame.data.size / RGBA_BYTES_PER_PIXEL) {
+            return false
+        }
+
+        val x = if (frame.isFullFrame) 0 else frame.x
+        val y = if (frame.isFullFrame) 0 else frame.y
+        context.ensureActive()
+        if (frame.isFullFrame) {
+            if (pixels.size != pixelCount.toInt()) pixels = IntArray(pixelCount.toInt())
+            surfaceWidth = width
+            surfaceHeight = height
+        } else if (x < 0 || y < 0 || x > surfaceWidth - width || y > surfaceHeight - height) {
+            return false
+        }
+
+        val data = frame.data
+        var source = 0
+        for (row in 0 until height) {
+            context.ensureActive()
+            var target = (y + row) * surfaceWidth + x
+            repeat(width) {
+                val r = data[source].toInt() and 0xFF
+                val g = data[source + 1].toInt() and 0xFF
+                val b = data[source + 2].toInt() and 0xFF
+                val a = data[source + 3].toInt() and 0xFF
+                pixels[target++] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                source += RGBA_BYTES_PER_PIXEL
+            }
+        }
+
+        val previous = pendingDamage
+        pendingDamage = if (frame.isFullFrame || previous == null) {
+            IntRect(x, y, x + width, y + height)
+        } else {
+            IntRect(
+                minOf(previous.left, x), minOf(previous.top, y),
+                maxOf(previous.right, x + width), maxOf(previous.bottom, y + height),
+            )
+        }
+        return true
     }
 
-    val offsetX = frame.x
-    val offsetY = frame.y
-    val canBlitIntoPrevious = !frame.isFullFrame &&
-        previous != null &&
-        previous.isMutable &&
-        offsetX >= 0 &&
-        offsetY >= 0 &&
-        offsetX + width <= previous.width &&
-        offsetY + height <= previous.height
-
-    if (canBlitIntoPrevious && previous != null) {
-        previous.setPixels(pixels, 0, width, offsetX, offsetY, width, height)
-        return previous.asImageBitmap()
+    fun consumeDamage(update: (IntArray, Int, Int, IntRect) -> Unit) {
+        val damage = pendingDamage ?: return
+        update(pixels, surfaceWidth, surfaceHeight, damage)
+        pendingDamage = null
     }
 
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
-    return bitmap.asImageBitmap()
+    fun clear() {
+        pixels = IntArray(0)
+        surfaceWidth = 0
+        surfaceHeight = 0
+        pendingDamage = null
+    }
 }
 
 // -------------------------------------------------------------------------------------
@@ -1210,6 +1338,7 @@ private fun QuickKeyBar(
         ) {
             FilterChip(
                 selected = panZoomMode,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 onClick = onTogglePanZoom,
                 label = { Text(if (panZoomMode) "Pan/Zoom" else "Fit") },
             )
@@ -1220,11 +1349,13 @@ private fun QuickKeyBar(
             QuickKeyChip(label = "Tab") { onKey("Tab") }
             FilterChip(
                 selected = ctrlLatched,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 onClick = onToggleCtrl,
                 label = { Text("Ctrl") },
             )
             FilterChip(
                 selected = altLatched,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 onClick = onToggleAlt,
                 label = { Text("Alt") },
             )
@@ -1243,6 +1374,7 @@ private fun QuickKeyBar(
 private fun QuickKeyChip(label: String, onClick: () -> Unit) {
     AssistChip(
         onClick = onClick,
+        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
         label = {
             Text(text = label, maxLines = 1)
         },

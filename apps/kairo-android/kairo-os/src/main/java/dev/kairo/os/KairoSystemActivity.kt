@@ -15,6 +15,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -65,6 +67,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -85,6 +90,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -195,12 +202,14 @@ private fun ControlCenterScreen(
     val connectionState by repo.connectionState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var selectedSection by rememberSaveable { mutableIntStateOf(initialSection) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(initialSection) {
         selectedSection = initialSection
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -270,9 +279,9 @@ private fun ControlCenterScreen(
                     .weight(1f),
             ) {
                 when (selectedSection) {
-                    SECTION_QUICK_DRAWER -> QuickSettingsAndDrawerTab(repo)
+                    SECTION_QUICK_DRAWER -> QuickSettingsAndDrawerTab(repo, snackbarHostState)
                     SECTION_OVERVIEW_CORE -> OverviewConfigTokensTab(repo)
-                    else -> ServicesPackagesProcessesTab(repo)
+                    else -> ServicesPackagesProcessesTab(repo, snackbarHostState)
                 }
             }
         }
@@ -288,11 +297,21 @@ private data class QuickTileSpec(
     val title: String,
     val subtitle: String,
     val active: Boolean,
+    /**
+     * Only tiles that mirror a persistent on/off state get the `primaryContainer` "on"
+     * highlight; one-shot shortcut tiles (Android Wi-Fi, Display, notification access)
+     * stay neutral so the highlight never implies a toggle (M6).
+     */
+    val showsActiveState: Boolean,
+    val stateDescription: String,
     val onClick: () -> Unit,
 )
 
 @Composable
-private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
+private fun QuickSettingsAndDrawerTab(
+    repo: KairoRepository,
+    snackbarHostState: SnackbarHostState,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val connectionState by repo.connectionState.collectAsStateWithLifecycle()
@@ -309,11 +328,19 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             prefs.getInt(KEY_PREFERRED_DPI, 144).takeIf { it in DPI_OPTIONS } ?: 144,
         )
     }
-    var actionFeedback by remember { mutableStateOf<String?>(null) }
 
     val connected = connectionState as? ConnectionState.Connected
     val dm = context.resources.displayMetrics
     val orientationLabel = if (dm.widthPixels > dm.heightPixels) "landscape" else "portrait"
+
+    fun showFeedback(message: String) {
+        scope.launch {
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short,
+            )
+        }
+    }
 
     val cycleDpi: () -> Unit = {
         val currentIdx = DPI_OPTIONS.indexOf(preferredDpi).coerceAtLeast(0)
@@ -333,8 +360,14 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
                         )
                     }
                 }
-                actionFeedback = "Updated display DPI to $nextDpi dpi for ${surfaces.size} surface(s)."
+                // M10: snackbar instead of an inline banner that reflows the LazyColumn.
+                snackbarHostState.showSnackbar(
+                    message = "Display DPI set to $nextDpi for ${surfaces.size} surface(s).",
+                    duration = SnackbarDuration.Short,
+                )
             }
+        } else {
+            showFeedback("Display DPI set to $nextDpi. No active surfaces to reconfigure.")
         }
     }
 
@@ -349,13 +382,21 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
                 ConnectionState.Disconnected -> "Disconnected"
             },
             active = connected != null,
+            showsActiveState = true,
+            stateDescription = if (connected != null) {
+                "Linked to ${connected.profile.name}"
+            } else {
+                "Not linked to a Linux host"
+            },
             onClick = { KairoAppsBridge.openGateway(context) },
         ),
         QuickTileSpec(
             icon = Icons.Rounded.AspectRatio,
             title = "Surface DPI",
             subtitle = "$preferredDpi dpi (tap to cycle)",
-            active = true,
+            active = false,
+            showsActiveState = false,
+            stateDescription = "$preferredDpi dots per inch. Cycles to the next option",
             onClick = cycleDpi,
         ),
         QuickTileSpec(
@@ -363,6 +404,12 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Active Surfaces",
             subtitle = "${surfaces.size} running",
             active = surfaces.isNotEmpty(),
+            showsActiveState = true,
+            stateDescription = if (surfaces.isEmpty()) {
+                "No remote surfaces running"
+            } else {
+                "${surfaces.size} remote surfaces running"
+            },
             onClick = { KairoAppsBridge.openRecents(context) },
         ),
         QuickTileSpec(
@@ -370,6 +417,12 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Terminal",
             subtitle = if (ptys.isEmpty()) "New shell" else "${ptys.size} active PTY",
             active = ptys.isNotEmpty(),
+            showsActiveState = true,
+            stateDescription = if (ptys.isEmpty()) {
+                "No active shells. Opens a new shell"
+            } else {
+                "${ptys.size} active shells"
+            },
             onClick = { KairoAppsBridge.openTerminal(context) },
         ),
         QuickTileSpec(
@@ -377,6 +430,12 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Files",
             subtitle = "Session & Host FS",
             active = connected != null,
+            showsActiveState = true,
+            stateDescription = if (connected != null) {
+                "Host file browser available"
+            } else {
+                "Connect to a host to browse files"
+            },
             onClick = { KairoAppsBridge.openFiles(context) },
         ),
         QuickTileSpec(
@@ -384,6 +443,8 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Android Wi-Fi",
             subtitle = "Network settings",
             active = false,
+            showsActiveState = false,
+            stateDescription = "Opens Android Wi-Fi settings",
             onClick = { launchAndroidSettings(context, Settings.ACTION_WIFI_SETTINGS) },
         ),
         QuickTileSpec(
@@ -391,6 +452,8 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Display",
             subtitle = "Android display",
             active = false,
+            showsActiveState = false,
+            stateDescription = "Opens Android display settings",
             onClick = { launchAndroidSettings(context, Settings.ACTION_DISPLAY_SETTINGS) },
         ),
         QuickTileSpec(
@@ -398,6 +461,8 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
             title = "Notif Access",
             subtitle = "Listener settings",
             active = false,
+            showsActiveState = false,
+            stateDescription = "Opens Android notification listener settings",
             onClick = { launchAndroidSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
         ),
     )
@@ -412,12 +477,6 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
                 title = "Quick Settings",
                 subtitle = "Kairo OS controls and Android system shortcuts",
             )
-        }
-
-        actionFeedback?.let { msg ->
-            item {
-                InfoBanner(message = msg, onDismiss = { actionFeedback = null })
-            }
         }
 
         items(tiles.chunked(2)) { pair ->
@@ -458,7 +517,7 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
                     onControl = { action ->
                         scope.launch {
                             runCatching { repo.mediaControl(player.playerId, action) }
-                                .onFailure { actionFeedback = it.shortMessage() }
+                                .onFailure { err -> showFeedback(err.shortMessage()) }
                         }
                     },
                 )
@@ -506,7 +565,7 @@ private fun QuickSettingsAndDrawerTab(repo: KairoRepository) {
                     onDismiss = {
                         scope.launch {
                             runCatching { repo.closeNotification(notification.id) }
-                                .onFailure { actionFeedback = it.shortMessage() }
+                                .onFailure { err -> showFeedback(err.shortMessage()) }
                         }
                     },
                 )
@@ -520,17 +579,19 @@ private fun QuickSettingsTile(
     tile: QuickTileSpec,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = if (tile.active) {
+    // Neutral surface unless the tile mirrors a real on/off state.
+    val highlighted = tile.showsActiveState && tile.active
+    val containerColor = if (highlighted) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
         MaterialTheme.colorScheme.surfaceContainerHigh
     }
-    val contentColor = if (tile.active) {
+    val contentColor = if (highlighted) {
         MaterialTheme.colorScheme.onPrimaryContainer
     } else {
         MaterialTheme.colorScheme.onSurface
     }
-    val secondaryColor = if (tile.active) {
+    val secondaryColor = if (highlighted) {
         MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
@@ -538,11 +599,14 @@ private fun QuickSettingsTile(
 
     Surface(
         modifier = modifier
+            .semantics(mergeDescendants = true) {
+                stateDescription = tile.stateDescription
+            }
             .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = tile.onClick),
         shape = RoundedCornerShape(20.dp),
         color = containerColor,
-        tonalElevation = if (tile.active) 2.dp else 1.dp,
+        tonalElevation = if (highlighted) 2.dp else 1.dp,
     ) {
         Row(
             modifier = Modifier
@@ -758,6 +822,7 @@ private fun NotificationDrawerCard(
 // Tab 1: Overview, Config & Tokens
 // -----------------------------------------------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OverviewConfigTokensTab(repo: KairoRepository) {
     val scope = rememberCoroutineScope()
@@ -898,9 +963,10 @@ private fun OverviewConfigTokensTab(repo: KairoRepository) {
                     label = { Text("Config JSON") },
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(
+                // M4: wraps instead of clipping at 200% font scale.
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         enabled = !configBusy,
@@ -1166,8 +1232,12 @@ private fun CoreStatusRows(status: FfiCoreStatus) {
 // Tab 2: Services, Packages & Processes
 // -----------------------------------------------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
+private fun ServicesPackagesProcessesTab(
+    repo: KairoRepository,
+    snackbarHostState: SnackbarHostState,
+) {
     val scope = rememberCoroutineScope()
     var subSection by rememberSaveable { mutableIntStateOf(SUB_SERVICES) }
 
@@ -1175,14 +1245,13 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     var managedServices by remember { mutableStateOf<List<String>>(emptyList()) }
     var servicesLoading by remember { mutableStateOf(false) }
     var serviceBusyName by remember { mutableStateOf<String?>(null) }
-    var serviceMessage by remember { mutableStateOf<String?>(null) }
     var serviceError by remember { mutableStateOf<String?>(null) }
 
     var packageQuery by remember { mutableStateOf("") }
     var packages by remember { mutableStateOf<List<FfiPackageInfo>>(emptyList()) }
     var packageManager by remember { mutableStateOf("") }
     var packagesLoading by remember { mutableStateOf(false) }
-    var packageMessage by remember { mutableStateOf<String?>(null) }
+    var packagesSearched by remember { mutableStateOf(false) }
     var packageError by remember { mutableStateOf<String?>(null) }
     var showInstallDialog by remember { mutableStateOf(false) }
 
@@ -1190,6 +1259,15 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     var processesLoading by remember { mutableStateOf(false) }
     var processError by remember { mutableStateOf<String?>(null) }
     var killTarget by remember { mutableStateOf<FfiProcessInfo?>(null) }
+
+    fun announce(message: String) {
+        scope.launch {
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short,
+            )
+        }
+    }
 
     fun loadServices() {
         scope.launch {
@@ -1208,10 +1286,9 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     fun actHostService(service: FfiServiceInfo, action: FfiServiceAction) {
         scope.launch {
             serviceBusyName = service.name
-            serviceMessage = null
             serviceError = null
             runCatching { repo.manageService(service.name, action) }
-                .onSuccess { serviceMessage = "${service.name}: ${it.message}" }
+                .onSuccess { announce("${service.name}: ${it.message}") }
                 .onFailure { serviceError = it.shortMessage() }
             serviceBusyName = null
             loadServices()
@@ -1221,10 +1298,9 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     fun actManagedService(name: String, action: FfiServiceAction) {
         scope.launch {
             serviceBusyName = name
-            serviceMessage = null
             serviceError = null
             runCatching { repo.coreManagedServiceAction(name, action) }
-                .onSuccess { serviceMessage = "$name: ${it.message}" }
+                .onSuccess { announce("$name: ${it.message}") }
                 .onFailure { serviceError = it.shortMessage() }
             serviceBusyName = null
             loadServices()
@@ -1232,6 +1308,7 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     }
 
     fun loadPackages(filter: String) {
+        packagesSearched = true
         scope.launch {
             packagesLoading = true
             packageError = null
@@ -1258,7 +1335,6 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
 
     LaunchedEffect(Unit) {
         loadServices()
-        loadPackages("")
         loadProcesses()
     }
 
@@ -1315,7 +1391,6 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
                         }
                     }
                     serviceError?.let { item { ErrorLabel(it) } }
-                    serviceMessage?.let { item { InfoLabel(it) } }
 
                     item {
                         SettingsCard(title = "Host systemd services") {
@@ -1331,6 +1406,7 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
                                             name = service.name,
                                             description = service.description,
                                             statusLine = "${service.activeState}/${service.subState} · enabled=${service.enabled}",
+                                            activeState = service.activeState,
                                             busy = serviceBusyName != null,
                                             onStart = { actHostService(service, FfiServiceAction.START) },
                                             onStop = { actHostService(service, FfiServiceAction.STOP) },
@@ -1356,6 +1432,7 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
                                             name = name,
                                             description = "",
                                             statusLine = "Kairo core managed",
+                                            activeState = null,
                                             busy = serviceBusyName != null,
                                             onStart = { actManagedService(name, FfiServiceAction.START) },
                                             onStop = { actManagedService(name, FfiServiceAction.STOP) },
@@ -1373,17 +1450,19 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
             }
 
             SUB_PACKAGES -> {
-                Row(
+                OutlinedTextField(
+                    value = packageQuery,
+                    onValueChange = { packageQuery = it },
+                    label = { Text("Search packages") },
+                    placeholder = { Text("Query or leave blank for all") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                // M4: two buttons wrap under the field instead of squeezing it at 200% font.
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedTextField(
-                        value = packageQuery,
-                        onValueChange = { packageQuery = it },
-                        label = { Text("Search packages") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
                     FilledTonalButton(
                         enabled = !packagesLoading,
                         onClick = { loadPackages(packageQuery.trim()) },
@@ -1400,12 +1479,18 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
                 if (packageManager.isNotBlank()) {
                     MutedLabel("Package manager: $packageManager")
                 }
-                packageMessage?.let { InfoLabel(it) }
                 packageError?.let { ErrorLabel(it) }
 
                 Box(modifier = Modifier.weight(1f)) {
                     if (packages.isEmpty() && !packagesLoading) {
-                        CenteredMuted("No packages matched.")
+                        // M12: state the pre-search condition instead of claiming "no matches".
+                        CenteredMuted(
+                            if (packagesSearched) {
+                                "No packages matched."
+                            } else {
+                                "Enter a query to search the host package manager, then tap Search."
+                            },
+                        )
                     } else {
                         LazyColumn(
                             contentPadding = PaddingValues(bottom = 16.dp),
@@ -1472,12 +1557,13 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
                 scope.launch {
                     packagesLoading = true
                     packageError = null
-                    packageMessage = null
                     runCatching { repo.installPackages(listOf(packageName)) }
                         .onSuccess { result ->
-                            packageMessage = result.message.ifBlank {
-                                if (result.success) "Installed $packageName." else "Install failed."
-                            }
+                            announce(
+                                result.message.ifBlank {
+                                    if (result.success) "Installed $packageName." else "Install failed."
+                                },
+                            )
                         }
                         .onFailure { packageError = it.shortMessage() }
                     packagesLoading = false
@@ -1519,16 +1605,21 @@ private fun ServicesPackagesProcessesTab(repo: KairoRepository) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServiceEntryRow(
     name: String,
     description: String,
     statusLine: String,
+    activeState: String?,
     busy: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRestart: () -> Unit,
 ) {
+    // M6: mirror the reported unit state so redundant Start/Stop taps are disabled.
+    val isActive = activeState?.equals("active", ignoreCase = true) == true
+    val isInactive = activeState != null && !isActive
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             text = name,
@@ -1550,9 +1641,12 @@ private fun ServiceEntryRow(
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = onStart, enabled = !busy) { Text("Start") }
-            TextButton(onClick = onStop, enabled = !busy) { Text("Stop") }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TextButton(onClick = onStart, enabled = !busy && !isActive) { Text("Start") }
+            TextButton(onClick = onStop, enabled = !busy && isInactive) { Text("Stop") }
             TextButton(onClick = onRestart, enabled = !busy) { Text("Restart") }
         }
     }
@@ -1792,30 +1886,6 @@ private fun MonospaceBlock(raw: String, maxHeight: Dp = 240.dp) {
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoBanner(message: String, onDismiss: () -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onDismiss) {
-                Text("OK")
             }
         }
     }

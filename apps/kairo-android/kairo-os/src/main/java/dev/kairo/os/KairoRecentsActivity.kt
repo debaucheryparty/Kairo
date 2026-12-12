@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
@@ -52,16 +53,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -75,6 +78,8 @@ import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.theme.KairoTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.kairo_client_ffi.FfiClientEvent
@@ -142,6 +147,7 @@ private fun ActiveSurfacesOverviewScreen(
     val connectionState by repo.connectionState.collectAsStateWithLifecycle()
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val snapshots by repo.latestSnapshotBySurface.collectAsStateWithLifecycle()
+    var closeTarget by remember { mutableStateOf<FfiRemoteSurface?>(null) }
 
     LaunchedEffect(connectionState) {
         if (connectionState is ConnectionState.Connected) {
@@ -223,11 +229,7 @@ private fun ActiveSurfacesOverviewScreen(
                     key = { it.surfaceId },
                 ) { surface ->
                     val frame = snapshots[surface.surfaceId]
-                    val preview by produceState<ImageBitmap?>(initialValue = null, frame) {
-                        value = withContext(Dispatchers.Default) {
-                            frame?.let { decodeRgbaSnapshot(it) }
-                        }
-                    }
+                    val preview = rememberSurfacePreview(surface.surfaceId, frame)
                     SurfaceOverviewCard(
                         surface = surface,
                         preview = preview,
@@ -238,16 +240,73 @@ private fun ActiveSurfacesOverviewScreen(
                                 onOpenSurface(surface.surfaceId)
                             }
                         },
-                        onClose = {
-                            scope.launch {
-                                runCatching { repo.closeSurface(surface.surfaceId) }
-                            }
-                        },
+                        onClose = { closeTarget = surface },
                     )
                 }
             }
         }
     }
+
+    closeTarget?.let { target ->
+        val label = target.title.ifBlank {
+            target.appId.ifBlank { target.surfaceId }
+        }
+        AlertDialog(
+            onDismissRequest = { closeTarget = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Close remote surface?") },
+            text = {
+                Text(
+                    "\"$label\" stops streaming on the Linux host. " +
+                        "Unsaved work inside that app may be lost.",
+                )
+            },
+            confirmButton = {
+                // C3/R5.12: closing a surface is destructive and interrupts the user on purpose.
+                TextButton(
+                    onClick = {
+                        val surfaceId = target.surfaceId
+                        closeTarget = null
+                        scope.launch {
+                            runCatching { repo.closeSurface(surfaceId) }
+                        }
+                    },
+                ) {
+                    Text("Close surface", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closeTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+/**
+ * Decodes a snapshot only when a new frame identity arrives and keeps the previously
+ * decoded bitmap visible while the next one is produced, so cards never flicker back
+ * to the placeholder between frames (M7).
+ */
+@Composable
+private fun rememberSurfacePreview(
+    surfaceId: String,
+    frame: FfiClientEvent.SurfaceFrame?,
+): ImageBitmap? {
+    val preview = remember(surfaceId) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(frame) {
+        val latest = frame ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.Default) { decodeRgbaSnapshot(latest) }
+        if (decoded != null) {
+            preview.value = decoded
+        }
+    }
+    return preview.value
 }
 
 @Composable
@@ -371,7 +430,7 @@ private fun SurfaceOverviewCard(
 
                 Surface(
                     shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.55f),
+                    color = MaterialTheme.colorScheme.inverseSurface,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(10.dp),
@@ -379,25 +438,32 @@ private fun SurfaceOverviewCard(
                     Text(
                         text = surface.state.ifBlank { "active" },
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                     )
                 }
 
                 IconButton(
                     onClick = onClose,
+                    // H1: 48dp touch target around a compact 32dp visual disc.
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .size(32.dp)
-                        .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                        .padding(4.dp)
+                        .size(48.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close ${surface.title}",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .background(MaterialTheme.colorScheme.inverseSurface, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close ${surface.title}",
+                            tint = MaterialTheme.colorScheme.inverseOnSurface,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
@@ -501,11 +567,14 @@ private fun EmptySurfacesCard(
     }
 }
 
-private fun decodeRgbaSnapshot(
+private suspend fun decodeRgbaSnapshot(
     frame: FfiClientEvent.SurfaceFrame,
     maxDimension: Int = 512,
 ): ImageBitmap? {
     if (!frame.codec.equals("raw_rgba", ignoreCase = true)) return null
+    // Delta/partial frames are patches against the previous image and cannot be decoded
+    // standalone; only full frames are safe to turn into a preview bitmap.
+    if (!frame.isFullFrame) return null
     val width = frame.width.toLong()
     val height = frame.height.toLong()
     if (width <= 0L || height <= 0L || maxDimension <= 0) return null
@@ -521,6 +590,8 @@ private fun decodeRgbaSnapshot(
     val rowStride = step * width.toInt()
     var sourceRow = 0
     for (y in 0 until outHeight) {
+        // Abandon superseded frames instead of finishing a stale downsample.
+        currentCoroutineContext().ensureActive()
         var sourcePixel = sourceRow
         val targetRow = y * outWidth
         for (x in 0 until outWidth) {

@@ -11,6 +11,8 @@ pub struct OsRelease {
     pub version_id: String,
     pub pretty_name: String,
     pub support_tier: PlatformSupportTier,
+    /// Whether Kairo has an adapter for this platform. Individual package and
+    /// service operations still depend on installed tools and privileges.
     pub native_adapter_available: bool,
 }
 
@@ -24,7 +26,7 @@ impl Default for OsRelease {
             version_id: String::new(),
             pretty_name: String::new(),
             support_tier: PlatformSupportTier::Unspecified,
-            native_adapter_available: false,
+            native_adapter_available: has_native_adapter(os_family()),
         }
     }
 }
@@ -66,7 +68,7 @@ fn detect_linux() -> OsRelease {
             return OsRelease {
                 family: OsFamily::Linux,
                 support_tier: PlatformSupportTier::Unspecified,
-                native_adapter_available: false,
+                native_adapter_available: has_native_adapter(OsFamily::Linux),
                 ..Default::default()
             };
         }
@@ -74,8 +76,7 @@ fn detect_linux() -> OsRelease {
 
     let mut release = parse_os_release_str(&contents);
     release.support_tier = classify_tier(&release.id);
-    // Native adapter availability is resolved by kairo-bridge from SystemProfile.
-    release.native_adapter_available = false;
+    release.native_adapter_available = has_native_adapter(release.family);
     release
 }
 
@@ -91,7 +92,7 @@ fn detect_windows() -> OsRelease {
         version_id: ver,
         pretty_name: long_name,
         support_tier: PlatformSupportTier::Tier3,
-        native_adapter_available: false,
+        native_adapter_available: has_native_adapter(OsFamily::Windows),
     }
 }
 
@@ -107,7 +108,7 @@ fn detect_macos() -> OsRelease {
         version_id: ver,
         pretty_name: long_name,
         support_tier: PlatformSupportTier::Tier3,
-        native_adapter_available: false,
+        native_adapter_available: has_native_adapter(OsFamily::Macos),
     }
 }
 
@@ -122,9 +123,17 @@ pub fn classify_tier(distro_id: &str) -> PlatformSupportTier {
     }
 }
 
+fn has_native_adapter(family: OsFamily) -> bool {
+    // Keep this aligned with kairo-bridge::select_adapter: Linux distributions
+    // share GenericLinuxAdapter, Windows has its own adapter, and other OSes
+    // select unsupported-platform. Tool availability is a separate capability.
+    matches!(family, OsFamily::Linux | OsFamily::Windows)
+}
+
 fn parse_os_release_str(contents: &str) -> OsRelease {
     let mut release = OsRelease {
         family: OsFamily::Linux,
+        native_adapter_available: has_native_adapter(OsFamily::Linux),
         ..Default::default()
     };
 
@@ -176,16 +185,16 @@ fn read_file_trimmed(path: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_detect_runs_without_panic() {
         let release = detect();
-        let _ = release.id;
-        let _ = release.family;
-        assert!(!release.native_adapter_available);
+        assert_eq!(
+            release.native_adapter_available,
+            has_native_adapter(release.family)
+        );
     }
 
     #[test]
@@ -224,5 +233,25 @@ ID=ubuntu
             classify_tier("unknown-os"),
             PlatformSupportTier::Unspecified
         );
+    }
+
+    #[test]
+    fn native_adapter_matches_supported_platforms() {
+        for id in [
+            "debian",
+            "ubuntu",
+            "arch",
+            "archarm",
+            "fedora",
+            "parrot",
+            "alpine",
+            "unknown-linux",
+        ] {
+            let release = parse_os_release_str(&format!("ID={id}\n"));
+            assert!(release.native_adapter_available, "{id}");
+        }
+        assert!(detect_windows().native_adapter_available);
+        assert!(!detect_macos().native_adapter_available);
+        assert!(!has_native_adapter(OsFamily::Unknown));
     }
 }

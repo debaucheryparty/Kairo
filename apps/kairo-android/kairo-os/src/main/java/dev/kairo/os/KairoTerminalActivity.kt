@@ -13,6 +13,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,8 +26,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,17 +38,21 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -53,6 +62,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -70,11 +82,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -201,6 +220,7 @@ private class PtyTerminalSession(
     private val repo: KairoRepository,
     clipboardManager: ClipboardManager?,
     onError: (String) -> Unit,
+    onClipboardCopied: () -> Unit,
 ) {
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val inputChannel = Channel<ByteArray>(Channel.UNLIMITED)
@@ -235,6 +255,7 @@ private class PtyTerminalSession(
         onClipboardCopy = { text ->
             if (text.isNotEmpty()) {
                 clipboardManager?.setPrimaryClip(ClipData.newPlainText("Kairo Terminal", text))
+                onClipboardCopied()
             }
         },
         autoDetectUrls = true,
@@ -321,6 +342,11 @@ private fun KairoTerminalScreen(
     var showCreateDialog by remember { mutableStateOf(false) }
     var showSoftKeyboard by rememberSaveable { mutableStateOf(true) }
     var fontSizeSp by rememberSaveable { mutableFloatStateOf(DEFAULT_FONT_SIZE_SP) }
+    // Destructive PTY teardown always goes through a confirmation dialog (R5.11).
+    var closeTargetPtyId by remember { mutableStateOf<String?>(null) }
+    var overflowExpanded by remember { mutableStateOf(false) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
 
     val terminalSessions = remember { mutableStateMapOf<String, PtyTerminalSession>() }
     val modifierState = remember { TerminalModifierState() }
@@ -431,6 +457,14 @@ private fun KairoTerminalScreen(
                     repo = repo,
                     clipboardManager = clipboardManager,
                     onError = { msg -> errorMessage = msg },
+                    onClipboardCopied = {
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                message = "Copied to clipboard",
+                                duration = SnackbarDuration.Short,
+                            )
+                        }
+                    },
                 )
             }
         }
@@ -440,6 +474,7 @@ private fun KairoTerminalScreen(
         modifier = Modifier
             .fillMaxSize()
             .imePadding(),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -508,12 +543,48 @@ private fun KairoTerminalScreen(
                         IconButton(onClick = { refreshPtys() }, enabled = !busy) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "Refresh PTYs")
                         }
-                        IconButton(onClick = { showCreateDialog = true }) {
-                            Icon(Icons.Rounded.Add, contentDescription = "New terminal")
-                        }
-                        if (activePtyId != null) {
-                            IconButton(onClick = { activePtyId?.let(::closePtySession) }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Close active PTY")
+                        // R5.7: keep the bar at <= 3 direct icons; overflow the rest.
+                        Box {
+                            IconButton(onClick = { overflowExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More terminal actions",
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = overflowExpanded,
+                                onDismissRequest = { overflowExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("New terminal") },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Add, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        showCreateDialog = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Close active PTY",
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    enabled = activePtyId != null,
+                                    onClick = {
+                                        overflowExpanded = false
+                                        closeTargetPtyId = activePtyId
+                                    },
+                                )
                             }
                         }
                     }
@@ -540,14 +611,19 @@ private fun KairoTerminalScreen(
                     activePtyId = activePtyId,
                     busy = busy,
                     onSelect = { activePtyId = it },
-                    onClose = ::closePtySession,
+                    onClose = { closeTargetPtyId = it },
                     onCreate = { showCreateDialog = true },
                 )
 
                 errorMessage?.let { msg ->
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // R6.1/R6.8: announce errors to TalkBack without color-only meaning.
+                            .semantics(mergeDescendants = true) {
+                                liveRegion = LiveRegionMode.Polite
+                            },
                     ) {
                         Row(
                             modifier = Modifier
@@ -555,6 +631,13 @@ private fun KairoTerminalScreen(
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = msg,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
@@ -695,6 +778,46 @@ private fun KairoTerminalScreen(
             },
         )
     }
+
+    closeTargetPtyId?.let { targetId ->
+        val targetInfo = repoPtys.firstOrNull { it.ptyId == targetId }
+        val targetLabel = targetInfo?.let { info ->
+            info.title.ifBlank {
+                info.shell.substringAfterLast('/').ifBlank { info.ptyId }
+            }
+        } ?: targetId
+        AlertDialog(
+            onDismissRequest = { closeTargetPtyId = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Close terminal session?") },
+            text = {
+                Text(
+                    "This closes the live PTY for \"$targetLabel\" on the host. " +
+                        "Any command still running in that shell is terminated.",
+                )
+            },
+            confirmButton = {
+                // R5.12: destructive confirmation is a text button, tinted with the error role.
+                TextButton(
+                    onClick = {
+                        closeTargetPtyId = null
+                        closePtySession(targetId)
+                    },
+                ) {
+                    Text("Close session", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closeTargetPtyId = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 private fun dispatchKeySafe(
@@ -792,6 +915,23 @@ private fun PtySessionStrip(
                     FilterChip(
                         selected = selected,
                         onClick = { onSelect(session.ptyId) },
+                        modifier = if (selected) {
+                            // R6.4: TalkBack reaches the close action even though the chip
+                            // merges its trailing icon into one focus unit.
+                            Modifier.semantics {
+                                customActions = listOf(
+                                    CustomAccessibilityAction(
+                                        label = "Close $label",
+                                        action = {
+                                            onClose(session.ptyId)
+                                            true
+                                        },
+                                    ),
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
                         label = {
                             Text(
                                 text = label,
@@ -808,14 +948,20 @@ private fun PtySessionStrip(
                         },
                         trailingIcon = if (selected) {
                             {
-                                IconButton(
-                                    onClick = { onClose(session.ptyId) },
-                                    modifier = Modifier.size(18.dp),
+                                // R6.5: 48dp touch target even though the glyph stays compact.
+                                Box(
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .clickable { onClose(session.ptyId) }
+                                        .focusProperties { canFocus = false },
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Close $label",
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
@@ -979,31 +1125,45 @@ private fun AccessoryKeyButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    // R6.5/R6.6: the tap area is a >= 48dp surface while the visible pill stays 34dp tall.
     Surface(
         onClick = onClick,
         enabled = enabled,
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = Color.Transparent,
         modifier = Modifier
-            .height(34.dp)
+            .heightIn(min = 48.dp)
             .focusProperties { canFocus = false },
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(vertical = 7.dp),
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                },
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        shape = MaterialTheme.shapes.small,
+                    )
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    color = if (enabled) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                    },
+                )
+            }
         }
     }
 }
@@ -1024,38 +1184,54 @@ private fun AccessoryModifierButton(
         ModifierKeyState.LATCHED -> MaterialTheme.colorScheme.onPrimaryContainer
         ModifierKeyState.LOCKED -> MaterialTheme.colorScheme.onPrimary
     }
+    val borderColor = if (state == ModifierKeyState.OFF) {
+        MaterialTheme.colorScheme.outlineVariant
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
     val displayText = when (state) {
         ModifierKeyState.OFF -> label
         ModifierKeyState.LATCHED -> "$label*"
         ModifierKeyState.LOCKED -> "$label!"
     }
+    // H3: spoken state, so latched/locked never rely on the "*"/"!" glyph alone.
+    val spokenState = when (state) {
+        ModifierKeyState.OFF -> "Off"
+        ModifierKeyState.LATCHED -> "Latched"
+        ModifierKeyState.LOCKED -> "Locked"
+    }
     Surface(
         onClick = onClick,
         shape = MaterialTheme.shapes.small,
-        color = containerColor,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (state == ModifierKeyState.OFF) {
-                MaterialTheme.colorScheme.outlineVariant
-            } else {
-                MaterialTheme.colorScheme.primary
-            },
-        ),
+        color = Color.Transparent,
         modifier = Modifier
-            .height(34.dp)
+            .semantics(mergeDescendants = true) {
+                stateDescription = spokenState
+            }
+            .heightIn(min = 48.dp)
             .focusProperties { canFocus = false },
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(vertical = 7.dp),
         ) {
-            Text(
-                text = displayText,
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                color = contentColor,
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(containerColor)
+                    .border(width = 1.dp, color = borderColor, shape = MaterialTheme.shapes.small)
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = displayText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor,
+                )
+            }
         }
     }
 }
@@ -1069,19 +1245,34 @@ private fun AccessoryIconButton(
     Surface(
         onClick = onClick,
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = Color.Transparent,
         modifier = Modifier
-            .size(width = 38.dp, height = 34.dp)
+            .heightIn(min = 48.dp)
             .focusProperties { canFocus = false },
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(vertical = 7.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(width = 40.dp, height = 34.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        shape = MaterialTheme.shapes.small,
+                    ),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
     }
 }
@@ -1171,6 +1362,10 @@ private fun CreatePtyDialog(
 private fun Throwable.shortMessage(): String =
     message?.takeIf { it.isNotBlank() } ?: (this::class.simpleName ?: "Unexpected error")
 
+// Intentional, theme-independent VT100 canvas colors: the terminal emulator must keep
+// stable ANSI/256-color contrast (and avoid Material surface tonal shifts) so shell output
+// stays legible and unchanged across light/dark themes and dynamic color. These are NOT
+// component colors, so they intentionally bypass MaterialTheme.colorScheme roles.
 private val TerminalBackgroundColor = Color(0xFF0E1319)
 private val TerminalForegroundColor = Color(0xFFE6EDF3)
 

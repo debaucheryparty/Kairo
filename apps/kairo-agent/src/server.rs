@@ -106,15 +106,12 @@ pub fn validate_transport_policy(
         return Err("tls_cert and tls_key must both be provided together".into());
     }
 
-    let tunnel_enabled = config
-        .tunnel_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty());
     let loopback = is_loopback_bind(&config.bind_address);
 
-    if !has_cert && !tunnel_enabled && !loopback && !config.allow_insecure_ws {
+    // A reverse tunnel does not encrypt traffic arriving on the local listener.
+    if !has_cert && !loopback && !config.allow_insecure_ws {
         return Err(format!(
-            "refusing to bind unencrypted WebSocket listener on non-loopback address '{}'; configure --tls-cert and --tls-key, connect via --tunnel-url, or pass --allow-insecure-ws explicitly",
+            "refusing to bind unencrypted WebSocket listener on non-loopback address '{}'; configure --tls-cert and --tls-key or pass --allow-insecure-ws explicitly",
             config.bind_address
         )
         .into());
@@ -231,6 +228,7 @@ impl Server {
         };
 
         let listener = TcpListener::bind(&self.config.bind_address).await?;
+        // Log authentication state only; credentials must never enter startup logs.
         info!(
             bind = %self.config.bind_address,
             data_dir = %self.config.data_dir,
@@ -481,5 +479,41 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_transport_policy(&cfg).is_err());
+    }
+
+    #[test]
+    fn tunnel_does_not_exempt_non_loopback_listeners_from_tls() {
+        for bind_address in [
+            "0.0.0.0:9600",
+            "192.0.2.1:9600",
+            "[::]:9600",
+            "[2001:db8::1]:9600",
+        ] {
+            let mut cfg = AgentConfig {
+                bind_address: bind_address.to_string(),
+                tunnel_url: Some("wss://relay.example.test".to_string()),
+                ..Default::default()
+            };
+            assert!(validate_transport_policy(&cfg).is_err(), "{bind_address}");
+            cfg.allow_insecure_ws = true;
+            assert!(validate_transport_policy(&cfg).is_ok(), "{bind_address}");
+            cfg.allow_insecure_ws = false;
+            cfg.tls_cert = Some("cert.pem".to_string());
+            cfg.tls_key = Some("key.pem".to_string());
+            assert!(validate_transport_policy(&cfg).is_ok(), "{bind_address}");
+        }
+        for bind_address in [
+            "127.0.0.1:9600",
+            "127.0.0.2:9600",
+            "[::1]:9600",
+            "localhost:9600",
+        ] {
+            let cfg = AgentConfig {
+                bind_address: bind_address.to_string(),
+                tunnel_url: Some("wss://relay.example.test".to_string()),
+                ..Default::default()
+            };
+            assert!(validate_transport_policy(&cfg).is_ok(), "{bind_address}");
+        }
     }
 }

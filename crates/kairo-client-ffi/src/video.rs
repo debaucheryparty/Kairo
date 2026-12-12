@@ -1,18 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Tracks per-surface H.264 sync & sequence continuity on the mobile receiver.
 #[derive(Debug, Default)]
 pub struct SurfaceJitterTracker {
-    synced_surfaces: HashSet<String>,
-    last_sequences: HashMap<String, u64>,
-    drop_counts: HashMap<String, u64>,
+    surfaces: HashMap<String, SurfaceSyncState>,
+}
+
+#[derive(Debug, Default)]
+struct SurfaceSyncState {
+    last_sequence: Option<u64>,
+    synced: bool,
+    drops: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameAcceptDecision {
     Deliver,
     DropUntilKeyframeAndRecover,
-    DeliverAndRequestKeyframe,
 }
 
 impl SurfaceJitterTracker {
@@ -22,9 +26,7 @@ impl SurfaceJitterTracker {
     }
 
     pub fn reset_surface(&mut self, surface_id: &str) {
-        self.synced_surfaces.remove(surface_id);
-        self.last_sequences.remove(surface_id);
-        self.drop_counts.remove(surface_id);
+        self.surfaces.remove(surface_id);
     }
 
     pub fn evaluate_frame(
@@ -34,29 +36,29 @@ impl SurfaceJitterTracker {
         sequence: u64,
         is_keyframe: bool,
     ) -> FrameAcceptDecision {
-        let prev = self.last_sequences.insert(surface_id.to_string(), sequence);
-
         if codec != "h264" {
-            self.synced_surfaces.insert(surface_id.to_string());
-            return FrameAcceptDecision::Deliver;
-        }
-
-        if is_keyframe {
-            self.synced_surfaces.insert(surface_id.to_string());
-            return FrameAcceptDecision::Deliver;
-        }
-
-        if !self.synced_surfaces.contains(surface_id) {
-            *self.drop_counts.entry(surface_id.to_string()).or_insert(0) += 1;
-            return FrameAcceptDecision::DropUntilKeyframeAndRecover;
-        }
-
-        if let Some(prev_seq) = prev {
-            if prev_seq > 0 && sequence > prev_seq + 1 {
-                *self.drop_counts.entry(surface_id.to_string()).or_insert(0) += 1;
-                self.synced_surfaces.remove(surface_id);
-                return FrameAcceptDecision::DropUntilKeyframeAndRecover;
+            if let Some(state) = self.surfaces.get_mut(surface_id) {
+                state.last_sequence = None;
+                state.synced = false;
             }
+            return FrameAcceptDecision::Deliver;
+        }
+
+        let state = if let Some(state) = self.surfaces.get_mut(surface_id) {
+            state
+        } else {
+            self.surfaces.entry(surface_id.to_owned()).or_default()
+        };
+        let previous = state.last_sequence.replace(sequence);
+        if is_keyframe {
+            state.synced = true;
+            return FrameAcceptDecision::Deliver;
+        }
+
+        if !state.synced || previous.and_then(|last| last.checked_add(1)) != Some(sequence) {
+            state.synced = false;
+            state.drops = state.drops.saturating_add(1);
+            return FrameAcceptDecision::DropUntilKeyframeAndRecover;
         }
 
         FrameAcceptDecision::Deliver
@@ -64,7 +66,13 @@ impl SurfaceJitterTracker {
 
     #[must_use]
     pub fn drop_count(&self, surface_id: &str) -> u64 {
-        self.drop_counts.get(surface_id).copied().unwrap_or(0)
+        self.surfaces.get(surface_id).map_or(0, |state| state.drops)
+    }
+
+    /// Number of surfaces with retained decoder sync state.
+    #[must_use]
+    pub fn tracked_surface_count(&self) -> usize {
+        self.surfaces.len()
     }
 }
 

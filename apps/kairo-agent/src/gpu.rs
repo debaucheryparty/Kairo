@@ -1,14 +1,10 @@
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
 
 use kairo_protocol::v1::{
     GetGpuInfoResponse, GpuDevice, GpuStreamStats, StartGpuStreamRequest, StartGpuStreamResponse,
 };
 use thiserror::Error;
-use tokio::sync::RwLock;
-use uuid::Uuid;
+use tracing::debug;
 
 #[derive(Debug, Error)]
 pub enum GpuError {
@@ -21,28 +17,20 @@ pub enum GpuError {
     #[error("encoder not supported: {0}")]
     EncoderNotSupported(String),
 
+    #[error("gpu streaming is unsupported: {0}")]
+    Unsupported(String),
+
     #[error("failed to query gpu subsystem: {0}")]
     QueryFailed(String),
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct StreamState {
-    stream_id: String,
-    gpu_id: String,
-    width: u32,
-    height: u32,
-    target_fps: u32,
-    codec: String,
-    bitrate_kbps: u32,
-    active_encoder: String,
-    started_at: Instant,
-    frame_count: u64,
-}
-
-pub struct GpuManager {
-    streams: Arc<RwLock<HashMap<String, StreamState>>>,
-}
+/// GPU inventory and (unimplemented) streaming facade.
+///
+/// Hardware inventory is real: it comes from `nvidia-smi`, DRM render nodes,
+/// NVENC user-space libraries and `vainfo`. Streaming is intentionally not
+/// implemented, so stream calls report honest `Unsupported` errors instead of
+/// fabricating fps/RTT/loss numbers.
+pub struct GpuManager;
 
 impl Default for GpuManager {
     fn default() -> Self {
@@ -53,9 +41,14 @@ impl Default for GpuManager {
 impl GpuManager {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            streams: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self
+    }
+
+    /// Whether this agent can start a real GPU encode stream. Always `false`
+    /// until an encoder pipeline exists.
+    #[must_use]
+    pub const fn streaming_supported(&self) -> bool {
+        false
     }
 
     pub async fn get_gpu_info(&self) -> GetGpuInfoResponse {
@@ -78,84 +71,54 @@ impl GpuManager {
         }
     }
 
+    /// GPU encoding is not implemented. Refuse to invent a stream endpoint
+    /// instead of returning synthetic stats later.
     pub async fn start_stream(
         &self,
-        req: StartGpuStreamRequest,
+        _req: StartGpuStreamRequest,
     ) -> Result<StartGpuStreamResponse, GpuError> {
-        let stream_id = Uuid::new_v4().to_string();
-        let actual_fps = if req.target_fps == 0 {
-            60
-        } else {
-            req.target_fps.min(144)
-        };
-
-        let active_encoder = if req.codec.is_empty() {
-            "h264_nvenc".to_string()
-        } else {
-            req.codec.clone()
-        };
-
-        let stream_endpoint = format!("kairo-gpu://stream/{stream_id}");
-
-        let state = StreamState {
-            stream_id: stream_id.clone(),
-            gpu_id: req.gpu_id,
-            width: if req.width == 0 { 1920 } else { req.width },
-            height: if req.height == 0 { 1080 } else { req.height },
-            target_fps: actual_fps,
-            codec: req.codec,
-            bitrate_kbps: if req.bitrate_kbps == 0 {
-                8000
-            } else {
-                req.bitrate_kbps
-            },
-            active_encoder: active_encoder.clone(),
-            started_at: Instant::now(),
-            frame_count: 0,
-        };
-
-        let mut streams = self.streams.write().await;
-        streams.insert(stream_id.clone(), state);
-
-        Ok(StartGpuStreamResponse {
-            stream_id,
-            active_encoder,
-            actual_fps,
-            stream_endpoint,
-        })
+        Err(GpuError::Unsupported(
+            "GPU stream encoding is not implemented on this agent; refusing to report a synthetic stream"
+                .to_string(),
+        ))
     }
 
-    pub async fn stop_stream(&self, stream_id: &str) -> bool {
-        let mut streams = self.streams.write().await;
-        streams.remove(stream_id).is_some()
+    /// No stream can exist, so every stop request is a no-op.
+    pub async fn stop_stream(&self, _stream_id: &str) -> bool {
+        false
     }
 
-    pub async fn get_stream_stats(&self, stream_id: &str) -> Option<GpuStreamStats> {
-        let streams = self.streams.read().await;
-        let stream = streams.get(stream_id)?;
+    /// Backward-compatible stats lookup for the session layer: absent because
+    /// streams never start. Prefer [`GpuManager::stream_stats`] for an explicit
+    /// error.
+    pub async fn get_stream_stats(&self, _stream_id: &str) -> Option<GpuStreamStats> {
+        None
+    }
 
-        let elapsed = stream.started_at.elapsed().as_secs_f32().max(0.001);
-        let current_fps =
-            ((stream.frame_count as f32 / elapsed) as u32).clamp(1, stream.target_fps);
-
-        Some(GpuStreamStats {
-            stream_id: stream_id.to_string(),
-            current_fps,
-            bitrate_kbps: stream.bitrate_kbps,
-            rtt_ms: 12,
-            frame_loss_percent: 0.0,
-        })
+    /// Explicit, honest stats query.
+    pub async fn stream_stats(&self, stream_id: &str) -> Result<GpuStreamStats, GpuError> {
+        Err(GpuError::Unsupported(format!(
+            "stream statistics are unavailable for `{stream_id}`: no GPU encoder pipeline is implemented"
+        )))
     }
 
     async fn detect_devices() -> Vec<GpuDevice> {
-        let mut devices = Vec::new();
-
-        if let Ok(nvidia_devices) = Self::detect_nvidia().await {
-            devices.extend(nvidia_devices);
-        }
+        let mut devices = match Self::detect_nvidia().await {
+            Ok(devices) => devices,
+            Err(error) => {
+                debug!(error = %error, "nvidia-smi unavailable");
+                Vec::new()
+            }
+        };
 
         if devices.is_empty() {
-            devices.extend(Self::detect_drm().await.unwrap_or_default());
+            devices = match Self::detect_drm().await {
+                Ok(devices) => devices,
+                Err(error) => {
+                    debug!(error = %error, "DRM device discovery failed");
+                    Vec::new()
+                }
+            };
         }
 
         devices
@@ -169,44 +132,67 @@ impl GpuManager {
             ])
             .output()
             .await
-            .map_err(|e| GpuError::QueryFailed(e.to_string()))?;
+            .map_err(|error| GpuError::QueryFailed(error.to_string()))?;
 
         if !output.status.success() {
-            return Err(GpuError::QueryFailed("nvidia-smi exited with error".into()));
+            return Err(GpuError::QueryFailed(
+                "nvidia-smi exited with a non-zero status".to_string(),
+            ));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(Self::parse_nvidia_smi_output(&stdout))
+    }
+
+    /// Parse `nvidia-smi --format=csv,noheader,nounits` output.
+    ///
+    /// NVENC encoders are only advertised when the NVENC user-space library is
+    /// actually present; device presence alone is not an encoder claim.
+    #[must_use]
+    pub fn parse_nvidia_smi_output(stdout: &str) -> Vec<GpuDevice> {
+        let nvenc_available = nvenc_library_present();
         let mut devices = Vec::new();
 
         for (idx, line) in stdout.lines().enumerate() {
-            let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-            if parts.len() >= 6 {
-                let name = parts[0].to_string();
-                let driver_version = parts[1].to_string();
-                let mem_total_mb: u64 = parts[2].parse().unwrap_or(0);
-                let mem_used_mb: u64 = parts[3].parse().unwrap_or(0);
-                let temp: u32 = parts[4].parse().unwrap_or(0);
-                let util: u32 = parts[5].parse().unwrap_or(0);
-
-                devices.push(GpuDevice {
-                    gpu_id: format!("nvidia-{idx}"),
-                    name,
-                    vendor: "NVIDIA".to_string(),
-                    driver_version,
-                    memory_total_bytes: mem_total_mb * 1024 * 1024,
-                    memory_used_bytes: mem_used_mb * 1024 * 1024,
-                    temperature_celsius: temp,
-                    utilization_percent: util,
-                    supported_encoders: vec![
-                        "nvenc_h264".to_string(),
-                        "nvenc_hevc".to_string(),
-                        "nvenc_av1".to_string(),
-                    ],
-                });
+            if line.trim().is_empty() {
+                continue;
             }
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            if parts.len() < 6 {
+                continue;
+            }
+
+            let name = parts[0].to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            let supported_encoders = if nvenc_available {
+                vec![
+                    "nvenc_h264".to_string(),
+                    "nvenc_hevc".to_string(),
+                    "nvenc_av1".to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+
+            devices.push(GpuDevice {
+                gpu_id: format!("nvidia-{idx}"),
+                name,
+                vendor: "NVIDIA".to_string(),
+                driver_version: parts[1].to_string(),
+                memory_total_bytes: parse_metric(parts[2]).saturating_mul(1024 * 1024),
+                memory_used_bytes: parse_metric(parts[3]).saturating_mul(1024 * 1024),
+                temperature_celsius: u32::try_from(parse_metric(parts[4])).unwrap_or(u32::MAX),
+                utilization_percent: u32::try_from(parse_metric(parts[5]))
+                    .unwrap_or(u32::MAX)
+                    .min(100),
+                supported_encoders,
+            });
         }
 
-        Ok(devices)
+        devices
     }
 
     async fn detect_drm() -> Result<Vec<GpuDevice>, GpuError> {
@@ -215,38 +201,142 @@ impl GpuManager {
             return Ok(Vec::new());
         }
 
+        let vaapi_encoders = Self::detect_vaapi_encoders().await;
+        let mut read_dir = tokio::fs::read_dir(dri_path)
+            .await
+            .map_err(|error| GpuError::QueryFailed(error.to_string()))?;
+
         let mut devices = Vec::new();
-        if let Ok(mut read_dir) = tokio::fs::read_dir(dri_path).await {
-            let mut idx = 0;
-            while let Ok(Some(entry)) = read_dir.next_entry().await {
-                let file_name = entry.file_name();
-                let name_str = file_name.to_string_lossy();
-                if name_str.starts_with("renderD") {
-                    devices.push(GpuDevice {
-                        gpu_id: format!("drm-{idx}"),
-                        name: format!("DRM Device {name_str}"),
-                        vendor: "Generic DRM/KMS".to_string(),
-                        driver_version: "kernel-drm".to_string(),
-                        memory_total_bytes: 0,
-                        memory_used_bytes: 0,
-                        temperature_celsius: 0,
-                        utilization_percent: 0,
-                        supported_encoders: vec![
-                            "vaapi_h264".to_string(),
-                            "vaapi_hevc".to_string(),
-                        ],
-                    });
-                    idx += 1;
-                }
+        let mut idx = 0u32;
+        while let Ok(Some(entry)) = read_dir.next_entry().await {
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy().to_string();
+            if !name_str.starts_with("renderD") {
+                continue;
             }
+
+            let vendor_id = read_sysfs(&name_str, "vendor").await;
+            let driver = read_driver(&name_str)
+                .await
+                .unwrap_or_else(|| "kernel-drm".to_string());
+
+            devices.push(GpuDevice {
+                gpu_id: format!("drm-{idx}"),
+                name: format!("DRM Device {name_str}"),
+                vendor: vendor_name(vendor_id.as_deref()),
+                driver_version: driver,
+                memory_total_bytes: 0,
+                memory_used_bytes: 0,
+                temperature_celsius: 0,
+                utilization_percent: 0,
+                supported_encoders: vaapi_encoders.clone(),
+            });
+            idx = idx.saturating_add(1);
         }
 
         Ok(devices)
     }
+
+    async fn detect_vaapi_encoders() -> Vec<String> {
+        match tokio::process::Command::new("vainfo").output().await {
+            Ok(output) if output.status.success() => {
+                Self::parse_vainfo_encoders(&String::from_utf8_lossy(&output.stdout))
+            }
+            Ok(_) => Vec::new(),
+            Err(error) => {
+                debug!(error = %error, "vainfo not available");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Parse `vainfo` output into encoder names, keeping only profiles that
+    /// advertise a real encode entrypoint.
+    #[must_use]
+    pub fn parse_vainfo_encoders(stdout: &str) -> Vec<String> {
+        let mut encoders: Vec<String> = Vec::new();
+
+        for line in stdout.lines() {
+            let lower = line.to_lowercase();
+            if !lower.contains("vaentrypointenc") {
+                continue;
+            }
+            let profile = lower.split_whitespace().next().unwrap_or_default();
+
+            let encoder = if profile.contains("h264") || profile.contains("avc") {
+                "vaapi_h264"
+            } else if profile.contains("hevc") || profile.contains("h265") {
+                "vaapi_hevc"
+            } else if profile.contains("av1") {
+                "vaapi_av1"
+            } else if profile.contains("vp9") {
+                "vaapi_vp9"
+            } else {
+                continue;
+            };
+
+            if !encoders.iter().any(|existing| existing == encoder) {
+                encoders.push(encoder.to_string());
+            }
+        }
+
+        encoders
+    }
+}
+
+fn parse_metric(value: &str) -> u64 {
+    let trimmed = value.trim().trim_matches(['[', ']']);
+    trimmed.parse().unwrap_or(0)
+}
+
+fn nvenc_library_present() -> bool {
+    [
+        "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1",
+        "/usr/lib/aarch64-linux-gnu/libnvidia-encode.so.1",
+        "/usr/lib64/libnvidia-encode.so.1",
+        "/usr/lib/libnvidia-encode.so.1",
+    ]
+    .iter()
+    .any(|path| Path::new(path).exists())
+}
+
+async fn read_sysfs(node: &str, attribute: &str) -> Option<String> {
+    let path = PathBuf::from("/sys/class/drm")
+        .join(node)
+        .join("device")
+        .join(attribute);
+    tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+async fn read_driver(node: &str) -> Option<String> {
+    let path = PathBuf::from("/sys/class/drm")
+        .join(node)
+        .join("device")
+        .join("uevent");
+    let uevent = tokio::fs::read_to_string(path).await.ok()?;
+    uevent.lines().find_map(|line| {
+        line.strip_prefix("DRIVER=")
+            .map(|driver| driver.trim().to_string())
+    })
+}
+
+fn vendor_name(vendor_id: Option<&str>) -> String {
+    let Some(id) = vendor_id.map(|value| value.trim().to_ascii_lowercase()) else {
+        return "Generic DRM/KMS".to_string();
+    };
+    match id.as_str() {
+        "0x10de" => "NVIDIA".to_string(),
+        "0x1002" => "AMD".to_string(),
+        "0x8086" => "Intel".to_string(),
+        "" => "Generic DRM/KMS".to_string(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -261,8 +351,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_start_stop_stream_lifecycle() {
+    async fn test_streams_are_honestly_unsupported() {
         let manager = GpuManager::new();
+        assert!(!manager.streaming_supported());
+
         let req = StartGpuStreamRequest {
             gpu_id: "test-gpu-0".to_string(),
             width: 1920,
@@ -272,20 +364,47 @@ mod tests {
             bitrate_kbps: 6000,
         };
 
-        let start_resp = manager.start_stream(req).await.expect("start stream");
-        assert!(!start_resp.stream_id.is_empty());
-        assert_eq!(start_resp.active_encoder, "h264_nvenc");
-        assert_eq!(start_resp.actual_fps, 60);
+        let start = manager.start_stream(req).await;
+        assert!(matches!(start, Err(GpuError::Unsupported(_))));
+        assert!(!manager.stop_stream("anything").await);
+        assert!(manager.get_stream_stats("anything").await.is_none());
+        assert!(matches!(
+            manager.stream_stats("anything").await,
+            Err(GpuError::Unsupported(_))
+        ));
+    }
 
-        let stats = manager.get_stream_stats(&start_resp.stream_id).await;
-        assert!(stats.is_some());
-        let stats_val = stats.expect("stats present");
-        assert_eq!(stats_val.bitrate_kbps, 6000);
+    #[test]
+    fn test_parse_nvidia_smi_output() {
+        let fixture = "NVIDIA GeForce RTX 4090, 550.54, 24564, 1024, 45, 12\nNVIDIA RTX A2000, 550.54, 6144, [N/A], [N/A], 0\n";
+        let devices = GpuManager::parse_nvidia_smi_output(fixture);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].gpu_id, "nvidia-0");
+        assert_eq!(devices[0].name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(devices[0].memory_total_bytes, 24564 * 1024 * 1024);
+        assert_eq!(devices[0].temperature_celsius, 45);
+        assert_eq!(devices[0].utilization_percent, 12);
+        assert_eq!(devices[1].memory_used_bytes, 0);
+    }
 
-        let stopped = manager.stop_stream(&start_resp.stream_id).await;
-        assert!(stopped);
-
-        let stats_after = manager.get_stream_stats(&start_resp.stream_id).await;
-        assert!(stats_after.is_none());
+    #[test]
+    fn test_parse_vainfo_encoders_requires_encode_entrypoint() {
+        let fixture = "\
+VAProfileH264High               : VAEntrypointVLD, VAEntrypointEncSlice
+VAProfileH264Main               : VAEntrypointEncSlice
+VAProfileHEVCMain               : VAEntrypointVLD
+VAProfileHEVCMain10             : VAEntrypointEncSlice
+VAProfileAV1Profile0            : VAEntrypointEncSlice
+VAProfileVP8Version0_3          : VAEntrypointVLD
+";
+        let encoders = GpuManager::parse_vainfo_encoders(fixture);
+        assert_eq!(
+            encoders,
+            vec![
+                "vaapi_h264".to_string(),
+                "vaapi_hevc".to_string(),
+                "vaapi_av1".to_string()
+            ]
+        );
     }
 }

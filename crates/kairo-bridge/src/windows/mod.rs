@@ -1,21 +1,19 @@
 //! Windows platform adapter (Phase 5 prototype).
 //!
-//! Every backend here is a thin, honest shell over a real Windows tool driven
-//! through [`CommandRunner`], so the same code is exercised by
-//! `MockCommandRunner` on Linux CI and by native Windows hosts:
-//!
-//! * services  -> Windows SCM via `powershell.exe` (`Get-Service`/`Start-Service`)
-//! * packages  -> `winget` (`install`/`uninstall`/`list`)
-//! * processes -> the cross-platform [`CommonProcessManager`]
-//!
-//! No backend fakes success: a missing tool simply reports `is_available() ==
-//! false` and mutations surface the real exit status and diagnostics.
+//! The command runner drives SCM through PowerShell, package management
+//! through winget, desktop snapshots through FFmpeg or GDI, and input
+//! through Win32 SendInput. Process management uses sysinfo.
 
-use crate::capability::PlatformCapabilities;
+pub mod capture;
+pub mod input;
+
+use crate::capability::{AdapterSupportState, DisplayBackendCapabilities, PlatformCapabilities};
 use crate::common::{CommandRunner, CommonProcessManager};
 use crate::error::BridgeError;
 use crate::package::validation::validate_package_names;
-use crate::traits::{PackageOps, PlatformAdapter, ProcessOps, ServiceOps};
+use crate::traits::{
+    DisplayCaptureOps, InputInjectionOps, PackageOps, PlatformAdapter, ProcessOps, ServiceOps,
+};
 use kairo_protocol::v1::{
     InstallPackagesResponse, InstalledPackage, ManageServiceResponse, RemovePackagesResponse,
     ServiceAction, SystemService,
@@ -486,7 +484,70 @@ impl PackageOps for WingetPackageManager {
     }
 }
 
+/// Both the readiness probe and mutations inspect the desktop of the calling
+/// session. Exit 42 distinguishes an inaccessible desktop from tool failures.
+const DESKTOP_PREFLIGHT: &str = r#"
+$ErrorActionPreference = 'Stop'
+if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+    exit 42
+}
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class KairoDesktop {
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+$desktop = [KairoDesktop]::OpenInputDesktop(0, $false, 1)
+if ($desktop -eq [IntPtr]::Zero) { exit 42 }
+[void][KairoDesktop]::CloseDesktop($desktop)
+[void][KairoDesktop]::SetProcessDPIAware()
+if ([Windows.Forms.SystemInformation]::MonitorCount -lt 1) { exit 42 }
+"#;
+
+struct WindowsDesktop {
+    native_runner: Option<Arc<dyn CommandRunner>>,
+}
+
+impl WindowsDesktop {
+    fn runner(&self) -> Result<&Arc<dyn CommandRunner>, BridgeError> {
+        self.native_runner.as_ref().ok_or_else(|| {
+            BridgeError::Unsupported("desktop operations require a Windows host".into())
+        })
+    }
+
+    fn run(&self, script: &str, env: &[(&str, &str)]) -> Result<Output, BridgeError> {
+        let script = format!("{DESKTOP_PREFLIGHT}\n{script}");
+        let output = run_powershell(self.runner()?, &script, Duration::from_secs(10), env)?;
+        match output.status.code() {
+            Some(0) => Ok(output),
+            Some(42) => Err(BridgeError::Unsupported(
+                "session requires an accessible interactive Windows desktop and monitor".into(),
+            )),
+            _ => Err(BridgeError::ExecutionFailed(failure_message(
+                "Windows desktop bridge",
+                &output,
+            ))),
+        }
+    }
+
+    fn check_session(&self) -> Result<(), BridgeError> {
+        let output = self.run("[Console]::Write('ready')", &[])?;
+        if output.stdout == b"ready" {
+            Ok(())
+        } else {
+            Err(BridgeError::ExecutionFailed(
+                "unexpected desktop readiness response".into(),
+            ))
+        }
+    }
+}
+
 pub struct WindowsPlatformAdapter {
+    desktop: Option<WindowsDesktop>,
     services: Box<dyn ServiceOps>,
     packages: Box<dyn PackageOps>,
     processes: Box<dyn ProcessOps>,
@@ -502,6 +563,7 @@ impl WindowsPlatformAdapter {
         capabilities: PlatformCapabilities,
     ) -> Self {
         Self {
+            desktop: None,
             services,
             packages,
             processes,
@@ -513,7 +575,7 @@ impl WindowsPlatformAdapter {
     #[must_use]
     pub fn with_runner(runner: Arc<dyn CommandRunner>, is_elevated: bool) -> Self {
         let services = WindowsScmServiceManager::new(runner.clone());
-        let packages = WingetPackageManager::new(runner, is_elevated);
+        let packages = WingetPackageManager::new(runner.clone(), is_elevated);
 
         let can_manage_services = services.is_available();
         let can_query_packages = packages.is_available();
@@ -531,12 +593,16 @@ impl WindowsPlatformAdapter {
             has_passwordless_sudo: false,
         };
 
-        Self::new(
+        let mut adapter = Self::new(
             Box::new(services),
             Box::new(packages),
             Box::new(CommonProcessManager::new()),
             capabilities,
-        )
+        );
+        adapter.desktop = Some(WindowsDesktop {
+            native_runner: cfg!(windows).then_some(runner),
+        });
+        adapter
     }
 }
 
@@ -547,6 +613,31 @@ impl PlatformAdapter for WindowsPlatformAdapter {
 
     fn capabilities(&self) -> PlatformCapabilities {
         self.capabilities.clone()
+    }
+
+    fn display_capabilities(&self) -> DisplayBackendCapabilities {
+        let Some(desktop) = &self.desktop else {
+            return DisplayBackendCapabilities::default();
+        };
+        match desktop.check_session() {
+            Ok(()) => DisplayBackendCapabilities {
+                capture: AdapterSupportState::Partial {
+                    reason: "single-monitor snapshots; capture backend and graphics access are checked per frame".into(),
+                },
+                input: AdapterSupportState::Partial {
+                    reason: "key, pointer and wheel events on the interactive desktop, subject to Win32 integrity restrictions".into(),
+                },
+            },
+            Err(e) => DisplayBackendCapabilities::unavailable(e.to_string()),
+        }
+    }
+
+    fn display_capture(&self) -> Option<&dyn DisplayCaptureOps> {
+        self.desktop.as_ref().map(|d| d as &dyn DisplayCaptureOps)
+    }
+
+    fn input_injection(&self) -> Option<&dyn InputInjectionOps> {
+        self.desktop.as_ref().map(|d| d as &dyn InputInjectionOps)
     }
 
     fn services(&self) -> &dyn ServiceOps {
@@ -912,5 +1003,126 @@ mod tests {
             .install_packages(&["Git.Git"])
             .unwrap_err();
         assert!(matches!(err, BridgeError::PermissionDenied(_)));
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use crate::{InputEvent, MockCommandRunner, WheelAxis};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct DesktopRunner {
+        attempts: Mutex<Vec<&'static str>>,
+    }
+
+    impl CommandRunner for DesktopRunner {
+        fn run(
+            &self,
+            binary: &str,
+            args: &[&str],
+            _: Duration,
+            env: &[(&str, &str)],
+        ) -> Result<Output, BridgeError> {
+            let mut calls = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut response = Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            if binary == "ffmpeg.exe" {
+                let filter = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "-filter_complex")
+                    .map(|pair| pair[1]);
+                match filter {
+                    Some("gfxcapture=monitor_idx=0,hwdownload,format=bgra") => calls.push("WGC"),
+                    Some("ddagrab=output_idx=0,hwdownload,format=bgra") => calls.push("DXGI"),
+                    other => panic!("unexpected capture filter {other:?}"),
+                }
+                return Err(BridgeError::ExecutionFailed("no GPU capture".into()));
+            }
+            assert_eq!(binary, "powershell.exe");
+            let script = args.last().copied().unwrap_or_default();
+            assert!(script.contains("OpenInputDesktop"));
+            if script.contains("CopyFromScreen") {
+                calls.push("GDI");
+                let [("KAIRO_FRAME_PATH", path)] = env else {
+                    panic!("missing GDI frame path")
+                };
+                let mut bmp = [0_u8; 58];
+                bmp[..2].copy_from_slice(b"BM");
+                for (offset, value) in [
+                    (2, 58),
+                    (10, 54),
+                    (14, 40),
+                    (18, 1),
+                    (22, 1),
+                    (26, 1),
+                    (28, 24),
+                    (54, 42),
+                ] {
+                    bmp[offset] = value;
+                }
+                std::fs::write(path, bmp)?;
+            } else if script.contains("[KairoInput]::Inject") {
+                calls.push("SendInput");
+                assert_eq!(
+                    env,
+                    &[
+                        ("KAIRO_KIND", "0"),
+                        ("KAIRO_VK", "0"),
+                        ("KAIRO_FLAGS", "2048"),
+                        ("KAIRO_DX", "0"),
+                        ("KAIRO_DY", "0"),
+                        ("KAIRO_DATA", "-120")
+                    ]
+                );
+                response.stdout = b"sent".to_vec();
+            } else {
+                calls.push("session");
+                assert!(script.contains("[Console]::Write('ready')"));
+                response.stdout = b"ready".to_vec();
+            }
+            Ok(response)
+        }
+    }
+
+    #[test]
+    fn desktop_calls_capture_fallbacks_in_order_and_dispatches_signed_wheel()
+    -> Result<(), BridgeError> {
+        let runner = Arc::new(DesktopRunner::default());
+        let desktop = WindowsDesktop {
+            native_runner: Some(runner.clone()),
+        };
+        assert_eq!(desktop.capture_frame()?.rgb, [0, 0, 42]);
+        desktop.inject(InputEvent::Wheel {
+            axis: WheelAxis::Vertical,
+            steps: -1,
+        })?;
+        assert_eq!(
+            *runner.attempts.lock().unwrap_or_else(|e| e.into_inner()),
+            ["session", "WGC", "DXGI", "GDI", "SendInput"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn headless_exit_is_typed_and_empty_sendinput_ack_is_an_error() {
+        let runner = Arc::new(MockCommandRunner::new());
+        let desktop = WindowsDesktop {
+            native_runner: Some(runner.clone()),
+        };
+        runner.set_response(POWERSHELL_BIN, "-NoProfile", 42, b"", b"");
+        assert!(matches!(
+            desktop.check_session(),
+            Err(BridgeError::Unsupported(_))
+        ));
+        runner.set_response(POWERSHELL_BIN, "-NoProfile", 0, b"", b"");
+        assert!(matches!(
+            desktop.inject(InputEvent::PointerMove { dx: 1, dy: 0 }),
+            Err(BridgeError::ExecutionFailed(_))
+        ));
     }
 }

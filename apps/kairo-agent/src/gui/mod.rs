@@ -30,6 +30,9 @@ pub enum GuiError {
 
     #[error("backend error: {0}")]
     BackendError(String),
+
+    #[error("{0} capability unavailable: {1}")]
+    CapabilityUnavailable(&'static str, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +292,7 @@ pub enum SelectedBackendKind {
 pub fn resolve_backend_kind(
     pref: GuiBackendPreference,
     has_xvfb: bool,
-    has_wayland_compositor: bool,
+    wayland_available: bool,
 ) -> SelectedBackendKind {
     match pref {
         GuiBackendPreference::X11 => SelectedBackendKind::X11,
@@ -297,7 +300,7 @@ pub fn resolve_backend_kind(
         GuiBackendPreference::Auto => {
             if has_xvfb {
                 SelectedBackendKind::X11
-            } else if has_wayland_compositor {
+            } else if wayland_available {
                 SelectedBackendKind::Wayland
             } else {
                 SelectedBackendKind::X11
@@ -307,16 +310,26 @@ pub fn resolve_backend_kind(
 }
 
 fn path_has_binary(bin: &str) -> bool {
-    let Ok(path_var) = std::env::var("PATH") else {
+    let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    std::env::split_paths(&path_var).any(|dir| {
+        dir.join(bin).metadata().is_ok_and(|metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        })
+    })
 }
 
 #[must_use]
 pub fn select_gui_backend(pref: GuiBackendPreference) -> Arc<dyn RemoteGuiBackend> {
     let has_xvfb = path_has_binary("Xvfb");
-    let has_wayland = path_has_binary("sway") || path_has_binary("cage");
+    let has_wayland = !has_xvfb && wayland::check_dependencies().is_ok();
     match resolve_backend_kind(pref, has_xvfb, has_wayland) {
         SelectedBackendKind::X11 => Arc::new(X11Backend::new(None)),
         SelectedBackendKind::Wayland => Arc::new(WaylandBackend::new(None)),

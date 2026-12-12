@@ -121,10 +121,9 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     val activeSurfaceFrames: SharedFlow<FfiClientEvent.SurfaceFrame> =
         _activeSurfaceFrames.asSharedFlow()
 
-    private val _latestSnapshotBySurface =
-        MutableStateFlow<Map<String, FfiClientEvent.SurfaceFrame>>(emptyMap())
+    private val snapshotCache = SnapshotCache<FfiClientEvent.SurfaceFrame> { it.data.size }
     val latestSnapshotBySurface: StateFlow<Map<String, FfiClientEvent.SurfaceFrame>> =
-        _latestSnapshotBySurface.asStateFlow()
+        snapshotCache.snapshots
 
     private val terminalLock = Any()
     private val pendingTerminalBytes = HashMap<String, ByteArray>()
@@ -451,7 +450,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         _mediaPlayers.value = emptyList()
         _ptys.value = emptyList()
         _pinnedAppIds.value = emptySet()
-        _latestSnapshotBySurface.value = emptyMap()
+        snapshotCache.clear()
         synchronized(terminalLock) {
             pendingTerminalBytes.clear()
             _terminalBacklogs.value = emptyMap()
@@ -463,7 +462,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             is FfiClientEvent.SurfaceFrame -> {
                 _activeSurfaceFrames.tryEmit(event)
                 if (event.isFullFrame) {
-                    _latestSnapshotBySurface.update { it + (event.surfaceId to event) }
+                    snapshotCache.put(event.surfaceId, event)
                 }
             }
             is FfiClientEvent.SurfaceLifecycle -> applySurfaceLifecycle(event)
@@ -515,7 +514,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             }
         }
         if (closed) {
-            _latestSnapshotBySurface.update { it - event.surfaceId }
+            snapshotCache.remove(event.surfaceId)
         }
     }
 

@@ -50,10 +50,76 @@ impl From<GuiError> for AppError {
     }
 }
 
+#[derive(Default)]
+struct SessionStreams {
+    active_surface: Option<String>,
+    snapshots_sent: HashMap<String, bool>,
+    awaiting_keyframe: bool,
+}
+
+impl SessionStreams {
+    fn add_surface(&mut self, surface_id: &str) {
+        if self.snapshots_sent.is_empty() {
+            self.active_surface = Some(surface_id.to_owned());
+            self.awaiting_keyframe = true;
+        }
+        self.snapshots_sent
+            .entry(surface_id.to_owned())
+            .or_default();
+    }
+
+    fn focus(&mut self, surface_id: &str) -> bool {
+        self.snapshots_sent
+            .entry(surface_id.to_owned())
+            .or_default();
+        if self.active_surface.as_deref() == Some(surface_id) {
+            return false;
+        }
+        self.active_surface = Some(surface_id.to_owned());
+        self.awaiting_keyframe = true;
+        true
+    }
+
+    fn unfocus(&mut self, surface_id: &str) {
+        if self.active_surface.as_deref() == Some(surface_id) {
+            self.active_surface = None;
+        }
+    }
+
+    fn needs_frames(&self, surface_id: &str) -> bool {
+        self.active_surface.as_deref() == Some(surface_id)
+            || self.snapshots_sent.get(surface_id) != Some(&true)
+    }
+
+    fn forward(&mut self, surface_id: &str, is_snapshot: bool) -> bool {
+        if !self.snapshots_sent.contains_key(surface_id) {
+            self.add_surface(surface_id);
+        }
+        let Some(snapshot_sent) = self.snapshots_sent.get_mut(surface_id) else {
+            return false;
+        };
+        let is_active = self.active_surface.as_deref() == Some(surface_id);
+        if !is_active && *snapshot_sent {
+            return false;
+        }
+        if (!is_active || self.awaiting_keyframe) && !is_snapshot {
+            return false;
+        }
+        if is_snapshot {
+            *snapshot_sent = true;
+            if is_active {
+                self.awaiting_keyframe = false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AppManager {
     gui_backend: Arc<dyn RemoteGuiBackend>,
     surface_owners: Arc<RwLock<HashMap<String, String>>>,
+    session_streams: Arc<Mutex<HashMap<String, SessionStreams>>>,
     enriched_lifecycle_tx: broadcast::Sender<(SurfaceLifecycleNotification, Option<String>)>,
     tracker_started: Arc<AtomicBool>,
 }
@@ -81,6 +147,7 @@ impl AppManager {
         let mgr = Self {
             gui_backend,
             surface_owners: Arc::new(RwLock::new(HashMap::new())),
+            session_streams: Arc::new(Mutex::new(HashMap::new())),
             enriched_lifecycle_tx,
             tracker_started: Arc::new(AtomicBool::new(false)),
         };
@@ -103,6 +170,7 @@ impl AppManager {
         let mut lifecycle_rx = self.gui_backend.subscribe_lifecycle();
         let backend = Arc::downgrade(&self.gui_backend);
         let surface_owners = Arc::clone(&self.surface_owners);
+        let session_streams = Arc::clone(&self.session_streams);
         let enriched_tx = self.enriched_lifecycle_tx.clone();
         let tracker_started = Arc::clone(&self.tracker_started);
 
@@ -132,6 +200,38 @@ impl AppManager {
                                 .write()
                                 .await
                                 .insert(notif.surface.surface_id.clone(), resolved_owner.clone());
+                        }
+
+                        if let Some(owner) = &owner {
+                            let surface_id = &notif.surface.surface_id;
+                            let request_keyframe = {
+                                let mut sessions = session_streams.lock().await;
+                                let streams = sessions.entry(owner.clone()).or_default();
+                                match notif.state {
+                                    SurfaceLifecycleState::Focused => streams.focus(surface_id),
+                                    SurfaceLifecycleState::Unfocused => {
+                                        streams.unfocus(surface_id);
+                                        false
+                                    }
+                                    SurfaceLifecycleState::Destroyed => {
+                                        streams.unfocus(surface_id);
+                                        streams.snapshots_sent.remove(surface_id);
+                                        if streams.snapshots_sent.is_empty() {
+                                            sessions.remove(owner);
+                                        }
+                                        false
+                                    }
+                                    _ => {
+                                        streams.add_surface(surface_id);
+                                        false
+                                    }
+                                }
+                            };
+                            if request_keyframe
+                                && let Err(error) = backend.request_keyframe(Some(surface_id)).await
+                            {
+                                debug!(%surface_id, %error, "focus keyframe request failed");
+                            }
                         }
 
                         let _ = enriched_tx.send((notif, owner));
@@ -420,11 +520,26 @@ impl AppManager {
                 match frame_rx.recv().await {
                     Ok(frame) => {
                         let surface_id = frame.surface_id.clone();
-                        let allowed = frame_app
+                        let Some(owner) = frame_app
                             .resolve_surface_owner(&surface_id)
                             .await
-                            .is_some_and(|owner| frame_principal.can_access(&owner));
-                        if !allowed {
+                            .filter(|owner| frame_principal.can_access(owner))
+                        else {
+                            continue;
+                        };
+                        let is_snapshot = if frame.codec == "h264" {
+                            frame.is_keyframe
+                        } else {
+                            frame.is_full_frame
+                        };
+                        if !frame_app
+                            .session_streams
+                            .lock()
+                            .await
+                            .entry(owner)
+                            .or_default()
+                            .forward(&surface_id, is_snapshot)
+                        {
                             continue;
                         }
 
@@ -489,8 +604,21 @@ impl AppManager {
                             "[AGENT FRAME] backend frame channel lagged, dropped {} frames; triggering IDR recovery",
                             dropped
                         );
+                        let owner = frame_principal.resource_owner();
+                        if let Some(streams) = frame_app.session_streams.lock().await.get_mut(owner)
+                        {
+                            streams.awaiting_keyframe = true;
+                        }
                         for sid in frame_app.owned_surface_ids(&frame_principal).await {
-                            let _ = recovery_backend.request_keyframe(Some(&sid)).await;
+                            let needs_frames = frame_app
+                                .session_streams
+                                .lock()
+                                .await
+                                .get(owner)
+                                .is_none_or(|streams| streams.needs_frames(&sid));
+                            if needs_frames {
+                                let _ = recovery_backend.request_keyframe(Some(&sid)).await;
+                            }
                         }
                         continue;
                     }
@@ -576,18 +704,29 @@ impl AppManager {
         let trimmed = surface_id.trim();
         if trimmed.is_empty() {
             for sid in self.owned_surface_ids(principal).await {
-                if let Err(e) = self.gui_backend.request_keyframe(Some(&sid)).await {
-                    debug!(surface_id = %sid, error = %e, "keyframe refresh request failed");
-                }
+                self.request_surface_snapshot(principal, &sid).await;
             }
             return Ok(());
         }
 
         self.authorize_surface(principal, trimmed).await?;
-        if let Err(e) = self.gui_backend.request_keyframe(Some(trimmed)).await {
-            debug!(surface_id = %trimmed, error = %e, "keyframe refresh request failed");
-        }
+        self.request_surface_snapshot(principal, trimmed).await;
         Ok(())
+    }
+
+    async fn request_surface_snapshot(&self, principal: &ActorPrincipal, surface_id: &str) {
+        if let Some(snapshot_sent) = self
+            .session_streams
+            .lock()
+            .await
+            .get_mut(principal.resource_owner())
+            .and_then(|streams| streams.snapshots_sent.get_mut(surface_id))
+        {
+            *snapshot_sent = false;
+        }
+        if let Err(error) = self.gui_backend.request_keyframe(Some(surface_id)).await {
+            debug!(%surface_id, %error, "keyframe refresh request failed");
+        }
     }
 
     pub async fn launch_app(
@@ -701,7 +840,18 @@ impl AppManager {
         self.gui_backend
             .focus_surface(surface_id)
             .await
-            .map_err(AppError::from)
+            .map_err(AppError::from)?;
+        let focused = self
+            .session_streams
+            .lock()
+            .await
+            .entry(principal.resource_owner().to_owned())
+            .or_default()
+            .focus(surface_id);
+        if focused && let Err(error) = self.gui_backend.request_keyframe(Some(surface_id)).await {
+            debug!(%surface_id, %error, "focus keyframe request failed");
+        }
+        Ok(())
     }
 
     pub async fn handle_surface_input(

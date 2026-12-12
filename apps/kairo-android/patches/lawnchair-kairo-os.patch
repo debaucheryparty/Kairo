@@ -333,19 +333,17 @@ index 6930b2e..2e14c1f 100644
 +    kotlinx.serialization.KSerializer serializer(...);
 +}
 diff --git a/quickstep/AndroidManifest-launcher.xml b/quickstep/AndroidManifest-launcher.xml
-index 8cae175..9bba1df 100644
+index 8cae175..f58ddf1 100644
 --- a/quickstep/AndroidManifest-launcher.xml
 +++ b/quickstep/AndroidManifest-launcher.xml
-@@ -42,7 +42,8 @@
-         android:theme="@style/AppTheme"
-         android:largeHeap="@bool/config_largeHeap"
-         android:restoreAnyVersion="true"
--        android:supportsRtl="true" >
-+        android:supportsRtl="true"
-+        android:usesCleartextTraffic="true" >
- 
-         <!--
-         Main launcher activity. When extending only change the name, and keep all the
+@@ -34,6 +34,7 @@
+     <application
+         android:name="app.lawnchair.LawnchairApp"
+         android:backupAgent="com.android.launcher3.LauncherBackupAgent"
++        android:enableOnBackInvokedCallback="true"
+         android:fullBackupOnly="true"
+         android:fullBackupContent="@xml/backupscheme"
+         android:hardwareAccelerated="true"
 @@ -50,6 +51,7 @@
          -->
          <activity

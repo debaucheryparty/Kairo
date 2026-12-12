@@ -52,4 +52,7 @@ dependencies {
 
     // JNA is required at runtime by UniFFI Kotlin bindings.
     api("net.java.dev.jna:jna:5.15.0@aar")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

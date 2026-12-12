@@ -49,6 +49,7 @@ pub fn discover() -> SystemProfile {
         init = ?init_system,
         display = ?display_server,
         support_tier = ?os.support_tier,
+        native_adapter_available = os.native_adapter_available,
         "discovery complete"
     );
 
@@ -182,4 +183,18 @@ fn detect_audio_backends() -> Vec<String> {
         out.push("pulseaudio".to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn system_profile_preserves_detected_native_adapter_availability() {
+        let detected = super::os_info::detect();
+        let profile = super::discover();
+        assert_eq!(profile.os_family, detected.family as i32);
+        assert_eq!(
+            profile.native_adapter_available,
+            detected.native_adapter_available
+        );
+    }
 }

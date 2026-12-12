@@ -7,20 +7,6 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 
-/** H.264 NAL unit types that matter for stream synchronisation. */
-const val NAL_TYPE_NON_IDR_SLICE = 1
-
-/** Coded slice of an IDR picture (keyframe). */
-const val NAL_TYPE_IDR_SLICE = 5
-
-/** Sequence parameter set. */
-const val NAL_TYPE_SPS = 7
-
-/** Picture parameter set. */
-const val NAL_TYPE_PPS = 8
-
-private const val NAL_TYPE_MASK = 0x1F
-
 private const val MIME_TYPE_H264 = "video/avc"
 private const val CSD_KEY_SPS = "csd-0"
 private const val CSD_KEY_PPS = "csd-1"
@@ -28,40 +14,7 @@ private const val TAG = "H264StreamDecoder"
 
 private const val INPUT_TIMEOUT_US = 10_000L
 private const val FRAME_PTS_STEP_US = 16_667L
-private const val KEYFRAME_REQUEST_MIN_INTERVAL_MS = 400L
 private const val MAX_INPUT_QUEUE_ATTEMPTS = 8
-
-/**
- * Extracts every NAL unit type (`byte & 0x1F`) found after an Annex-B start code.
- *
- * Both the 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start code prefixes are
- * recognised, in any mix, and a 4-byte prefix is never reported twice.
- *
- * This function intentionally has **no Android framework dependencies** so it can be
- * covered by plain JVM unit tests.
- */
-fun findAnnexBNalTypes(data: ByteArray): List<Int> {
-    val nalTypes = ArrayList<Int>(4)
-    var index = 0
-    val lastStartCodeIndex = data.size - 3
-    while (index <= lastStartCodeIndex) {
-        if (data[index] != 0.toByte() || data[index + 1] != 0.toByte()) {
-            index++
-            continue
-        }
-        val startCodeLength = startCodeLengthAt(data, index)
-        if (startCodeLength == 0) {
-            index++
-            continue
-        }
-        val headerIndex = index + startCodeLength
-        if (headerIndex < data.size) {
-            nalTypes.add(data[headerIndex].toInt() and NAL_TYPE_MASK)
-        }
-        index = headerIndex + 1
-    }
-    return nalTypes
-}
 
 /**
  * Hardware H.264 (Annex-B) decoder that renders straight into an [android.view.Surface].
@@ -78,13 +31,12 @@ fun findAnnexBNalTypes(data: ByteArray): List<Int> {
  * decoder.release()                          // screen left for good
  * ```
  *
- * The decoder waits for a synchronisation point (SPS + PPS, or an IDR slice) before
- * handing data to MediaCodec, and re-creates the codec whenever the stream resolution
- * changes. Every time a fresh synchronisation point is required, [onRequestKeyframe] is
- * invoked so the host can force an IDR frame.
+ * The decoder waits for an IDR before queueing pictures and re-creates the codec
+ * when the stream resolution changes. [onRequestKeyframe] lets the host supply
+ * an IDR when the decoder needs to resynchronise.
  *
- * All public methods are thread safe and serialise on an internal lock. Callbacks are
- * invoked while that lock is held, therefore they must not call back into the decoder.
+ * Public methods serialise on an internal lock. The size-change callback runs inside
+ * the lock and the keyframe request callback runs after the lock is released.
  */
 class H264StreamDecoder(
     private val onRequestKeyframe: () -> Unit = {},
@@ -93,17 +45,20 @@ class H264StreamDecoder(
 
     private val lock = Any()
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val syncPolicy = DecoderSyncPolicy(SystemClock::elapsedRealtime)
 
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
 
     private var configuredWidth = 0
     private var configuredHeight = 0
-    private var awaitingSyncPoint = true
+    private var streamWidth = 0
+    private var streamHeight = 0
+    private var pendingSps: ByteArray? = null
+    private var pendingPps: ByteArray? = null
     private var released = false
 
     private var frameCounter = 0L
-    private var lastKeyframeRequestMs = 0L
     private var keyframeRequestPending = false
 
     /** Width of the stream currently configured on the MediaCodec, or `0`. */
@@ -126,15 +81,12 @@ class H264StreamDecoder(
     fun attachSurface(surface: Surface, width: Int, height: Int) {
         synchronized(lock) {
             if (released) return
-            val alreadyAttached = this.surface === surface && codec != null
-            if (!alreadyAttached) {
-                releaseCodecLocked()
-                this.surface = surface
-                awaitingSyncPoint = true
-                if (width > 0 && height > 0 && createCodecLocked(surface, width, height, null, null)) {
-                    onVideoSizeChanged(configuredWidth, configuredHeight)
-                }
-            }
+            if (this.surface === surface) return
+            releaseCodecLocked()
+            this.surface = surface
+            streamWidth = width
+            streamHeight = height
+            resetSyncLocked()
             requestKeyframeLocked(force = true)
         }
         dispatchKeyframeRequest()
@@ -145,7 +97,7 @@ class H264StreamDecoder(
         synchronized(lock) {
             releaseCodecLocked()
             surface = null
-            awaitingSyncPoint = true
+            resetSyncLocked()
         }
     }
 
@@ -156,73 +108,78 @@ class H264StreamDecoder(
             released = true
             releaseCodecLocked()
             surface = null
+            resetSyncLocked()
         }
     }
 
     /**
      * Feeds one Annex-B access unit.
      *
-     * @param width / [height] stream dimensions reported with the frame (`0` keeps the
-     *   currently configured size).
-     * @param isKeyframe host hint; used when a partial access unit hides the IDR header.
+     * @param width stream width reported with the frame (`0` retains the last known width).
+     * @param height stream height reported with the frame (`0` retains the last known height).
+     * @param isKeyframe host hint retained for callers. Synchronisation requires an IDR NAL.
+     * @param sequence optional stream sequence used to detect missing or reordered frames.
      */
-    fun feed(data: ByteArray, width: Int = 0, height: Int = 0, isKeyframe: Boolean = false) {
+    @Suppress("UNUSED_PARAMETER")
+    fun feed(
+        data: ByteArray,
+        width: Int = 0,
+        height: Int = 0,
+        isKeyframe: Boolean = false,
+        sequence: ULong? = null,
+    ) {
         if (data.isEmpty()) return
         synchronized(lock) {
             if (released) return
-            feedLocked(data, width, height, isKeyframe)
+            feedLocked(data, width, height, sequence)
         }
         dispatchKeyframeRequest()
     }
 
-    // ---------------------------------------------------------------------------------
-    // Locked internals
-    // ---------------------------------------------------------------------------------
-
-    private fun feedLocked(data: ByteArray, width: Int, height: Int, isKeyframe: Boolean) {
+    private fun feedLocked(data: ByteArray, width: Int, height: Int, sequence: ULong?) {
         val target = surface ?: return
-        val frameWidth = if (width > 0) width else configuredWidth
-        val frameHeight = if (height > 0) height else configuredHeight
+        val frameWidth = if (width > 0) width else streamWidth
+        val frameHeight = if (height > 0) height else streamHeight
         if (frameWidth <= 0 || frameHeight <= 0) return
 
-        val nalTypes = findAnnexBNalTypes(data)
-        val hasSps = NAL_TYPE_SPS in nalTypes
-        val hasPps = NAL_TYPE_PPS in nalTypes
-        val hasKeyframe = NAL_TYPE_IDR_SLICE in nalTypes || isKeyframe
-
-        val resolutionChanged = frameWidth != configuredWidth || frameHeight != configuredHeight
-        if (codec == null || resolutionChanged) {
-            val sps = if (hasSps) findNalUnit(data, NAL_TYPE_SPS) else null
-            val pps = if (hasPps) findNalUnit(data, NAL_TYPE_PPS) else null
-            val canInitialise = hasKeyframe || (sps != null && pps != null)
-            if (!canInitialise) {
-                // Cannot configure the codec from a mid-GOP delta frame: ask for an IDR.
-                requestKeyframeLocked(force = false)
-                return
-            }
-            if (!createCodecLocked(target, frameWidth, frameHeight, sps, pps)) {
-                requestKeyframeLocked(force = false)
-                return
-            }
-            awaitingSyncPoint = true
-            onVideoSizeChanged(frameWidth, frameHeight)
+        if (frameWidth != streamWidth || frameHeight != streamHeight) {
+            releaseCodecLocked()
+            resetSyncLocked()
+            streamWidth = frameWidth
+            streamHeight = frameHeight
         }
 
-        if (awaitingSyncPoint) {
-            if (!hasKeyframe && !(hasSps && hasPps)) {
-                requestKeyframeLocked(force = false)
-                return
+        val canQueue = syncPolicy.shouldQueue(data, sequence)
+        if (codec == null) {
+            pendingSps = findNalUnit(data, NAL_TYPE_SPS) ?: pendingSps
+            pendingPps = findNalUnit(data, NAL_TYPE_PPS) ?: pendingPps
+            if (canQueue || (pendingSps != null && pendingPps != null)) {
+                if (createCodecLocked(target, frameWidth, frameHeight, pendingSps, pendingPps)) {
+                    pendingSps = null
+                    pendingPps = null
+                    onVideoSizeChanged(frameWidth, frameHeight)
+                }
             }
-            awaitingSyncPoint = false
         }
 
-        if (!queueAccessUnitLocked(data)) {
-            // Back-pressure or a codec failure: restart from the next IDR.
-            awaitingSyncPoint = true
+        if (!canQueue || codec == null) {
             requestKeyframeLocked(force = false)
             return
         }
+
+        if (!queueAccessUnitLocked(data)) {
+            resetSyncLocked()
+            requestKeyframeLocked(force = false)
+            return
+        }
+        syncPolicy.onAccessUnitQueued()
         drainOutputLocked()
+    }
+
+    private fun resetSyncLocked() {
+        syncPolicy.reset()
+        pendingSps = null
+        pendingPps = null
     }
 
     private fun createCodecLocked(
@@ -232,13 +189,13 @@ class H264StreamDecoder(
         sps: ByteArray?,
         pps: ByteArray?,
     ): Boolean {
-        releaseCodecLocked()
+        var created: MediaCodec? = null
         return try {
             val format = MediaFormat.createVideoFormat(MIME_TYPE_H264, width, height)
             if (sps != null) format.setByteBuffer(CSD_KEY_SPS, ByteBuffer.wrap(sps))
             if (pps != null) format.setByteBuffer(CSD_KEY_PPS, ByteBuffer.wrap(pps))
 
-            val created = MediaCodec.createDecoderByType(MIME_TYPE_H264)
+            created = MediaCodec.createDecoderByType(MIME_TYPE_H264)
             created.configure(format, target, null, 0)
             created.start()
 
@@ -249,7 +206,7 @@ class H264StreamDecoder(
             true
         } catch (e: Exception) {
             Log.e(TAG, "Unable to start $MIME_TYPE_H264 decoder at ${width}x$height", e)
-            releaseCodecLocked()
+            runCatching { created?.release() }
             false
         }
     }
@@ -264,14 +221,18 @@ class H264StreamDecoder(
             }
             if (inputIndex < 0) {
                 drainOutputLocked()
+                if (codec == null) return false
                 return@repeat
             }
             val buffer = try {
                 active.getInputBuffer(inputIndex)
             } catch (e: IllegalStateException) {
                 return failCodecLocked("getInputBuffer", e)
-            } ?: return false
+            } ?: return failCodecLocked("missing input buffer", null)
             buffer.clear()
+            if (data.size > buffer.remaining()) {
+                return failCodecLocked("access unit exceeds the input buffer capacity", null)
+            }
             buffer.put(data)
             frameCounter += 1
             return try {
@@ -296,15 +257,13 @@ class H264StreamDecoder(
             when {
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val format = active.outputFormat
-                    if (format != null) {
-                        Log.d(
-                            TAG,
-                            "decoder output format changed: " +
-                                "${format.getString(MediaFormat.KEY_MIME)} " +
-                                "${format.getInteger(MediaFormat.KEY_WIDTH)}x" +
-                                "${format.getInteger(MediaFormat.KEY_HEIGHT)}",
-                        )
-                    }
+                    Log.d(
+                        TAG,
+                        "decoder output format changed: " +
+                            "${format.getString(MediaFormat.KEY_MIME)} " +
+                            "${format.getInteger(MediaFormat.KEY_WIDTH)}x" +
+                            "${format.getInteger(MediaFormat.KEY_HEIGHT)}",
+                    )
                 }
 
                 outputIndex >= 0 -> {
@@ -326,7 +285,8 @@ class H264StreamDecoder(
     private fun failCodecLocked(stage: String, cause: Throwable?): Boolean {
         Log.e(TAG, "MediaCodec failure during $stage", cause)
         releaseCodecLocked()
-        awaitingSyncPoint = true
+        resetSyncLocked()
+        requestKeyframeLocked(force = false)
         return false
     }
 
@@ -348,10 +308,7 @@ class H264StreamDecoder(
     }
 
     private fun requestKeyframeLocked(force: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastKeyframeRequestMs < KEYFRAME_REQUEST_MIN_INTERVAL_MS) return
-        lastKeyframeRequestMs = now
-        keyframeRequestPending = true
+        if (syncPolicy.shouldRequestKeyframe(force)) keyframeRequestPending = true
     }
 
     private fun dispatchKeyframeRequest() {
@@ -364,47 +321,4 @@ class H264StreamDecoder(
             runCatching { onRequestKeyframe() }
         }
     }
-}
-
-// -------------------------------------------------------------------------------------
-// Annex-B helpers
-// -------------------------------------------------------------------------------------
-
-private fun startCodeLengthAt(data: ByteArray, index: Int): Int {
-    if (index + 2 >= data.size) return 0
-    if (data[index] != 0.toByte() || data[index + 1] != 0.toByte()) return 0
-    if (data[index + 2] == 1.toByte()) return 3
-    if (data[index + 2] == 0.toByte() && index + 3 < data.size && data[index + 3] == 1.toByte()) return 4
-    return 0
-}
-
-private fun findNextStartCode(data: ByteArray, from: Int): Int {
-    var index = from
-    val lastStartCodeIndex = data.size - 3
-    while (index <= lastStartCodeIndex) {
-        if (startCodeLengthAt(data, index) > 0) return index
-        index++
-    }
-    return data.size
-}
-
-/** Returns a copy of the first [targetType] NAL unit (start code included), or `null`. */
-private fun findNalUnit(data: ByteArray, targetType: Int): ByteArray? {
-    var index = 0
-    val lastStartCodeIndex = data.size - 3
-    while (index <= lastStartCodeIndex) {
-        val startCodeLength = startCodeLengthAt(data, index)
-        if (startCodeLength == 0) {
-            index++
-            continue
-        }
-        val headerIndex = index + startCodeLength
-        if (headerIndex >= data.size) return null
-        val end = findNextStartCode(data, headerIndex + 1)
-        if ((data[headerIndex].toInt() and NAL_TYPE_MASK) == targetType) {
-            return data.copyOfRange(index, end)
-        }
-        index = end
-    }
-    return null
 }

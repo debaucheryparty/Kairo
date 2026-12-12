@@ -25,8 +25,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,10 +40,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -67,6 +72,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,7 +90,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -159,6 +172,9 @@ private fun KairoFilesScreen(
     val connectionState by repo.connectionState.collectAsStateWithLifecycle()
     val isConnected = connectionState is ConnectionState.Connected
 
+    val snackbarHostState = remember { SnackbarHostState() }
+    val searchFocusRequester = remember { FocusRequester() }
+
     var fsScope by rememberSaveable { mutableStateOf(initialScope) }
     var currentPath by rememberSaveable { mutableStateOf(scopeRootPath(initialScope)) }
     var entries by remember { mutableStateOf<List<FfiFileEntry>>(emptyList()) }
@@ -221,6 +237,7 @@ private fun KairoFilesScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -344,7 +361,6 @@ private fun KairoFilesScreen(
                 DocumentsHeaderStrip(
                     selectedScope = fsScope,
                     currentPath = currentPath,
-                    sortMode = sortMode,
                     onSelectScope = { nextScope ->
                         if (nextScope != fsScope) {
                             fsScope = nextScope
@@ -354,10 +370,6 @@ private fun KairoFilesScreen(
                         }
                     },
                     onNavigateBreadcrumb = { currentPath = it },
-                    onCycleSort = {
-                        val all = FileSortMode.entries
-                        sortMode = all[(all.indexOf(sortMode) + 1) % all.size]
-                    },
                     onOpenAndroidFiles = {
                         val launchError = launchAndroidFiles(context, fsScope, currentPath)
                         if (launchError != null) {
@@ -366,13 +378,21 @@ private fun KairoFilesScreen(
                     },
                 )
 
+                // P3.6: reveal → focus the filter box so the keyboard opens ready to type.
+                LaunchedEffect(searchExpanded) {
+                    if (searchExpanded) {
+                        searchFocusRequester.requestFocus()
+                    }
+                }
+
                 AnimatedVisibility(visible = searchExpanded) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .focusRequester(searchFocusRequester),
                         placeholder = { Text("Filter in ${currentPath.ifBlank { "/" }}") },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                         trailingIcon = {
@@ -391,7 +411,10 @@ private fun KairoFilesScreen(
                         color = MaterialTheme.colorScheme.errorContainer,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .semantics(mergeDescendants = true) {
+                                liveRegion = LiveRegionMode.Polite
+                            },
                         shape = MaterialTheme.shapes.small,
                     ) {
                         Row(
@@ -400,6 +423,14 @@ private fun KairoFilesScreen(
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            // R6.8: icon + text, never color alone.
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = msg,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
@@ -414,7 +445,8 @@ private fun KairoFilesScreen(
                 }
 
                 Box(modifier = Modifier.weight(1f)) {
-                    if (displayedEntries.isEmpty() && !loading) {
+                    // M11: never stack the "empty directory" panel under a live error banner.
+                    if (displayedEntries.isEmpty() && !loading && errorMessage == null) {
                         EmptyFilesDirectory(
                             scope = fsScope,
                             path = currentPath,
@@ -486,6 +518,12 @@ private fun KairoFilesScreen(
                                 expectedRevision = "",
                             )
                         }.onSuccess {
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    message = "Created $name",
+                                    duration = SnackbarDuration.Short,
+                                )
+                            }
                             reload()
                         }.onFailure {
                             errorMessage = it.shortMessage()
@@ -500,6 +538,13 @@ private fun KairoFilesScreen(
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
             title = { Text("Delete ${target.name}?") },
             text = {
                 Text(
@@ -507,20 +552,29 @@ private fun KairoFilesScreen(
                 )
             },
             confirmButton = {
-                Button(
+                // R5.12: destructive confirmation uses a text button, tinted with the error role.
+                TextButton(
                     onClick = {
                         deleteTarget = null
                         coroutineScope.launch {
                             loading = true
                             val targetPath = joinFsPath(fsScope, currentPath, target.name)
                             runCatching { repo.fsDelete(fsScope, targetPath) }
+                                .onSuccess {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            message = "Deleted ${target.name}",
+                                            duration = SnackbarDuration.Short,
+                                        )
+                                    }
+                                }
                                 .onFailure { errorMessage = it.shortMessage() }
                             reload()
                             loading = false
                         }
                     },
                 ) {
-                    Text("Delete")
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
@@ -637,10 +691,8 @@ private fun DisconnectedFilesState(
 private fun DocumentsHeaderStrip(
     selectedScope: FfiFsScope,
     currentPath: String,
-    sortMode: FileSortMode,
     onSelectScope: (FfiFsScope) -> Unit,
     onNavigateBreadcrumb: (String) -> Unit,
-    onCycleSort: () -> Unit,
     onOpenAndroidFiles: () -> Unit,
 ) {
     Surface(
@@ -669,17 +721,6 @@ private fun DocumentsHeaderStrip(
                 }
                 Spacer(Modifier.width(4.dp))
                 AssistChip(
-                    onClick = onCycleSort,
-                    label = { Text(sortMode.label) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapVert,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    },
-                )
-                AssistChip(
                     onClick = onOpenAndroidFiles,
                     label = { Text("Open in Android Files") },
                     leadingIcon = {
@@ -702,7 +743,7 @@ private fun DocumentsHeaderStrip(
                 Row(
                     modifier = Modifier
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .padding(horizontal = 6.dp, vertical = 0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     crumbs.forEachIndexed { index, (targetPath, label) ->
@@ -717,22 +758,28 @@ private fun DocumentsHeaderStrip(
                             )
                         }
                         val isLast = index == crumbs.lastIndex
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontFamily = if (index == 0) FontFamily.Default else FontFamily.Monospace,
-                            fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isLast) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
+                        // R6.5: breadcrumb segments keep a 48dp touch target.
+                        Box(
                             modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(MaterialTheme.shapes.extraSmall)
                                 .clickable { onNavigateBreadcrumb(targetPath) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                        )
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = if (index == 0) FontFamily.Default else FontFamily.Monospace,
+                                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isLast) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -761,52 +808,64 @@ private fun DocumentsListRow(
     }
 
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
+            // R6.3: name, type, size and timestamp read as one TalkBack node; the trailing
+            // delete icon button stays a separate, independently focusable action.
+            Row(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(badgeBg),
-                contentAlignment = Alignment.Center,
+                    .weight(1f)
+                    .heightIn(min = 56.dp)
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable(
+                        onClickLabel = if (isDir) "Open folder" else "Open file",
+                        onClick = onClick,
+                    )
+                    .semantics(mergeDescendants = true) {}
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = when {
-                        isDir -> Icons.Rounded.Folder
-                        isSymlink -> Icons.Rounded.Link
-                        else -> Icons.Rounded.InsertDriveFile
-                    },
-                    contentDescription = entry.fileType,
-                    tint = badgeTint,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = formatEntrySubtitle(entry),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isDir -> Icons.Rounded.Folder
+                            isSymlink -> Icons.Rounded.Link
+                            else -> Icons.Rounded.InsertDriveFile
+                        },
+                        contentDescription = fileTypeDescription(entry),
+                        tint = badgeTint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = entry.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = formatEntrySubtitle(entry),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             IconButton(onClick = onDelete) {
                 Icon(
@@ -946,6 +1005,16 @@ private fun FileEditorDialog(
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var dirty by remember { mutableStateOf(false) }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
+
+    // H4: never drop unsaved edits silently — route every dismiss path past the guard.
+    fun requestDismiss() {
+        if (dirty && !loading) {
+            showDiscardConfirm = true
+        } else {
+            onDismiss()
+        }
+    }
 
     fun readFile() {
         coroutineScope.launch {
@@ -998,11 +1067,14 @@ private fun FileEditorDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { requestDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
             modifier = Modifier
+                // H4: reserve the IME inset first so the dialog shrinks above the keyboard
+                // and the Reload/Save row never hides underneath it.
+                .imePadding()
                 .fillMaxWidth(0.95f)
                 .fillMaxHeight(0.88f),
             shape = MaterialTheme.shapes.large,
@@ -1031,7 +1103,7 @@ private fun FileEditorDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = { requestDismiss() }) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close")
                     }
                 }
@@ -1080,18 +1152,37 @@ private fun FileEditorDialog(
                 }
 
                 statusMessage?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
                 errorMessage?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // R6.8: status is never conveyed by color alone.
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
 
                 HorizontalDivider()
@@ -1135,6 +1226,39 @@ private fun FileEditorDialog(
                 }
             }
         }
+    }
+
+    if (showDiscardConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Discard unsaved changes?") },
+            text = {
+                Text(
+                    "\"${entry.name}\" has edits that were not saved to the host. " +
+                        "Closing now discards them.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardConfirm = false
+                        onDismiss()
+                    },
+                ) {
+                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirm = false }) { Text("Keep editing") }
+            },
+        )
     }
 }
 
@@ -1185,14 +1309,24 @@ private fun buildBreadcrumbs(scope: FfiFsScope, path: String): List<Pair<String,
 private fun formatEntrySubtitle(entry: FfiFileEntry): String {
     val size = if (entry.fileType == "directory") "Folder" else formatSizeBytes(entry.size)
     val modified = if (entry.modifiedAt > 0L) {
-        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-            .format(Date(entry.modifiedAt * 1000L))
+        // P3.4: reuse a single formatter instead of building one per visible row.
+        EntryModifiedDateFormat.format(Date(entry.modifiedAt * 1000L))
     } else {
         "—"
     }
     val rev = entry.revision.take(8).ifBlank { "—" }
     return "$size · $modified · $rev"
 }
+
+private fun fileTypeDescription(entry: FfiFileEntry): String = when (entry.fileType) {
+    "directory" -> "Folder"
+    "symlink" -> "Symlink"
+    else -> "File"
+}
+
+/** Cached for the list rows; touched only from the main-thread Compose composition. */
+private val EntryModifiedDateFormat: DateFormat =
+    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
 
 private fun formatSizeBytes(bytes: ULong): String {
     if (bytes < 1024uL) return "$bytes B"

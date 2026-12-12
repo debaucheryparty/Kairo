@@ -31,6 +31,10 @@ on:
       - '.github/workflows/android-ci.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -38,6 +42,10 @@ jobs:
   android-build:
     name: Build Rust FFI + Kairo Core Tests + Kairo OS Release APK
     runs-on: ubuntu-latest
+    # Coalesce push and pull_request runs for the same repository and head branch.
+    concurrency:
+      group: ${{ github.workflow }}-branch-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -114,7 +122,19 @@ jobs:
 
       - name: Run Kairo Core & Legacy App unit tests + debug APK
         working-directory: apps/kairo-android
-        run: gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
+        run: |
+          for attempt in 1 2 3; do
+            workers=2
+            if [ "$attempt" -gt 1 ]; then workers=1; fi
+            if gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug --no-parallel --max-workers="$workers"; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
+              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              sleep "$((attempt * 30))"
+            fi
+          done
 
       - name: Cache upstream Lawnchair checkout
         uses: actions/cache@v4
@@ -156,7 +176,19 @@ jobs:
 
       - name: Build Kairo OS Release APK
         working-directory: third_party/lawnchair
-        run: ./gradlew --no-daemon assembleLawnWithQuickstepGithubRelease --stacktrace
+        run: |
+          for attempt in 1 2 3; do
+            workers=2
+            if [ "$attempt" -gt 1 ]; then workers=1; fi
+            if ./gradlew --no-daemon assembleLawnWithQuickstepGithubRelease --stacktrace --no-parallel --max-workers="$workers"; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
+              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              sleep "$((attempt * 30))"
+            fi
+          done
 
       - name: Verify Kairo OS Release APK contents and signature
         run: |

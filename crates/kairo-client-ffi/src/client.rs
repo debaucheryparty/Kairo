@@ -1192,8 +1192,7 @@ async fn handle_incoming_event(
                         listener_ref,
                     );
                 }
-                FrameAcceptDecision::DropUntilKeyframeAndRecover
-                | FrameAcceptDecision::DeliverAndRequestKeyframe => {
+                FrameAcceptDecision::DropUntilKeyframeAndRecover => {
                     let now = Instant::now();
                     let should_request = last_kf_recovery
                         .get(&frame.surface_id)
@@ -1223,32 +1222,13 @@ async fn handle_incoming_event(
                             listener_ref,
                         );
                     }
-                    if decision == FrameAcceptDecision::DeliverAndRequestKeyframe {
-                        dispatch_event(
-                            FfiClientEvent::SurfaceFrame {
-                                surface_id: frame.surface_id,
-                                sequence: frame.sequence,
-                                width: frame.width,
-                                height: frame.height,
-                                codec: frame.codec,
-                                data: frame.data,
-                                x: frame.x,
-                                y: frame.y,
-                                timestamp_us: frame.timestamp_us,
-                                is_full_frame: frame.is_full_frame,
-                                is_keyframe: frame.is_keyframe,
-                                fps_hint: frame.fps_hint,
-                            },
-                            events_ref,
-                            listener_ref,
-                        );
-                    }
                 }
             }
         }
         Opcode::SurfaceLifecycle => {
             if let Ok(ev) = SurfaceLifecycleEvent::decode(msg.payload) {
                 if ev.state == "closed" || ev.state == "destroyed" {
+                    last_kf_recovery.remove(&ev.surface_id);
                     if let Ok(mut tracker) = jitter_ref.lock() {
                         tracker.reset_surface(&ev.surface_id);
                     }

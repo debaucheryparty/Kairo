@@ -1,6 +1,8 @@
 use kairo_protocol::v1::DisplayServer;
 use tracing::debug;
 
+use crate::command_exists;
+
 pub fn detect() -> DisplayServer {
     let wayland = has_wayland();
     let x11 = has_x11();
@@ -12,7 +14,34 @@ pub fn detect() -> DisplayServer {
         (false, false) => DisplayServer::None,
     };
 
-    debug!(?result, "display server detection complete");
+    let sway = command_exists("sway");
+    let cage = command_exists("cage");
+    let swaymsg = command_exists("swaymsg");
+    let grim = command_exists("grim");
+    let wtype = command_exists("wtype");
+    let ydotool = command_exists("ydotool");
+    let xvfb = command_exists("Xvfb");
+    let xdotool = command_exists("xdotool");
+    let ffmpeg = command_exists("ffmpeg");
+    debug!(
+        ?result,
+        sway,
+        cage,
+        xvfb,
+        swaymsg,
+        grim,
+        wtype,
+        ydotool,
+        xdotool,
+        ffmpeg,
+        wayland_capture_tools_available = sway && grim,
+        wayland_pointer_tools_available = sway && swaymsg,
+        wayland_keyboard_tools_available = sway && wtype,
+        x11_capture_tools_available = xvfb,
+        x11_xtest_tools_available = xvfb,
+        h264_tool_available = ffmpeg,
+        "display operation dependencies detected"
+    );
     result
 }
 

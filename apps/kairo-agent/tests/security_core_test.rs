@@ -1,11 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::expect_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use kairo_agent::server::{build_tls_acceptor, hardened_ws_config};
+use kairo_agent::server::{Server, hardened_ws_config};
 use kairo_agent::{AgentConfig, Session, TokenManager};
 use kairo_bridge::PlatformBridge;
 use kairo_common::KairoId;
@@ -27,6 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async_with_config, connect_async};
+use tracing::instrument::WithSubscriber;
 
 async fn recv_msg<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> KairoMessage
 where
@@ -409,114 +410,298 @@ async fn test_token_lifecycle_and_core_rpcs_over_ws() {
     server_handle.await.expect("server tasks");
 }
 
+// Keep the real listener from outliving a failed assertion in its test.
+struct AbortServerOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortServerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("log capture lock poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn run_openssl(command: &mut std::process::Command) {
+    let output = command
+        .output()
+        .expect("openssl must be installed for TLS security tests");
+    assert!(
+        output.status.success(),
+        "openssl failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn tls_client_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
+}
+
+async fn connect_wss(
+    url: &str,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    Box<tokio_tungstenite::tungstenite::Error>,
+> {
+    let (ws, _) = timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async_tls_with_config(
+            url,
+            None,
+            false,
+            Some(tokio_tungstenite::Connector::Rustls(config)),
+        ),
+    )
+    .await
+    .expect("WSS connection timeout")
+    .map_err(Box::new)?;
+    Ok(ws)
+}
+
 #[tokio::test]
-async fn test_tls_wss_listener_roundtrip() {
+async fn test_server_run_wss_trust_and_token_revocation() {
     let temp = TempDir::new().expect("tempdir");
+    let ca_path = temp.path().join("ca.pem");
+    let ca_key_path = temp.path().join("ca-key.pem");
     let cert_path = temp.path().join("cert.pem");
     let key_path = temp.path().join("key.pem");
+    let csr_path = temp.path().join("server.csr");
+    let extensions_path = temp.path().join("server.ext");
+    std::fs::write(
+        &extensions_path,
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+    )
+    .expect("write certificate extensions");
+    run_openssl(
+        std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=Kairo Security Test CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+            ])
+            .arg(&ca_key_path)
+            .arg("-out")
+            .arg(&ca_path),
+    );
+    run_openssl(
+        std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-new",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&csr_path),
+    );
+    run_openssl(
+        std::process::Command::new("openssl")
+            .args(["x509", "-req", "-days", "1", "-in"])
+            .arg(&csr_path)
+            .arg("-CA")
+            .arg(&ca_path)
+            .arg("-CAkey")
+            .arg(&ca_key_path)
+            .arg("-CAcreateserial")
+            .arg("-extfile")
+            .arg(&extensions_path)
+            .arg("-out")
+            .arg(&cert_path),
+    );
 
-    let status = std::process::Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            key_path.to_str().unwrap(),
-            "-out",
-            cert_path.to_str().unwrap(),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            "-addext",
-            "basicConstraints=CA:FALSE",
-            "-addext",
-            "extendedKeyUsage=serverAuth",
-        ])
-        .output();
-
-    let Ok(out) = status else {
-        eprintln!("Skipping TLS test: openssl unavailable");
-        return;
-    };
-    if !out.status.success() {
-        eprintln!(
-            "Skipping TLS test: openssl failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return;
-    }
-
-    let acceptor = build_tls_acceptor(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
-        .expect("build tls acceptor");
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let config = Arc::new(AgentConfig {
+    // Reserve a free port, then hand it to the production Server::run listener.
+    let reservation = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve port");
+    let addr = reservation.local_addr().expect("listener address");
+    let server = Server::new(AgentConfig {
         bind_address: addr.to_string(),
-        data_dir: temp.path().to_string_lossy().to_string(),
-        agent_id: KairoId::new(),
-        auth_token: Some("tls-secret".to_string()),
+        data_dir: temp.path().to_string_lossy().into_owned(),
+        auth_token: Some("tls-bootstrap-secret".to_string()),
+        tunnel_token: Some("tls-tunnel-secret".to_string()),
+        tls_cert: Some(cert_path.to_string_lossy().into_owned()),
+        tls_key: Some(key_path.to_string_lossy().into_owned()),
         ..Default::default()
     });
-    let core = make_shared_core(&config.data_dir);
+    drop(reservation);
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let log_writer = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CapturedLogWriter(Arc::clone(&log_writer)))
+        .finish();
+    let server_handle = tokio::spawn(server.run().with_subscriber(subscriber));
+    let _abort_on_drop = AbortServerOnDrop(server_handle.abort_handle());
+    timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(
+                !server_handle.is_finished(),
+                "Server::run stopped before accepting connections"
+            );
+            match TcpStream::connect(addr).await {
+                Ok(stream) => {
+                    drop(stream);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("listener readiness probe failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Server::run listener readiness timeout");
 
-    let server_handle = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.expect("accept");
-        let tls = acceptor.accept(tcp).await.expect("tls accept");
-        let ws = accept_async_with_config(tls, Some(hardened_ws_config()))
-            .await
-            .expect("wss accept");
-        let mut session = Session::with_core(
-            config,
-            core,
-            Arc::new(kairo_agent::PtyManager::new()),
-            Arc::new(kairo_agent::AppManager::new()),
-            Arc::new(kairo_agent::GpuManager::new()),
-            Arc::new(kairo_agent::MediaManager::new()),
-            Arc::new(kairo_agent::NotificationManager::new()),
-        );
-        session.run(ws).await
-    });
-
-    let mut root_store = rustls::RootCertStore::empty();
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_path)
-        .expect("read cert")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("parse certs");
-    for cert in certs {
-        root_store.add(cert).expect("add root cert");
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_path).expect("read test CA") {
+        roots
+            .add(cert.expect("parse test CA"))
+            .expect("trust test CA");
     }
+    let trusted = tls_client_config(roots);
+    let url = format!("wss://127.0.0.1:{}", addr.port());
 
-    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("versions")
-    .with_root_certificates(root_store)
-    .with_no_client_auth();
+    let untrusted = connect_wss(&url, tls_client_config(rustls::RootCertStore::empty())).await;
+    assert!(
+        matches!(
+            untrusted.as_ref().map_err(AsRef::as_ref),
+            Err(tokio_tungstenite::tungstenite::Error::Io(error))
+                if matches!(
+                    error.get_ref().and_then(|source| source.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+                )
+        ),
+        "an untrusted CA must fail certificate validation: {untrusted:?}"
+    );
 
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
-    let tcp = TcpStream::connect(addr).await.expect("tcp connect");
-    let server_name = rustls_pki_types::ServerName::try_from("localhost").expect("server name");
-    let tls_stream = connector
-        .connect(server_name, tcp)
+    let mut admin = connect_wss(&url, Arc::clone(&trusted))
         .await
-        .expect("tls connect");
-
-    let (mut ws, _) =
-        tokio_tungstenite::client_async(format!("wss://localhost:{}", addr.port()), tls_stream)
-            .await
-            .expect("wss client handshake");
-
-    let ack = handshake(&mut ws, "tls-secret").await;
+        .expect("trusted WSS connect");
+    let ack = handshake(&mut admin, "tls-bootstrap-secret").await;
     assert!(ack.authenticated);
     assert!(ack.system_profile.is_some());
+    let issued_msg = send_req(
+        &mut admin,
+        Opcode::AuthIssueToken,
+        10,
+        &AuthIssueTokenRequest {
+            label: "wss-client".to_string(),
+            ttl_seconds: 300,
+        },
+    )
+    .await;
+    assert_eq!(issued_msg.kind, MessageKind::Response);
+    let issued = AuthIssueTokenResponse::decode(issued_msg.payload).expect("issued token");
 
-    ws.close(None).await.expect("close");
-    let _ = server_handle.await;
+    let mut client = connect_wss(&url, Arc::clone(&trusted))
+        .await
+        .expect("issued token WSS connect");
+    assert!(handshake(&mut client, &issued.token).await.authenticated);
+    let revoke_msg = send_req(
+        &mut admin,
+        Opcode::AuthRevokeToken,
+        11,
+        &AuthRevokeTokenRequest {
+            token_id: issued.token_id,
+        },
+    )
+    .await;
+    assert_eq!(revoke_msg.kind, MessageKind::Response);
+    assert!(
+        AuthRevokeTokenResponse::decode(revoke_msg.payload)
+            .expect("revoke response")
+            .revoked
+    );
+    let ended = timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("revoked WSS session must terminate");
+    assert!(!matches!(ended, Some(Ok(WsMessage::Binary(_)))));
+
+    let mut revoked = connect_wss(&url, Arc::clone(&trusted))
+        .await
+        .expect("revoked token TLS still connects");
+    assert!(!handshake(&mut revoked, &issued.token).await.authenticated);
+    let _ = revoked.close(None).await;
+    admin.close(None).await.expect("close admin");
+    server_handle.abort();
+    assert!(
+        server_handle
+            .await
+            .expect_err("server was cancelled")
+            .is_cancelled()
+    );
+    let output =
+        String::from_utf8(logs.lock().expect("captured logs").clone()).expect("UTF-8 log output");
+    assert!(output.contains("kairo-agent listener started"));
+    for secret in [
+        "tls-bootstrap-secret",
+        "tls-tunnel-secret",
+        issued.token.as_str(),
+    ] {
+        assert!(
+            !output.contains(secret),
+            "credentials must not appear in server logs"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_server_run_rejects_non_loopback_tunnel_without_tls() {
+    let temp = TempDir::new().expect("tempdir");
+    for bind_address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+        let server = Server::new(AgentConfig {
+            bind_address: bind_address.to_string(),
+            data_dir: temp.path().to_string_lossy().into_owned(),
+            auth_token: Some("transport-test-secret".to_string()),
+            tunnel_url: Some("wss://relay.example.test".to_string()),
+            ..Default::default()
+        });
+        let error = timeout(Duration::from_secs(5), server.run())
+            .await
+            .expect("policy rejection must happen before listening or connecting to the relay")
+            .expect_err("non-loopback plaintext with a tunnel must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to bind unencrypted WebSocket listener")
+        );
+        assert!(error.to_string().contains("--allow-insecure-ws"));
+    }
 }

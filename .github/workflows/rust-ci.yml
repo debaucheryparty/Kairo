@@ -23,6 +23,10 @@ on:
       - '.github/workflows/rust-ci.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -30,6 +34,10 @@ jobs:
   verify:
     name: fmt, clippy, check & test (ubuntu-latest)
     runs-on: ubuntu-latest
+    # Coalesce push and pull_request runs for the same repository and head branch.
+    concurrency:
+      group: ${{ github.workflow }}-branch-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

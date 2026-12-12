@@ -181,6 +181,8 @@ mod tests {
         let profile = base_profile(OsFamily::Windows, "windows");
         let adapter = select_adapter(&profile, mock);
         assert_eq!(adapter.name(), "windows");
+        assert!(adapter.display_capture().is_some());
+        assert!(adapter.input_injection().is_some());
         let caps = adapter.capabilities();
         assert_eq!(caps.service_manager_name, "windows-scm");
         assert_eq!(caps.package_manager_name, "winget");
