@@ -30,6 +30,7 @@ apps/kairo-desktop/src-tauri/binaries/*.exe
 
 # Android / UniFFI generated build outputs
 apps/kairo-android/.gradle/
+apps/kairo-android/.kotlin/
 apps/kairo-android/build/
 apps/kairo-android/local.properties
 apps/kairo-android/app/build/
