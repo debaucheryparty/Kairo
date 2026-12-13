@@ -458,12 +458,18 @@ private fun QuickSettingsAndDrawerTab(
         ),
         QuickTileSpec(
             icon = Icons.Rounded.NotificationsActive,
-            title = "Notif Access",
-            subtitle = "Listener settings",
+            title = "Notifications",
+            subtitle = "App notif settings",
             active = false,
             showsActiveState = false,
-            stateDescription = "Opens Android notification listener settings",
-            onClick = { launchAndroidSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
+            stateDescription = "Opens Android notification settings for Kairo OS",
+            onClick = {
+                launchAndroidSettings(
+                    context = context,
+                    action = Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                    configureIntent = { putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName) },
+                )
+            },
         ),
     )
 
@@ -1926,8 +1932,13 @@ private fun CenteredMuted(message: String) {
     }
 }
 
-private fun launchAndroidSettings(context: Context, action: String) {
+private fun launchAndroidSettings(
+    context: Context,
+    action: String,
+    configureIntent: Intent.() -> Unit = {},
+) {
     val intent = Intent(action).apply {
+        configureIntent()
         if (context !is Activity) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
