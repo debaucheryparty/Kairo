@@ -43,6 +43,8 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{Instrument, debug, error, info, warn};
 
 use crate::app_catalog::AppCatalog;
@@ -60,6 +62,18 @@ use crate::pty::{PtyError, PtyManager};
 use crate::system::{SystemError, SystemManager};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time an authenticated session may go without receiving a single
+/// client frame before the agent closes it.
+///
+/// Without this bound, a client that completes the WebSocket handshake and
+/// then goes silent (no reads, no frames, no close) keeps a spawned session
+/// task, its writer task, event subscriptions and the underlying socket alive
+/// forever. On a small VPS a handful of such half-dead clients is enough to
+/// exhaust memory and file descriptors, so we reclaim the session after a
+/// generous idle window that no healthy client would hit (pings, responses and
+/// all real traffic reset the window).
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -459,6 +473,24 @@ impl Session {
                     _ = token_changes.changed() => continue,
                     _ = expiry_checks.tick() => continue,
                     next = ws_rx.next() => next,
+                    // A silent peer held the session open forever. Bound every
+                    // wait for a client frame so half-dead sockets are reclaimed.
+                    _ = tokio::time::sleep(SESSION_IDLE_TIMEOUT) => {
+                        warn!(
+                            session_id = %self.session_id,
+                            idle_secs = SESSION_IDLE_TIMEOUT.as_secs(),
+                            "closing idle session after no client activity",
+                        );
+                        // Queue a normal Close frame so the writer flushes it
+                        // (drained before other frames), then end the session.
+                        let _ = high_tx
+                            .send(WsMessage::Close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "idle timeout".into(),
+                            })))
+                            .await;
+                        break;
+                    }
                 };
                 let Some(msg_res) = next else { break };
                 let ws_msg = msg_res.map_err(|e| SessionError::ConnectionClosed(e.to_string()))?;

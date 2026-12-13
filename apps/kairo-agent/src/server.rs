@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::app_manager::AppManager;
 use crate::auth::TokenManager;
@@ -146,6 +147,44 @@ pub fn hardened_ws_config() -> WebSocketConfig {
     cfg.max_message_size = Some(MAX_MESSAGE_LEN);
     cfg.max_frame_size = Some(MAX_MESSAGE_LEN);
     cfg
+}
+
+/// Upper bound on how long the transport (TLS and/or WebSocket) handshake may
+/// take before the peer is dropped.
+///
+/// A client that opens a TCP connection and then stalls mid-handshake would
+/// otherwise pin a spawned task and socket indefinitely, which is a cheap
+/// resource-exhaustion vector against a small VPS.
+const WEB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Result of a deadline-bounded transport handshake.
+enum HandshakeOutcome<T> {
+    /// Handshake succeeded and the stream is ready to serve.
+    Ready(T),
+    /// The peer did not finish the handshake within [`WEB_HANDSHAKE_TIMEOUT`].
+    /// This is a routine, expected outcome (silent or very slow peer), not a
+    /// failure of the agent, so callers close the connection quietly.
+    TimedOut,
+    /// The handshake failed with a real transport error.
+    Failed(String),
+}
+
+/// Runs `handshake` under [`WEB_HANDSHAKE_TIMEOUT`], folding the timeout case
+/// into [`HandshakeOutcome::TimedOut`] so callers never treat it as an error.
+///
+/// The error type is generic because the two handshake stages disagree: TLS
+/// yields [`std::io::Error`] while tungstenite yields its own error. Both are
+/// only ever rendered into a log line here, so the concrete type is erased.
+async fn handshake_with_deadline<T, E, F>(handshake: F) -> HandshakeOutcome<T>
+where
+    F: Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(WEB_HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(stream)) => HandshakeOutcome::Ready(stream),
+        Ok(Err(e)) => HandshakeOutcome::Failed(e.to_string()),
+        Err(_) => HandshakeOutcome::TimedOut,
+    }
 }
 
 pub struct Server {
@@ -318,16 +357,24 @@ impl Server {
                         );
 
                         let session_res = if let Some(acceptor) = tls_acceptor {
-                            let tls_stream = match acceptor.accept(tcp_stream).await {
-                                Ok(s) => s,
-                                Err(e) => {
+                            let tls_stream = match handshake_with_deadline(acceptor.accept(tcp_stream)).await {
+                                HandshakeOutcome::Ready(s) => s,
+                                HandshakeOutcome::TimedOut => {
+                                    debug!(peer = %peer_addr, "tls handshake timed out, closing connection");
+                                    return;
+                                }
+                                HandshakeOutcome::Failed(e) => {
                                     warn!(peer = %peer_addr, error = %e, "tls handshake failed");
                                     return;
                                 }
                             };
-                            let ws_stream = match accept_async_with_config(tls_stream, Some(ws_cfg)).await {
-                                Ok(ws) => ws,
-                                Err(e) => {
+                            let ws_stream = match handshake_with_deadline(accept_async_with_config(tls_stream, Some(ws_cfg))).await {
+                                HandshakeOutcome::Ready(ws) => ws,
+                                HandshakeOutcome::TimedOut => {
+                                    debug!(peer = %peer_addr, "wss websocket handshake timed out, closing connection");
+                                    return;
+                                }
+                                HandshakeOutcome::Failed(e) => {
                                     warn!(peer = %peer_addr, error = %e, "wss websocket handshake failed");
                                     return;
                                 }
@@ -335,9 +382,13 @@ impl Server {
                             info!(peer = %peer_addr, "wss connection established");
                             session.run(ws_stream).await
                         } else {
-                            let ws_stream = match accept_async_with_config(tcp_stream, Some(ws_cfg)).await {
-                                Ok(ws) => ws,
-                                Err(e) => {
+                            let ws_stream = match handshake_with_deadline(accept_async_with_config(tcp_stream, Some(ws_cfg))).await {
+                                HandshakeOutcome::Ready(ws) => ws,
+                                HandshakeOutcome::TimedOut => {
+                                    debug!(peer = %peer_addr, "websocket handshake timed out, closing connection");
+                                    return;
+                                }
+                                HandshakeOutcome::Failed(e) => {
                                     warn!(peer = %peer_addr, error = %e, "websocket handshake failed");
                                     return;
                                 }

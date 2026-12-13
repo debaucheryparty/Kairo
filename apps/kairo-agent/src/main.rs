@@ -15,7 +15,7 @@ struct Cli {
     #[arg(long)]
     data_dir: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, env = "KAIRO_AUTH_TOKEN", hide_env_values = true)]
     auth_token: Option<String>,
 
     #[arg(long)]
