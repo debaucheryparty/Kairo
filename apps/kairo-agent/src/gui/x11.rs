@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -24,6 +24,9 @@ use super::{
 const DEFAULT_FPS_HINT: u32 = 30;
 const SHIFT_KEYSYM: u32 = 0xFFE1;
 const X11_COOKIE_AUTH: &[u8] = b"MIT-MAGIC-COOKIE-1";
+/// How long a freshly spawned window manager gets to claim the root window
+/// before applications are launched into an unmanaged display.
+const WM_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum X11Command {
     Configure {
@@ -134,6 +137,45 @@ fn try_resize_virtual_screen(display: &str, auth: &Path, width: u32, height: u32
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+/// Window managers to try, best first. The first one present on the host wins.
+///
+/// Without a WM the raw X server leaves every window unmapped, undecorated and
+/// unfocused: clients that honour ICCCM/EWMH wait forever for a manager before
+/// drawing. A remote desktop with no WM looks like a black screen, so this is
+/// not cosmetic.
+const WINDOW_MANAGERS: &[&str] = &["openbox", "fluxbox", "twm"];
+
+/// Start a window manager on `display`. Missing managers are skipped, not fatal.
+///
+/// Returns `None` when no candidate exists, in which case windows still render
+/// through the compositor but lose focus, stacking and decorations.
+fn start_window_manager(display_addr: &str, auth: &Path) -> Option<tokio::process::Child> {
+    for candidate in WINDOW_MANAGERS {
+        let spawned = tokio::process::Command::new(candidate)
+            .env("DISPLAY", display_addr)
+            .env("XAUTHORITY", auth)
+            .env("GDK_BACKEND", "x11")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        match spawned {
+            Ok(child) => {
+                debug!(wm = %candidate, display = %display_addr, "window manager started");
+                return Some(child);
+            }
+            Err(error) => {
+                debug!(wm = %candidate, %error, "window manager unavailable");
+            }
+        }
+    }
+    warn!(
+        tried = ?WINDOW_MANAGERS,
+        "no window manager found; windows will be unmanaged (install openbox)"
+    );
+    None
 }
 
 struct KeycodeMapper {
@@ -304,6 +346,11 @@ impl X11Display {
         }
     }
 
+    /// Path to the Xauthority cookie, needed by helper processes (WM, xrdb).
+    fn auth_path(&self) -> PathBuf {
+        self.auth.path().to_path_buf()
+    }
+
     #[cfg(unix)]
     fn connect(&self) -> Result<x11rb::rust_connection::RustConnection, GuiError> {
         use std::os::unix::net::UnixStream;
@@ -346,6 +393,7 @@ pub struct X11Backend {
     pid_to_app: Arc<std::sync::RwLock<HashMap<u32, String>>>,
     processes: Arc<std::sync::RwLock<HashMap<u32, ApplicationProcess>>>,
     xvfb_child: Arc<RwLock<Option<tokio::process::Child>>>,
+    wm_child: Arc<RwLock<Option<tokio::process::Child>>>,
 }
 
 impl X11Backend {
@@ -381,6 +429,7 @@ impl X11Backend {
             pid_to_app,
             processes,
             xvfb_child: Arc::new(RwLock::new(None)),
+            wm_child: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -595,6 +644,20 @@ impl RemoteGuiBackend for X11Backend {
         }
         let display = self.display.get_or_try_init(|| self.start_xvfb()).await?;
         let display_addr = &display.address;
+
+        // A manager must be present before clients map their windows, otherwise
+        // EWMH-aware apps stall waiting for a manager that will never appear.
+        let window_manager_started = {
+            let mut wm = self.wm_child.write().await;
+            if wm
+                .as_mut()
+                .is_none_or(|child| child.try_wait().ok().flatten().is_some())
+            {
+                *wm = start_window_manager(display_addr, &display.auth_path());
+            }
+            wm.is_some()
+        };
+
         let conn = display.connect()?;
         let screen = &conn.setup().roots[0];
         let root = screen.root;
@@ -602,6 +665,44 @@ impl RemoteGuiBackend for X11Backend {
             u32::from(screen.width_in_pixels),
             u32::from(screen.height_in_pixels),
         );
+
+        // A window manager takes a moment to install its EWMH identity after
+        // `spawn()` returns. Applications launched before that point map
+        // unmanaged (and can be adopted seconds later or never), so every
+        // "surface created" wait inherits that delay. Waiting for the manager to
+        // claim the root window makes app launch timing independent of WM
+        // start-up speed.
+        if window_manager_started {
+            let atom = intern_atom(&conn, false, b"_NET_SUPPORTING_WM_CHECK")
+                .map_err(|e| GuiError::ProtocolError(e.to_string()))?
+                .reply()
+                .map_err(|e| GuiError::ProtocolError(e.to_string()))?
+                .atom;
+            let started = Instant::now();
+            let mut ready = false;
+            while started.elapsed() < WM_READY_TIMEOUT {
+                let claimed = get_property(&conn, false, root, atom, AtomEnum::WINDOW, 0, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|reply| reply.value_len >= 1);
+                if claimed {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if ready {
+                debug!(
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "window manager claimed the display"
+                );
+            } else {
+                warn!(
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "window manager never claimed the display; windows will be unmanaged"
+                );
+            }
+        }
 
         composite::query_version(&conn, 0, 4)
             .map_err(|e| GuiError::ProtocolError(e.to_string()))?
@@ -666,6 +767,13 @@ impl RemoteGuiBackend for X11Backend {
             // Largest surface geometry seen so far. The virtual screen only ever
             // grows, because shrinking under a live window would clip it.
             let mut framebuffer_size: (u32, u32) = initial_screen_size;
+            // Safety net for `MapNotify` races: a window manager can map a
+            // client into its frame between our selection and the client's own
+            // map, and then no map event is ever delivered for that window.
+            // Sweeping the root tree on a timer recovers those clients instead
+            // of leaving a running application with no surface.
+            let mut last_reconcile = Instant::now();
+            const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
             while running_clone.load(Ordering::Relaxed) {
                 // Drain incoming commands
@@ -1075,7 +1183,9 @@ impl RemoteGuiBackend for X11Backend {
                 // Poll X11 events
                 while let Ok(Some(event)) = conn.poll_for_event() {
                     match event {
-                        x11rb::protocol::Event::CreateNotify(_c) => {}
+                        x11rb::protocol::Event::CreateNotify(c) => {
+                            debug!(window = c.window, parent = c.parent, "CreateNotify");
+                        }
                         x11rb::protocol::Event::UnmapNotify(u) => {
                             encoders.remove(&u.window);
                             if let Some(win) = tracked_windows.remove(&u.window) {
@@ -1104,6 +1214,13 @@ impl RemoteGuiBackend for X11Backend {
                             }
                         }
                         x11rb::protocol::Event::MapNotify(m) => {
+                            debug!(
+                                window = m.window,
+                                root,
+                                override_redirect = m.override_redirect,
+                                tracked = tracked_windows.len(),
+                                "MapNotify received"
+                            );
                             if m.window != root && !m.override_redirect {
                                 if !tracked_windows.contains_key(&m.window) {
                                     Self::register_window(
@@ -1349,6 +1466,24 @@ impl RemoteGuiBackend for X11Backend {
                         &mut encoders,
                         &frame_tx,
                     );
+                }
+
+                if last_reconcile.elapsed() >= RECONCILE_INTERVAL {
+                    last_reconcile = Instant::now();
+                    for frame in Self::untracked_mapped_windows(&conn, root, &tracked_windows) {
+                        debug!(window = frame, "reconciling window missed by MapNotify");
+                        Self::register_window(
+                            &conn,
+                            frame,
+                            &mut tracked_windows,
+                            &mut damage_to_xid,
+                            &mut xid_to_surface_id,
+                            &mut surface_id_to_xid,
+                            &lifecycle_tx,
+                            &pid_to_app_clone,
+                            &processes_clone,
+                        );
+                    }
                 }
 
                 let current_surfaces: HashMap<String, RemoteSurface> = tracked_windows
@@ -1787,11 +1922,23 @@ impl X11Backend {
         };
 
         if geom.width < 32 || geom.height < 32 {
+            debug!(
+                window = win,
+                width = geom.width,
+                height = geom.height,
+                "MapNotify for undersized window; not registering a surface"
+            );
             return;
         }
 
-        let title = Self::get_window_title(conn, win);
-        let pid = Self::get_window_pid(conn, win);
+        // A window manager reparents real clients into a frame window: MapNotify
+        // then names the frame, which carries none of the client's properties.
+        // Reading identity from the frame loses the title, WM_CLASS and
+        // _NET_WM_PID, so every managed window looked ownerless. Resolve to the
+        // client window first and read everything from there.
+        let (client_win, pid) = Self::resolve_client(conn, win);
+
+        let title = Self::get_window_title(conn, client_win);
         let (matched_pid, app_id) = if let Some(p) = pid {
             let matched_opt = if let Ok(map) = pid_to_app.read() {
                 Self::find_matching_process(p, &map)
@@ -1801,13 +1948,13 @@ impl X11Backend {
             if let Some((mpid, mapp)) = matched_opt {
                 (Some(mpid), mapp)
             } else {
-                let wm_class =
-                    Self::get_window_wm_class(conn, win).unwrap_or_else(|| "x11-app".to_string());
+                let wm_class = Self::get_window_wm_class(conn, client_win)
+                    .unwrap_or_else(|| "x11-app".to_string());
                 (Some(p), wm_class)
             }
         } else {
-            let wm_class =
-                Self::get_window_wm_class(conn, win).unwrap_or_else(|| "x11-app".to_string());
+            let wm_class = Self::get_window_wm_class(conn, client_win)
+                .unwrap_or_else(|| "x11-app".to_string());
             (None, wm_class)
         };
 
@@ -1823,13 +1970,15 @@ impl X11Backend {
             return;
         }
 
-        let _ = change_window_attributes(
+        if let Ok(cookie) = change_window_attributes(
             conn,
             win,
             &ChangeWindowAttributesAux::new().event_mask(
                 EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE | EventMask::PROPERTY_CHANGE,
             ),
-        );
+        ) {
+            let _ = cookie.check();
+        }
 
         let surface_id = format!("x11-win-0x{win:x}-{}", uuid::Uuid::new_v4().simple());
         let state = if is_transient {
@@ -1887,6 +2036,100 @@ impl X11Backend {
         };
 
         let _ = lifecycle_tx.send(SurfaceLifecycleNotification { surface, state });
+    }
+
+    /// Resolves a possibly-WM-created frame window back to the real client window.
+    ///
+    /// A window manager reparents each top-level client into a frame it owns, so
+    /// `MapNotify` names the frame. Frames carry none of the client's identity
+    /// properties (`WM_CLASS`, `_NET_WM_NAME`, `_NET_WM_PID`), which leaves the
+    /// surface untitled and unassociated. Walk down through reparent containers
+    /// to the window that actually holds those properties.
+    /// Resolves a possibly-WM-created frame window back to the real client window.
+    ///
+    /// A window manager reparents each top-level client into a frame it owns, so
+    /// `MapNotify` names the frame. Frames carry none of the client's identity
+    /// properties (`WM_CLASS`, `_NET_WM_NAME`, `_NET_WM_PID`), which leaves the
+    /// surface untitled and unassociated. Search the frame's subtree breadth
+    /// first for the window that actually holds those properties.
+    ///
+    /// This runs on the X11 event loop, so it is a single bounded walk with no
+    /// waiting: a blocking retry loop here starves damage events and stalls the
+    /// first frame of every window.
+    fn resolve_client(conn: &impl RequestConnection, win: u32) -> (u32, Option<u32>) {
+        let mut best: Option<(u32, u32)> = None; // (score, xid)
+        let mut queue = std::collections::VecDeque::from([win]);
+        let mut visited = 0usize;
+        while let Some(current) = queue.pop_front() {
+            if visited >= 64 {
+                break;
+            }
+            visited += 1;
+            let pid = Self::get_window_pid(conn, current);
+            let class = Self::get_window_wm_class(conn, current);
+            let score = u32::from(pid.is_some()) * 2 + u32::from(class.is_some());
+            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, current));
+                if score == 3 {
+                    break;
+                }
+            }
+            if let Ok(cookie) = conn.query_tree(current) {
+                if let Ok(reply) = cookie.reply() {
+                    queue.extend(reply.children.iter().copied());
+                }
+            }
+        }
+        match best {
+            Some((_, xid)) => (xid, Self::get_window_pid(conn, xid)),
+            None => (win, Self::get_window_pid(conn, win)),
+        }
+    }
+
+    /// Lists top-level windows that are mapped but not yet tracked.
+    ///
+    /// `MapNotify` is the normal path, but a client reparented by the window
+    /// manager can be mapped inside a frame whose own map event races our
+    /// selection, and some managers map before the client sets `_NET_WM_PID`.
+    /// Both cases leave a live, visible window with no surface. The event loop
+    /// calls this on a slow timer as a safety net so a missed event cannot
+    /// hide an application forever.
+    fn untracked_mapped_windows(
+        conn: &impl Connection,
+        root: u32,
+        tracked_windows: &HashMap<u32, X11TrackedWindow>,
+    ) -> Vec<u32> {
+        let Ok(cookie) = conn.query_tree(root) else {
+            return Vec::new();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return Vec::new();
+        };
+        let mut pending = Vec::new();
+        for &frame in &reply.children {
+            if tracked_windows.contains_key(&frame) {
+                continue;
+            }
+            let is_mapped = get_window_attributes(conn, frame)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+            if !is_mapped {
+                continue;
+            }
+            // The WM frame is small while the client is still resizing into it;
+            // resolve first so the size check runs against the real client.
+            let (client, _) = Self::resolve_client(conn, frame);
+            if tracked_windows.contains_key(&client) {
+                continue;
+            }
+            if let Ok(Ok(geometry)) = get_geometry(conn, client).map(|c| c.reply()) {
+                if geometry.width >= 32 && geometry.height >= 32 {
+                    pending.push(frame);
+                }
+            }
+        }
+        pending
     }
 
     fn get_window_pid(conn: &impl RequestConnection, win: u32) -> Option<u32> {
@@ -2028,5 +2271,12 @@ impl X11Backend {
 impl Drop for X11Backend {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        // kill_on_drop covers the WM, but an explicit start_kill makes shutdown
+        // deterministic instead of waiting for the runtime to reap the child.
+        if let Ok(mut wm) = self.wm_child.try_write() {
+            if let Some(child) = wm.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
     }
 }

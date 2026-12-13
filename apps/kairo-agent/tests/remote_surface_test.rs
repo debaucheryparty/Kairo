@@ -6,13 +6,65 @@ use kairo_agent::gui::encoder::{
 use kairo_agent::{
     GuiInputEvent, RemoteGuiBackend, StreamCodec, SurfaceLifecycleState, X11Backend,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Every test here starts a real Xvfb plus a window manager, and Cargo runs test
+/// functions in parallel threads. Two X servers coming up at once make each
+/// other's clients fail to map, so the first-frame waits time out. Serialize on
+/// a process-wide guard instead of forcing runners to pass `--test-threads=1`.
+fn x11_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Prints what the backend actually believes when a wait times out.
+///
+/// A bare "timed out" says nothing about whether the application never mapped,
+/// mapped unmanaged, or mapped and was rejected. Without this dump a failing run
+/// costs an hour of guessing.
+async fn dump_backend_state(backend: &X11Backend, label: &str) {
+    let surfaces = backend.list_surfaces().await;
+    let procs = backend.list_processes().await;
+    eprintln!("[{label}] surfaces={} processes={}", surfaces.len(), procs.len());
+    for surface in &surfaces {
+        eprintln!(
+            "  surface id={} app={} {}x{} at ({}, {}) title={:?} pid={:?}",
+            surface.surface_id,
+            surface.app_id,
+            surface.width,
+            surface.height,
+            surface.x,
+            surface.y,
+            surface.title,
+            surface.pid,
+        );
+    }
+    for proc in &procs {
+        eprintln!(
+            "  process pid={} app={} state={} exit={:?} surfaces={:?}",
+            proc.pid, proc.app_id, proc.state, proc.exit_code, proc.surface_ids
+        );
+        let environ = std::fs::read(format!("/proc/{}/environ", proc.pid)).unwrap_or_default();
+        let display = environ
+            .split(|byte| *byte == 0)
+            .find(|entry| entry.starts_with(b"DISPLAY="))
+            .map(|entry| String::from_utf8_lossy(&entry[8..]).to_string());
+        eprintln!("    alive display={display:?}");
+    }
+}
 
 #[tokio::test]
 async fn test_x11_remote_surface_pipeline_end_to_end() {
-    // Distinct preferred displays keep parallel tests off each other's windows
-    // Distinct preferred displays keep parallel tests off each other's windows
-    let backend = X11Backend::new(Some(":150".to_string()));
+    let _serial = x11_test_lock().lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    // Let Xvfb allocate a free display. Pinning :150-:153 made these tests kill
+    // each other: a previous run's stale socket is adopted as a live display, and
+    // Xvfb then fails to start, so the test waits forever on a dead server.
+    let backend = X11Backend::new(None);
 
     // 1. Start the X11 Backend
     if let Err(e) = backend.start().await {
@@ -36,7 +88,7 @@ async fn test_x11_remote_surface_pipeline_end_to_end() {
     assert!(pid > 0, "PID should be positive");
 
     // 3. Verify Surface Creation Lifecycle
-    let notif = tokio::time::timeout(Duration::from_secs(8), async {
+    let notif = match tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let Ok(n) = lifecycle_rx.recv().await {
                 if n.state == SurfaceLifecycleState::Created {
@@ -46,7 +98,13 @@ async fn test_x11_remote_surface_pipeline_end_to_end() {
         }
     })
     .await
-    .expect("Timed out waiting for surface Created event");
+    {
+        Ok(notif) => notif,
+        Err(error) => {
+            dump_backend_state(&backend, "e2e: Created timeout").await;
+            panic!("Timed out waiting for surface Created event: {error:?}");
+        }
+    };
 
     let surface_id = notif.surface.surface_id.clone();
     assert!(surface_id.starts_with("x11-win-0x"));
@@ -134,7 +192,8 @@ async fn test_x11_remote_surface_pipeline_end_to_end() {
 
 #[tokio::test]
 async fn test_generic_process_lifecycle_and_association() {
-    let backend = X11Backend::new(Some(":151".to_string()));
+    let _serial = x11_test_lock().lock().await;
+    let backend = X11Backend::new(None);
     if let Err(e) = backend.start().await {
         eprintln!("Skipping X11 test (Xvfb unavailable: {e:?})");
         return;
@@ -155,7 +214,7 @@ async fn test_generic_process_lifecycle_and_association() {
     assert!(pid1 > 0);
 
     // 2. Wait for surface creation
-    let notif = tokio::time::timeout(Duration::from_secs(8), async {
+    let notif = match tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let Ok(n) = lifecycle_rx.recv().await {
                 if n.state == SurfaceLifecycleState::Created {
@@ -165,7 +224,13 @@ async fn test_generic_process_lifecycle_and_association() {
         }
     })
     .await
-    .expect("Timed out waiting for surface Created event");
+    {
+        Ok(notif) => notif,
+        Err(error) => {
+            dump_backend_state(&backend, "lifecycle: Created timeout").await;
+            panic!("Timed out waiting for surface Created event: {error:?}");
+        }
+    };
 
     let surface_id = notif.surface.surface_id.clone();
     assert!(surface_id.starts_with("x11-win-0x"));
@@ -199,7 +264,12 @@ async fn test_generic_process_lifecycle_and_association() {
 
 #[tokio::test]
 async fn test_latency_measurements() {
-    let backend = X11Backend::new(Some(":152".to_string()));
+    let _serial = x11_test_lock().lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    let backend = X11Backend::new(None);
     if let Err(e) = backend.start().await {
         eprintln!("Skipping X11 test (Xvfb unavailable: {e:?})");
         return;
@@ -220,7 +290,7 @@ async fn test_latency_measurements() {
         .await
         .expect("Failed to spawn app");
 
-    let notif = tokio::time::timeout(Duration::from_secs(8), async {
+    let notif = match tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             if let Ok(n) = lifecycle_rx.recv().await {
                 if n.state == SurfaceLifecycleState::Created {
@@ -230,7 +300,13 @@ async fn test_latency_measurements() {
         }
     })
     .await
-    .expect("Timed out waiting for surface Created event");
+    {
+        Ok(notif) => notif,
+        Err(error) => {
+            dump_backend_state(&backend, "latency: Created timeout").await;
+            panic!("Timed out waiting for surface Created event: {error:?}");
+        }
+    };
 
     let surface_id = notif.surface.surface_id.clone();
     let t_surface_created = t_spawn_start.elapsed();
@@ -411,12 +487,13 @@ async fn test_latency_measurements() {
 
 #[tokio::test]
 async fn test_x11_h264_streaming_unicode_touch_and_keyframe_recovery() {
+    let _serial = x11_test_lock().lock().await;
     if !is_ffmpeg_x264_available() {
         eprintln!("Skipping X11 H.264 test: ffmpeg libx264 unavailable");
         return;
     }
 
-    let backend = X11Backend::with_codec(Some(":153".to_string()), StreamCodec::H264);
+    let backend = X11Backend::with_codec(None, StreamCodec::H264);
     if let Err(e) = backend.start().await {
         eprintln!("Skipping X11 H.264 test (Xvfb unavailable: {e:?})");
         return;
