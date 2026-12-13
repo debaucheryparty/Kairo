@@ -24,6 +24,7 @@ use manifest::dependency_parts;
 use registry::{PackageReceipt, PackageRegistry};
 use tracing::warn;
 
+pub use kairo_bridge::package::PackageDesktopEntry;
 pub use manifest::{ArtifactKind, PackageManifest};
 
 pub struct PackageApi {
@@ -98,6 +99,17 @@ impl PackageApi {
                     .collect())
             }
         }
+    }
+
+    /// Read the host package database for this package's desktop entries.
+    pub fn installed_desktop_entries(
+        &self,
+        package_name: &str,
+    ) -> Result<Vec<PackageDesktopEntry>, CoreError> {
+        Ok(self
+            .adapter
+            .packages()
+            .installed_desktop_entries(package_name)?)
     }
 
     pub fn install(
@@ -231,6 +243,7 @@ impl PackageApi {
             },
             installed_packages: installed,
             failed_packages: failed,
+            app_results: Vec::new(),
         })
     }
 

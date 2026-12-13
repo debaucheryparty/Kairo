@@ -6,16 +6,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kairo_protocol::v1::{
-    Architecture, AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest,
-    AuthIssueTokenResponse, AuthRevokeTokenRequest, AuthRevokeTokenResponse,
-    CloseNotificationRequest, CloseNotificationResponse, ClosePtyRequest, CloseSurfaceRequest,
-    CloseSurfaceResponse, ConfigureSurfaceRequest, ConfigureSurfaceResponse, CoreAuditListRequest,
-    CoreAuditListResponse, CoreConfigRequest, CoreConfigResponse, CoreManagedPackagesRequest,
-    CoreManagedPackagesResponse, CoreManagedServiceActionRequest, CoreManagedServiceActionResponse,
-    CoreManagedServicesRequest, CoreManagedServicesResponse, CoreStatusRequest, CoreStatusResponse,
-    CreatePtyRequest, CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, DisplayServer,
-    FileType, FocusSurfaceRequest, FocusSurfaceResponse, FsTarget, GetMetricsRequest,
-    GetMetricsResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
+    AppListScope, ApplyOsImageUpdateRequest, ApplyOsImageUpdateResponse, Architecture,
+    AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest, AuthIssueTokenResponse,
+    AuthRevokeTokenRequest, AuthRevokeTokenResponse, CheckOsImageUpdateRequest,
+    CheckOsImageUpdateResponse, CloseNotificationRequest, CloseNotificationResponse,
+    ClosePtyRequest, CloseSurfaceRequest, CloseSurfaceResponse, ConfigureSurfaceRequest,
+    ConfigureSurfaceResponse, CoreAuditListRequest, CoreAuditListResponse, CoreConfigRequest,
+    CoreConfigResponse, CoreManagedPackagesRequest, CoreManagedPackagesResponse,
+    CoreManagedServiceActionRequest, CoreManagedServiceActionResponse, CoreManagedServicesRequest,
+    CoreManagedServicesResponse, CoreStatusRequest, CoreStatusResponse, CreatePtyRequest,
+    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, DisplayServer, FileType,
+    FocusSurfaceRequest, FocusSurfaceResponse, FsTarget, GetMetricsRequest, GetMetricsResponse,
+    GetOsImageRequest, GetOsImageResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
     InstallPackagesResponse, InvokeNotificationActionRequest, InvokeNotificationActionResponse,
     KairoError, KillProcessRequest, LaunchAppRequest, LaunchAppResponse, ListAppsRequest,
     ListAppsResponse, ListDirectoryRequest, ListDirectoryResponse, ListMediaPlayersRequest,
@@ -24,10 +26,10 @@ use kairo_protocol::v1::{
     ListPtysRequest, ListPtysResponse, ListServicesRequest, ListServicesResponse,
     ListSurfacesRequest, ListSurfacesResponse, ManageServiceRequest, ManageServiceResponse,
     MediaControlAction, MediaControlRequest, MediaControlResponse, MediaStateChangeEvent,
-    NotificationEvent, NotificationUrgency, OsFamily, PlaybackState, ProcessState, PtyInput,
-    PtyOutput, ReadFileRequest, ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse,
-    RequestKeyframeRequest, ResizePtyRequest, ServiceAction, SurfaceFrame, SurfaceInputEvent,
-    SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
+    NotificationEvent, NotificationUrgency, OsFamily, OsImageChangedEvent, PlaybackState,
+    ProcessState, PtyInput, PtyOutput, ReadFileRequest, ReadFileResponse, RemovePackagesRequest,
+    RemovePackagesResponse, RequestKeyframeRequest, ResizePtyRequest, ServiceAction, SurfaceFrame,
+    SurfaceInputEvent, SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode};
 use prost::Message as ProstMessage;
@@ -40,11 +42,14 @@ use tracing::{debug, warn};
 use crate::error::FfiError;
 use crate::tls::{BoxedWsStream, connect_websocket, ws_binary};
 use crate::types::{
-    FfiActionResult, FfiClientEvent, FfiConnectionConfig, FfiCoreStatus, FfiFileEntry, FfiFsScope,
-    FfiHandshakeInfo, FfiIssuedToken, FfiLaunchResult, FfiLinuxApp, FfiMediaPlayerInfo,
-    FfiNotificationInfo, FfiPackageInfo, FfiPackageListResult, FfiProcessInfo, FfiPtyInfo,
-    FfiReadFileResult, FfiRemoteSurface, FfiServiceAction, FfiServiceInfo, FfiServiceListResult,
-    FfiSurfaceInput, FfiSystemMetrics, FfiSystemProfile, FfiWriteFileResult, KairoEventListener,
+    FfiActionResult, FfiAppListScope, FfiClientEvent, FfiConfigureSurfaceResponse,
+    FfiConnectionConfig, FfiCoreStatus, FfiFileEntry, FfiFsScope, FfiGetOsImageResult,
+    FfiHandshakeInfo, FfiInstallPackagesResponse, FfiIssuedToken, FfiLaunchResult, FfiLinuxApp,
+    FfiMediaPlayerInfo, FfiMobileViewport, FfiNotificationInfo, FfiOsImageApplyResult,
+    FfiOsImageUpdateCheck, FfiPackageAppResult, FfiPackageInfo, FfiPackageListResult,
+    FfiProcessInfo, FfiPtyInfo, FfiReadFileResult, FfiRemoteSurface, FfiServiceAction,
+    FfiServiceInfo, FfiServiceListResult, FfiSurfaceInput, FfiSystemMetrics, FfiSystemProfile,
+    FfiWriteFileResult, KairoEventListener,
 };
 use crate::video::{FrameAcceptDecision, SurfaceJitterTracker};
 
@@ -312,11 +317,25 @@ impl KairoClient {
     // -------------------------------------------------------------------------
 
     pub fn list_apps(&self) -> Result<Vec<FfiLinuxApp>, FfiError> {
-        let resp: ListAppsResponse = self.rpc(Opcode::AppList, &ListAppsRequest {})?;
+        self.list_apps_scoped(FfiAppListScope::Catalog)
+    }
+
+    pub fn list_apps_scoped(&self, scope: FfiAppListScope) -> Result<Vec<FfiLinuxApp>, FfiError> {
+        let resp: ListAppsResponse = self.rpc(
+            Opcode::AppList,
+            &ListAppsRequest {
+                scope: AppListScope::from(scope) as i32,
+            },
+        )?;
         Ok(resp
             .apps
             .into_iter()
             .map(|a| FfiLinuxApp {
+                origin: a.origin().into(),
+                visibility: a.visibility().into(),
+                launch_mode: a.launch_mode().into(),
+                native_screen_id: a.native_screen_id,
+                adapter_profile: a.adapter_profile,
                 app_id: a.app_id,
                 name: a.name,
                 generic_name: a.generic_name,
@@ -339,14 +358,47 @@ impl KairoClient {
         args: Vec<String>,
         working_directory: String,
     ) -> Result<FfiLaunchResult, FfiError> {
+        self.launch_app_with_viewport(
+            app_id,
+            exec,
+            args,
+            working_directory,
+            None,
+            None,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    pub fn launch_app_with_viewport(
+        &self,
+        app_id: String,
+        exec: String,
+        args: Vec<String>,
+        working_directory: String,
+        mobile_mode: Option<bool>,
+        viewport: Option<FfiMobileViewport>,
+        binding_id: String,
+        revision: String,
+    ) -> Result<FfiLaunchResult, FfiError> {
         let req = LaunchAppRequest {
             app_id,
             exec,
             args,
             working_directory,
+            mobile_mode,
+            viewport: viewport.map(Into::into),
+            binding_id,
+            revision,
         };
         let resp: LaunchAppResponse = self.rpc(Opcode::AppLaunch, &req)?;
         Ok(FfiLaunchResult {
+            launch_mode: resp.launch_mode().into(),
+            native_screen_id: resp.native_screen_id,
+            adapter_profile: resp.adapter_profile,
+            launch_id: resp.launch_id,
+            applied_viewport: resp.applied_viewport.map(Into::into),
+            geometry_revision: resp.geometry_revision,
             surface_id: resp.surface_id,
             process_id: resp.process_id,
             state: resp.state,
@@ -364,6 +416,8 @@ impl KairoClient {
                 title: s.title,
                 width: s.width,
                 height: s.height,
+                launch_id: s.launch_id,
+                geometry_revision: s.geometry_revision,
                 backend: s.backend,
                 state: s.state,
             })
@@ -382,6 +436,7 @@ impl KairoClient {
             delta_y: input.delta_y,
             text: input.text,
             pointer_id: input.pointer_id,
+            geometry_revision: input.geometry_revision,
         };
         self.send_oneway(Opcode::SurfaceInput, &req)
     }
@@ -396,6 +451,33 @@ impl KairoClient {
         scale_dpi: u32,
         orientation: String,
     ) -> Result<bool, FfiError> {
+        Ok(self
+            .configure_surface_with_viewport(
+                surface_id,
+                x,
+                y,
+                width,
+                height,
+                scale_dpi,
+                orientation,
+                None,
+                None,
+            )?
+            .success)
+    }
+
+    pub fn configure_surface_with_viewport(
+        &self,
+        surface_id: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale_dpi: u32,
+        orientation: String,
+        mobile_mode: Option<bool>,
+        viewport: Option<FfiMobileViewport>,
+    ) -> Result<FfiConfigureSurfaceResponse, FfiError> {
         let req = ConfigureSurfaceRequest {
             surface_id,
             x,
@@ -404,9 +486,15 @@ impl KairoClient {
             height,
             scale_dpi,
             orientation,
+            mobile_mode,
+            viewport: viewport.map(Into::into),
         };
         let resp: ConfigureSurfaceResponse = self.rpc(Opcode::SurfaceConfigure, &req)?;
-        Ok(resp.success)
+        Ok(FfiConfigureSurfaceResponse {
+            success: resp.success,
+            applied_viewport: resp.applied_viewport.map(Into::into),
+            geometry_revision: resp.geometry_revision,
+        })
     }
 
     pub fn focus_surface(&self, surface_id: String) -> Result<bool, FfiError> {
@@ -711,10 +799,7 @@ impl KairoClient {
         &self,
         package_names: Vec<String>,
     ) -> Result<FfiActionResult, FfiError> {
-        let resp: InstallPackagesResponse = self.rpc(
-            Opcode::PackageInstall,
-            &InstallPackagesRequest { package_names },
-        )?;
+        let resp = self.install_packages_detailed(package_names)?;
         let details_json = serde_json::json!({
             "installed_packages": resp.installed_packages,
             "failed_packages": resp.failed_packages,
@@ -724,6 +809,31 @@ impl KairoClient {
             success: resp.success,
             message: resp.message,
             details_json,
+        })
+    }
+
+    pub fn install_packages_detailed(
+        &self,
+        package_names: Vec<String>,
+    ) -> Result<FfiInstallPackagesResponse, FfiError> {
+        let resp: InstallPackagesResponse = self.rpc(
+            Opcode::PackageInstall,
+            &InstallPackagesRequest { package_names },
+        )?;
+        Ok(FfiInstallPackagesResponse {
+            success: resp.success,
+            message: resp.message,
+            installed_packages: resp.installed_packages,
+            failed_packages: resp.failed_packages,
+            app_results: resp
+                .app_results
+                .into_iter()
+                .map(|result| FfiPackageAppResult {
+                    status: result.status().into(),
+                    package_name: result.package_name,
+                    app_ids: result.app_ids,
+                })
+                .collect(),
         })
     }
 
@@ -747,6 +857,61 @@ impl KairoClient {
     // -------------------------------------------------------------------------
     // Kairo Core Userspace, Config, Audit & Auth
     // -------------------------------------------------------------------------
+
+    pub fn get_os_image(
+        &self,
+        if_none_match_revision: String,
+    ) -> Result<FfiGetOsImageResult, FfiError> {
+        let resp: GetOsImageResponse = self.rpc(
+            Opcode::GetOsImage,
+            &GetOsImageRequest {
+                if_none_match_revision,
+                ..Default::default()
+            },
+        )?;
+        Ok(FfiGetOsImageResult {
+            unchanged: resp.unchanged,
+            snapshot: resp.snapshot.map(Into::into),
+        })
+    }
+
+    pub fn check_os_image_update(
+        &self,
+        image_id: String,
+        client_version_code: u64,
+        manifest_url: String,
+    ) -> Result<FfiOsImageUpdateCheck, FfiError> {
+        let resp: CheckOsImageUpdateResponse = self.rpc(
+            Opcode::CheckOsImageUpdate,
+            &CheckOsImageUpdateRequest {
+                image_id,
+                client_version_code,
+                manifest_url,
+            },
+        )?;
+        Ok(resp.into())
+    }
+
+    pub fn apply_os_image_update(
+        &self,
+        image_id: String,
+        expected_active_manifest_digest: String,
+        candidate_manifest_digest: String,
+        manifest_url: String,
+        custom_image_json: String,
+    ) -> Result<FfiOsImageApplyResult, FfiError> {
+        let resp: ApplyOsImageUpdateResponse = self.rpc(
+            Opcode::ApplyOsImageUpdate,
+            &ApplyOsImageUpdateRequest {
+                image_id,
+                expected_active_manifest_digest,
+                candidate_manifest_digest,
+                manifest_url,
+                custom_image_json,
+            },
+        )?;
+        Ok(resp.into())
+    }
 
     pub fn core_status(&self) -> Result<FfiCoreStatus, FfiError> {
         let resp: CoreStatusResponse = self.rpc(Opcode::CoreStatus, &CoreStatusRequest {})?;
@@ -1189,6 +1354,7 @@ async fn handle_incoming_event(
                             is_full_frame: frame.is_full_frame,
                             is_keyframe: frame.is_keyframe,
                             fps_hint: frame.fps_hint,
+                            geometry_revision: frame.geometry_revision,
                         },
                         events_ref,
                         listener_ref,
@@ -1247,6 +1413,8 @@ async fn handle_incoming_event(
                         parent_id: ev.parent_id,
                         is_transient: ev.is_transient,
                         app_id: ev.app_id,
+                        launch_id: ev.launch_id,
+                        geometry_revision: ev.geometry_revision,
                     },
                     events_ref,
                     listener_ref,
@@ -1259,6 +1427,17 @@ async fn handle_incoming_event(
                     FfiClientEvent::TerminalOutput {
                         pty_id: ev.pty_id,
                         data: ev.data,
+                    },
+                    events_ref,
+                    listener_ref,
+                );
+            }
+        }
+        Opcode::OsImageChanged => {
+            if let Ok(event) = OsImageChangedEvent::decode(msg.payload) {
+                dispatch_event(
+                    FfiClientEvent::OsImageChanged {
+                        event: event.into(),
                     },
                     events_ref,
                     listener_ref,

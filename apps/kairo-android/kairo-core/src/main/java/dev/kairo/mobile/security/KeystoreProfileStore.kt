@@ -19,6 +19,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class KeystoreProfileStore(context: Context) {
+    internal val appContext: Context = context.applicationContext
     private val storeFile = File(context.filesDir, PROFILE_FILE_NAME)
     private val cloudStoreFile = File(context.filesDir, CLOUD_ACCOUNTS_FILE_NAME)
     private val writeLock = Any()

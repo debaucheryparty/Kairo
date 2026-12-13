@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use tokio::sync::broadcast::error::RecvError;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -145,6 +147,95 @@ pub struct SurfaceDamageFrame {
     pub fps_hint: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplaySize {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
+impl DisplaySize {
+    pub(crate) const DESKTOP: Self = Self {
+        width: 1280,
+        height: 720,
+        dpi: 96,
+    };
+    pub(crate) const MOBILE: Self = Self {
+        width: 800,
+        height: 1600,
+        dpi: 192,
+    };
+}
+
+#[derive(Debug)]
+pub struct SurfaceConfiguration<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub display: DisplaySize,
+    pub orientation: &'a str,
+}
+
+pub(crate) fn toolkit_scale_env(dpi: u32) -> [(&'static str, String); 4] {
+    let scale = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
+    let gtk_scale = scale.round();
+    [
+        ("GDK_SCALE", format!("{gtk_scale:.0}")),
+        ("GDK_DPI_SCALE", format!("{:.4}", scale / gtk_scale)),
+        ("QT_SCALE_FACTOR", format!("{scale:.2}")),
+        ("QT_FONT_DPI", "96".into()),
+    ]
+}
+
+/// The version is captured on the backend worker alongside its frame or event.
+/// Legacy subscribers still receive the original public backend types.
+pub enum SurfaceSubscription<T> {
+    Versioned(broadcast::Receiver<(T, u64)>),
+    Legacy(broadcast::Receiver<T>),
+}
+
+impl<T: Clone> SurfaceSubscription<T> {
+    pub(crate) async fn recv(&mut self) -> Result<(T, u64), RecvError> {
+        match self {
+            Self::Versioned(receiver) => receiver.recv().await,
+            Self::Legacy(receiver) => receiver.recv().await.map(|event| (event, 1)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SurfaceEvents<T> {
+    legacy: broadcast::Sender<T>,
+    versioned: broadcast::Sender<(T, u64)>,
+}
+
+impl<T: Clone> SurfaceEvents<T> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            legacy: broadcast::channel(capacity).0,
+            versioned: broadcast::channel(capacity).0,
+        }
+    }
+
+    pub(crate) fn send(&self, event: T, revision: u64) {
+        if self.legacy.receiver_count() > 0 {
+            if self.versioned.receiver_count() == 0 {
+                let _ = self.legacy.send(event);
+                return;
+            }
+            let _ = self.legacy.send(event.clone());
+        }
+        let _ = self.versioned.send((event, revision));
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<T> {
+        self.legacy.subscribe()
+    }
+
+    pub(crate) fn subscribe_versioned(&self) -> SurfaceSubscription<T> {
+        SurfaceSubscription::Versioned(self.versioned.subscribe())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GuiInputEvent {
     MouseMove {
@@ -194,6 +285,11 @@ pub trait RemoteGuiBackend: Send + Sync {
     /// Launch or connect the GUI backend display server
     async fn start(&self) -> Result<(), GuiError>;
 
+    /// Prepare private display geometry before spawning an application.
+    async fn prepare_display(&self, _display: DisplaySize) -> Result<(), GuiError> {
+        self.start().await
+    }
+
     /// Spawn a GUI application under this backend
     async fn spawn_app(
         &self,
@@ -242,6 +338,28 @@ pub trait RemoteGuiBackend: Send + Sync {
             .await
     }
 
+    async fn configure_geometry(
+        &self,
+        surface_id: &str,
+        config: SurfaceConfiguration<'_>,
+    ) -> Result<u64, GuiError> {
+        self.configure_surface_display(
+            surface_id,
+            config.x,
+            config.y,
+            config.display.width,
+            config.display.height,
+            config.display.dpi,
+            config.orientation,
+        )
+        .await?;
+        Ok(self.surface_geometry_revision(surface_id).await)
+    }
+
+    async fn surface_geometry_revision(&self, _surface_id: &str) -> u64 {
+        1
+    }
+
     /// Update negotiated video codec (`raw_rgba` or `h264`)
     async fn set_stream_codec(&self, _codec: StreamCodec) -> Result<(), GuiError> {
         Ok(())
@@ -257,6 +375,18 @@ pub trait RemoteGuiBackend: Send + Sync {
 
     /// Forward mouse / keyboard / touch / IME input to the surface
     async fn send_input(&self, surface_id: &str, event: GuiInputEvent) -> Result<(), GuiError>;
+
+    async fn send_input_at(
+        &self,
+        surface_id: &str,
+        event: GuiInputEvent,
+        revision: u64,
+    ) -> Result<(), GuiError> {
+        if revision == 0 || revision == self.surface_geometry_revision(surface_id).await {
+            self.send_input(surface_id, event).await?;
+        }
+        Ok(())
+    }
 
     /// Close / destroy a remote surface
     async fn close_surface(&self, surface_id: &str) -> Result<bool, GuiError>;
@@ -280,6 +410,14 @@ pub trait RemoteGuiBackend: Send + Sync {
 
     /// Subscribe to surface lifecycle events
     fn subscribe_lifecycle(&self) -> broadcast::Receiver<SurfaceLifecycleNotification>;
+
+    fn subscribe_versioned_frames(&self) -> SurfaceSubscription<SurfaceDamageFrame> {
+        SurfaceSubscription::Legacy(self.subscribe_frames())
+    }
+
+    fn subscribe_versioned_lifecycle(&self) -> SurfaceSubscription<SurfaceLifecycleNotification> {
+        SurfaceSubscription::Legacy(self.subscribe_lifecycle())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

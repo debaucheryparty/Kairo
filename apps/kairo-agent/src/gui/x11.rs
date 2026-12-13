@@ -598,6 +598,10 @@ impl RemoteGuiBackend for X11Backend {
         let conn = display.connect()?;
         let screen = &conn.setup().roots[0];
         let root = screen.root;
+        let initial_screen_size = (
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        );
 
         composite::query_version(&conn, 0, 4)
             .map_err(|e| GuiError::ProtocolError(e.to_string()))?
@@ -659,6 +663,9 @@ impl RemoteGuiBackend for X11Backend {
             let mut damage_to_xid: HashMap<u32, u32> = HashMap::new();
             let mut xid_to_surface_id: HashMap<u32, String> = HashMap::new();
             let mut surface_id_to_xid: HashMap<String, u32> = HashMap::new();
+            // Largest surface geometry seen so far. The virtual screen only ever
+            // grows, because shrinking under a live window would clip it.
+            let mut framebuffer_size: (u32, u32) = initial_screen_size;
 
             while running_clone.load(Ordering::Relaxed) {
                 // Drain incoming commands
@@ -680,13 +687,23 @@ impl RemoteGuiBackend for X11Backend {
                                     apply_xrdb_dpi_blocking(&display_name, &auth_path, scale_dpi);
                                 }
                             }
-                            if width >= 1920 || height >= 1080 {
+                            // Grow the virtual screen to fit the surface, regardless
+                            // of orientation. A portrait phone surface (e.g. 800x1600)
+                            // must not be letterboxed into a 1920x1080 desktop.
+                            let needed_w = width.max(framebuffer_size.0);
+                            let needed_h = height.max(framebuffer_size.1);
+                            if needed_w > framebuffer_size.0 || needed_h > framebuffer_size.1 {
+                                framebuffer_size = (needed_w, needed_h);
                                 try_resize_virtual_screen(
                                     &display_name,
                                     &auth_path,
-                                    width.max(1920),
-                                    height.max(1080),
+                                    needed_w,
+                                    needed_h,
                                 );
+                                // A screen size change invalidates every cached frame.
+                                for win in tracked_windows.values_mut() {
+                                    win.needs_full_frame = true;
+                                }
                             }
                             if let Some(&xid) = surface_id_to_xid.get(&surface_id) {
                                 let values = ConfigureWindowAux::new()

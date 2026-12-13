@@ -150,6 +150,14 @@ impl PackageOps for DnfPackageManager {
         Ok(packages)
     }
 
+    #[cfg(target_os = "linux")]
+    fn installed_desktop_entries(
+        &self,
+        package_name: &str,
+    ) -> Result<Vec<crate::traits::PackageDesktopEntry>, BridgeError> {
+        super::desktop::query(self.runner.as_ref(), "rpm", "-ql", package_name)
+    }
+
     fn install_packages(
         &self,
         package_names: &[&str],
@@ -170,6 +178,7 @@ impl PackageOps for DnfPackageManager {
                 message: format!("successfully installed: {}", package_names.join(", ")),
                 installed_packages: package_names.iter().map(|s| s.to_string()).collect(),
                 failed_packages: Vec::new(),
+                app_results: Vec::new(),
             })
         } else {
             Ok(InstallPackagesResponse {
@@ -177,6 +186,7 @@ impl PackageOps for DnfPackageManager {
                 message: failure_message("dnf install", &output),
                 installed_packages: Vec::new(),
                 failed_packages: package_names.iter().map(|s| s.to_string()).collect(),
+                app_results: Vec::new(),
             })
         }
     }

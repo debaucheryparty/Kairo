@@ -429,6 +429,7 @@ impl PackageOps for WingetPackageManager {
             message,
             installed_packages: installed,
             failed_packages: failed,
+            app_results: Vec::new(),
         })
     }
 

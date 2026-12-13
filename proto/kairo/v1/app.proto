@@ -2,6 +2,43 @@ syntax = "proto3";
 
 package kairo.v1;
 
+enum AppOrigin {
+  APP_ORIGIN_UNSPECIFIED = 0;
+  APP_ORIGIN_CORE = 1;
+  APP_ORIGIN_USER_INSTALLED = 2;
+  APP_ORIGIN_SYSTEM_UTILITY = 3;
+  APP_ORIGIN_CURATED = 4;
+}
+
+enum AppVisibility {
+  APP_VISIBILITY_UNSPECIFIED = 0;
+  APP_VISIBILITY_HOME = 1;
+  APP_VISIBILITY_LIBRARY = 2;
+  APP_VISIBILITY_HIDDEN = 3;
+}
+
+enum AppLaunchMode {
+  APP_LAUNCH_MODE_UNSPECIFIED = 0;
+  APP_LAUNCH_MODE_NATIVE_TERMINAL = 1;
+  APP_LAUNCH_MODE_NATIVE_FILES = 2;
+  APP_LAUNCH_MODE_NATIVE_BROWSER = 3;
+  APP_LAUNCH_MODE_NATIVE_UI = 4;
+  APP_LAUNCH_MODE_MOBILE_SURFACE_STREAM = 5;
+}
+
+enum AppListScope {
+  APP_LIST_SCOPE_UNSPECIFIED = 0;
+  APP_LIST_SCOPE_HOME = 1;
+  APP_LIST_SCOPE_LIBRARY = 2;
+  APP_LIST_SCOPE_CATALOG = 3;
+}
+
+message MobileViewport {
+  uint32 width_dp = 1;
+  uint32 height_dp = 2;
+  uint32 scale_milli = 3;
+}
+
 message LinuxApp {
   string app_id = 1;
   string name = 2;
@@ -14,9 +51,16 @@ message LinuxApp {
   bytes icon_png = 9;
   string platform = 10;
   string app_kind = 11;
+  AppOrigin origin = 12;
+  AppVisibility visibility = 13;
+  AppLaunchMode launch_mode = 14;
+  string native_screen_id = 15;
+  string adapter_profile = 16;
 }
 
-message ListAppsRequest {}
+message ListAppsRequest {
+  AppListScope scope = 1;
+}
 
 message ListAppsResponse {
   repeated LinuxApp apps = 1;
@@ -27,12 +71,22 @@ message LaunchAppRequest {
   string exec = 2;
   repeated string args = 3;
   string working_directory = 4;
+  optional bool mobile_mode = 5;
+  MobileViewport viewport = 6;
+  string binding_id = 7;
+  string revision = 8;
 }
 
 message LaunchAppResponse {
   string surface_id = 1;
   string process_id = 2;
   string state = 3;
+  AppLaunchMode launch_mode = 4;
+  string native_screen_id = 5;
+  string adapter_profile = 6;
+  string launch_id = 7;
+  MobileViewport applied_viewport = 8;
+  uint64 geometry_revision = 9;
 }
 
 message RemoteSurface {
@@ -43,6 +97,8 @@ message RemoteSurface {
   uint32 height = 5;
   string backend = 6;
   string state = 7;
+  string launch_id = 8;
+  uint64 geometry_revision = 9;
 }
 
 message SurfaceInputEvent {
@@ -56,6 +112,7 @@ message SurfaceInputEvent {
   int32 delta_y = 8;
   string text = 9;
   uint32 pointer_id = 10;
+  uint64 geometry_revision = 11;
 }
 
 message SurfaceFrame {
@@ -71,6 +128,7 @@ message SurfaceFrame {
   bool is_full_frame = 10;
   bool is_keyframe = 11;
   uint32 fps_hint = 12;
+  uint64 geometry_revision = 13;
 }
 
 message RequestKeyframeRequest {
@@ -93,10 +151,14 @@ message ConfigureSurfaceRequest {
   uint32 height = 5;
   uint32 scale_dpi = 6;
   string orientation = 7;
+  optional bool mobile_mode = 8;
+  MobileViewport viewport = 9;
 }
 
 message ConfigureSurfaceResponse {
   bool success = 1;
+  MobileViewport applied_viewport = 2;
+  uint64 geometry_revision = 3;
 }
 
 message FocusSurfaceRequest {
@@ -118,6 +180,8 @@ message SurfaceLifecycleEvent {
   string parent_id = 8;
   bool is_transient = 9;
   string app_id = 10;
+  string launch_id = 11;
+  uint64 geometry_revision = 12;
 }
 
 message ListSurfacesRequest {}

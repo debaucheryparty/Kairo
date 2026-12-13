@@ -92,6 +92,14 @@ impl PackageOps for AptPackageManager {
         Ok(packages)
     }
 
+    #[cfg(target_os = "linux")]
+    fn installed_desktop_entries(
+        &self,
+        package_name: &str,
+    ) -> Result<Vec<crate::traits::PackageDesktopEntry>, BridgeError> {
+        super::desktop::query(self.runner.as_ref(), "dpkg", "-L", package_name)
+    }
+
     fn install_packages(
         &self,
         package_names: &[&str],
@@ -128,6 +136,7 @@ impl PackageOps for AptPackageManager {
                 message: format!("successfully installed: {}", package_names.join(", ")),
                 installed_packages: package_names.iter().map(|s| s.to_string()).collect(),
                 failed_packages: Vec::new(),
+                app_results: Vec::new(),
             })
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -136,6 +145,7 @@ impl PackageOps for AptPackageManager {
                 message: stderr,
                 installed_packages: Vec::new(),
                 failed_packages: package_names.iter().map(|s| s.to_string()).collect(),
+                app_results: Vec::new(),
             })
         }
     }

@@ -4,6 +4,7 @@ use kairo_protocol::v1::{
     InstallPackagesResponse, InstalledPackage, ManageServiceResponse, ProcessInfo,
     RemovePackagesResponse, ServiceAction, SystemService,
 };
+use std::path::PathBuf;
 
 pub trait ServiceOps: Send + Sync {
     fn manager_name(&self) -> &'static str;
@@ -16,10 +17,23 @@ pub trait ServiceOps: Send + Sync {
     ) -> Result<ManageServiceResponse, BridgeError>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackageDesktopEntry {
+    /// Freedesktop desktop-file ID without the .desktop suffix.
+    pub desktop_id: String,
+    pub path: PathBuf,
+}
+
 pub trait PackageOps: Send + Sync {
     fn manager_name(&self) -> &'static str;
     fn is_available(&self) -> bool;
     fn list_installed(&self, filter: Option<&str>) -> Result<Vec<InstalledPackage>, BridgeError>;
+    fn installed_desktop_entries(
+        &self,
+        _package_name: &str,
+    ) -> Result<Vec<PackageDesktopEntry>, BridgeError> {
+        Ok(Vec::new())
+    }
     fn install_packages(
         &self,
         package_names: &[&str],

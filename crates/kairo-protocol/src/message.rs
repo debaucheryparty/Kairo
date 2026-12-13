@@ -101,6 +101,10 @@ pub enum Opcode {
     CoreAuditList = 136,
     AuthIssueToken = 140,
     AuthRevokeToken = 141,
+    GetOsImage = 150,
+    CheckOsImageUpdate = 151,
+    ApplyOsImageUpdate = 152,
+    OsImageChanged = 153,
 }
 
 impl Opcode {
@@ -166,6 +170,10 @@ impl Opcode {
             136 => Some(Self::CoreAuditList),
             140 => Some(Self::AuthIssueToken),
             141 => Some(Self::AuthRevokeToken),
+            150 => Some(Self::GetOsImage),
+            151 => Some(Self::CheckOsImageUpdate),
+            152 => Some(Self::ApplyOsImageUpdate),
+            153 => Some(Self::OsImageChanged),
             _ => None,
         }
     }
@@ -298,6 +306,19 @@ impl KairoMessage {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_image_opcodes_roundtrip() {
+        for (opcode, value) in [
+            (Opcode::GetOsImage, 150),
+            (Opcode::CheckOsImageUpdate, 151),
+            (Opcode::ApplyOsImageUpdate, 152),
+            (Opcode::OsImageChanged, 153),
+        ] {
+            assert_eq!(opcode.as_u16(), value);
+            assert_eq!(Opcode::from_u16(value), Some(opcode));
+        }
+    }
 
     #[test]
     fn test_encode_decode_roundtrip() {

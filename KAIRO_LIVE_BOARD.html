@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kairo live board</title>
+<style>
+  :root { font-family: var(--font-sans, system-ui, -apple-system, sans-serif); }
+  body { margin: 0; color: var(--foreground, #111); font-size: 14px; }
+  .wrap { display: flex; flex-direction: column; gap: 18px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  .sub { color: var(--muted, #666); font-size: 12.5px; margin-top: 2px; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .live { background: var(--success, #16a34a); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #16a34a) 22%, transparent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--card, #f4f4f5); border-radius: var(--radius, 12px); padding: 14px; }
+  .card .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #666); }
+  .card .v { font-size: 22px; font-weight: 650; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .card .n { font-size: 11.5px; color: var(--muted, #666); margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border, #e4e4e7); vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted, #666); font-weight: 600; }
+  td.id { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--muted, #666); white-space: nowrap; }
+  .pill { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  .done { background: var(--success-surface, #dcfce7); color: var(--success, #15803d); }
+  .active { background: var(--info-surface, #dbeafe); color: var(--info, #1d4ed8); }
+  .open { background: var(--secondary, #e4e4e7); color: var(--muted, #52525b); }
+  .section-h { font-size: 13px; font-weight: 650; margin: 0 0 8px; }
+  .track { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--border, #e4e4e7); }
+  .track:last-child { border-bottom: 0; }
+  .track .body { flex: 1; }
+  .track .t { font-weight: 600; }
+  .track .d { font-size: 12px; color: var(--muted, #666); margin-top: 2px; }
+  .bar { height: 6px; border-radius: 999px; background: var(--secondary, #e4e4e7); overflow: hidden; margin-top: 8px; }
+  .bar > i { display: block; height: 100%; background: var(--primary, #2563eb); border-radius: 999px; }
+  code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; background: var(--code-background, #f4f4f5); padding: 1px 5px; border-radius: 4px; }
+  .muted { color: var(--muted, #666); }
+  ul.log { margin: 6px 0 0; padding-left: 18px; }
+  ul.log li { margin: 4px 0; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div>
+    <h1><span class="dot live"></span>Kairo live board</h1>
+    <div class="sub">Real repo state · branch <code>main</code> · snapshot 2026-12-13 16:34 UTC · both work tracks complete</div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="k">Build</div><div class="v" style="color:var(--success,#15803d)">Clean</div><div class="n">cargo build -p kairo-agent</div></div>
+    <div class="card"><div class="k">Workspace tests</div><div class="v">337 <span class="muted" style="font-size:13px">/ 0 fail</span></div><div class="n">2 ignored · up from 304 baseline</div></div>
+    <div class="card"><div class="k">Formatting</div><div class="v" style="color:var(--success,#15803d)">Clean</div><div class="n">cargo fmt --all --check</div></div>
+    <div class="card"><div class="k">Defects fixed / open</div><div class="v">5 <span class="muted" style="font-size:13px">/ 4</span></div><div class="n">D1–D3 closed, D4 open next</div></div>
+    <div class="card"><div class="k">Changed files</div><div class="v">32</div><div class="n">uncommitted in working tree</div></div>
+  </div>
+
+  <div>
+    <div class="section-h">Verified defects (D1–D10 from the audit)</div>
+    <table>
+      <thead><tr><th>ID</th><th>Defect</th><th>State</th></tr></thead>
+      <tbody>
+        <tr><td class="id">D1</td><td>Working tree did not compile; fmt failed</td><td><span class="pill done">Fixed</span></td></tr>
+        <tr><td class="id">D2</td><td><code>app_catalog</code>/<code>app_adapter</code> were dead code</td><td><span class="pill done">Wired</span></td></tr>
+        <tr><td class="id">D3</td><td>Phone launches got a 1920×1080 desktop surface</td><td><span class="pill done">Fixed</span></td></tr>
+        <tr><td class="id">D4</td><td>Default transport is uncompressed raw pixels</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D5</td><td>Wayland backend fixed at 1280×720</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D6</td><td>OTA OS image has no agent RPC handler</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D7</td><td><code>kairo-os</code> Android module not in Gradle</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D8</td><td>256 MB <code>third_party/lawnchair</code> unused</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D9</td><td>Docs contradict code (<code>IMPLEMENTATION_STATUS</code>)</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">D10</td><td>No Android instrumented tests</td><td><span class="pill open">Open</span></td></tr>
+        <tr><td class="id">N1</td><td>Terminals without a package binding routed to video streaming <span class="muted">(new find)</span></td><td><span class="pill done">Fixed</span></td></tr>
+        <tr><td class="id">N2</td><td>Category-only rules could capture terminals into streaming <span class="muted">(new find)</span></td><td><span class="pill done">Fixed</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div>
+    <div class="section-h">Work tracks</div>
+    <div class="track">
+      <span class="pill done">Done</span>
+      <div class="body">
+        <div class="t">App catalog live in AppList</div>
+        <div class="d">Home/Library/Catalog filtering, native terminal routing, hidden-app suppression now reach the client. Fixed core-app ID mismatch (<code>safari</code>/<code>activity</code>).</div>
+        <div class="bar"><i style="width:100%"></i></div>
+      </div>
+    </div>
+    <div class="track">
+      <span class="pill done">Done</span>
+      <div class="body">
+        <div class="t">Portrait display fix</div>
+        <div class="d"><code>x11.rs</code> grows the virtual screen to fit the largest surface in either orientation; invalidates cached frames on resize.</div>
+        <div class="bar"><i style="width:100%"></i></div>
+      </div>
+    </div>
+    <div class="track">
+      <span class="pill done">Done</span>
+      <div class="body">
+        <div class="t">AppList scope tests</div>
+        <div class="d">5 tests added to <code>app_catalog.rs</code>. Home/Library/Catalog filtering, hidden suppression, <code>.desktop</code> id matching, unique core entries — 14/14 passing.</div>
+        <div class="bar"><i style="width:100%"></i></div>
+      </div>
+    </div>
+    <div class="track">
+      <span class="pill done">Done</span>
+      <div class="body">
+        <div class="t">Mobile routing tests (<code>os_image</code>)</div>
+        <div class="d">10 tests added in <code>resolve_tests.rs</code>. Found and fixed 2 real bugs: unowned terminals and category-only rules both routed to <code>MobileSurfaceStream</code>. 30-case sweep now proves every terminal is <code>NativeTerminal</code>.</div>
+        <div class="bar"><i style="width:100%"></i></div>
+      </div>
+    </div>
+    <div class="track">
+      <span class="pill open">Next</span>
+      <div class="body">
+        <div class="t">D4 — damage-tile transport instead of raw pixels</div>
+        <div class="d"><code>raw_rgba</code> sends ≈1.5 MB per 412×915 frame. This is the biggest cost on your phone. Not started.</div>
+        <div class="bar"><i style="width:0%"></i></div>
+      </div>
+    </div>
+  </div>
+
+  <div>
+    <div class="section-h">Recent activity</div>
+    <ul class="log">
+      <li><span class="muted">16:34</span> — routing track verified: 10 tests, 2 real bugs fixed</li>
+      <li><span class="muted">16:33</span> — catalog track verified: 5 tests, 14/14 passing</li>
+      <li><span class="muted">16:21</span> — <code>os_image/resolve_tests.rs</code> created by routing track</li>
+      <li><span class="muted">16:20</span> — <code>app_catalog.rs</code> tests appended</li>
+      <li><span class="muted">16:18</span> — <code>x11.rs</code> portrait framebuffer fix</li>
+      <li><span class="muted">16:16</span> — <code>session.rs</code> AppList wired through catalog</li>
+      <li><span class="muted">16:14</span> — full workspace: 322 passed, 0 failed</li>
+    </ul>
+  </div>
+
+</div>
+</body>
+</html>

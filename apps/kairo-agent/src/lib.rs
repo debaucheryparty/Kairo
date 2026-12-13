@@ -5,6 +5,8 @@
     clippy::too_many_arguments
 )]
 
+mod app_adapter;
+mod app_catalog;
 pub mod app_manager;
 pub mod auth;
 pub mod config;

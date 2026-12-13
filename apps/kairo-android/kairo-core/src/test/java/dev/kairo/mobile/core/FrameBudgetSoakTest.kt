@@ -84,5 +84,6 @@ class FrameBudgetSoakTest {
         isFullFrame = full,
         isKeyframe = full,
         fpsHint = 30u,
+        geometryRevision = 0uL,
     )
 }

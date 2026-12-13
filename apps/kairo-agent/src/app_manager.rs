@@ -568,6 +568,7 @@ impl AppManager {
                             is_full_frame: frame.is_full_frame,
                             is_keyframe: frame.is_keyframe,
                             fps_hint: frame.fps_hint,
+                            geometry_revision: 0,
                         };
                         let mut buf = Vec::new();
                         if proto_frame.encode(&mut buf).is_ok() {
@@ -660,6 +661,7 @@ impl AppManager {
                             parent_id: notif.surface.parent_surface_id.unwrap_or_default(),
                             is_transient: notif.surface.is_transient,
                             app_id: notif.surface.app_id,
+                            ..Default::default()
                         };
                         let mut buf = Vec::new();
                         if proto_event.encode(&mut buf).is_ok() {
@@ -828,6 +830,9 @@ impl AppManager {
                             surface_id: surface.surface_id.clone(),
                             process_id: pid.to_string(),
                             state: "ready".into(),
+                            launch_mode: kairo_protocol::v1::AppLaunchMode::MobileSurfaceStream
+                                .into(),
+                            ..Default::default()
                         });
                     }
                 }
@@ -850,6 +855,8 @@ impl AppManager {
             surface_id: String::new(),
             process_id: pid.to_string(),
             state: "running".to_string(),
+            launch_mode: kairo_protocol::v1::AppLaunchMode::MobileSurfaceStream.into(),
+            ..Default::default()
         })
     }
 
@@ -1034,6 +1041,7 @@ impl AppManager {
                 height: s.height,
                 backend: self.gui_backend.backend_name().to_string(),
                 state: s.state.as_str().to_string(),
+                ..Default::default()
             });
         }
         out
@@ -1042,7 +1050,7 @@ impl AppManager {
 
 // Tokenize desktop Exec syntax without evaluating shell substitutions. Keep
 // argument boundaries for quoted paths and reject incomplete quoting.
-fn exec_words(command: &str) -> Option<Vec<String>> {
+pub(crate) fn exec_words(command: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
@@ -1086,7 +1094,7 @@ fn quote_exec_arg(arg: &str) -> String {
     format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn executable_exists(program: &str) -> bool {
+pub(crate) fn executable_exists(program: &str) -> bool {
     let executable = |path: &Path| {
         if !path.is_file() {
             return false;
@@ -1109,7 +1117,7 @@ fn executable_exists(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
 }
 
-fn primary_binary(words: &[String]) -> Option<&str> {
+pub(crate) fn primary_binary(words: &[String]) -> Option<&str> {
     let first = words.first()?;
     if Path::new(first).file_name()?.to_str()? != "env" {
         return Some(first);
@@ -1266,6 +1274,7 @@ fn parse_desktop_entry(
         platform: "linux".into(),
         app_kind: if terminal { "terminal" } else { "gui" }.into(),
         icon_png: Vec::new(),
+        ..Default::default()
     })
 }
 

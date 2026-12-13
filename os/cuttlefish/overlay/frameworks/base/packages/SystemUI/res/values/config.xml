@@ -1,0 +1,6 @@
+<resources>
+    <!-- Keep the platform tile controllers and place portrait rotation on the first page. -->
+    <string name="quick_settings_tiles_default" translatable="false">
+        internet,bt,rotation,flashlight,dnd,alarm,airplane,controls,wallet,battery,cast,screenrecord,mictoggle,cameratoggle,custom(com.android.permissioncontroller/.permission.service.v33.SafetyCenterQsTileService)
+    </string>
+</resources>

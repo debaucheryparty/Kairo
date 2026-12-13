@@ -13,28 +13,28 @@ use kairo_core::{
 };
 use kairo_discovery;
 use kairo_protocol::v1::{
-    AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest, AuthIssueTokenResponse,
-    AuthRevokeTokenRequest, AuthRevokeTokenResponse, CloseNotificationRequest,
-    CloseNotificationResponse, ClosePtyRequest, CloseSurfaceRequest, CloseSurfaceResponse,
-    ConfigureSurfaceRequest, ConfigureSurfaceResponse, ContainerAction, ContainerLogsRequest,
-    CoreAuditListRequest, CoreAuditListResponse, CoreConfigRequest, CoreConfigResponse,
-    CoreManagedPackagesRequest, CoreManagedPackagesResponse, CoreManagedServiceActionRequest,
-    CoreManagedServiceActionResponse, CoreManagedServicesRequest, CoreManagedServicesResponse,
-    CoreStatusRequest, CoreStatusResponse, CreatePtyRequest, CreatePtyResponse, DeleteFileRequest,
-    DeleteFileResponse, ErrorCode, FileEntry, FileType, FocusSurfaceRequest, FocusSurfaceResponse,
-    FsTarget, GetGpuInfoRequest, GetMetricsRequest, GetMetricsResponse, HandshakeAck,
-    HandshakeInit, InstallPackagesRequest, InstallPackagesResponse,
-    InvokeNotificationActionRequest, InvokeNotificationActionResponse, KairoError,
-    KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse, ListContainersRequest,
-    ListDirectoryRequest, ListDirectoryResponse, ListNotificationsResponse, ListPackagesRequest,
-    ListPackagesResponse, ListProcessesRequest, ListProcessesResponse, ListPtysRequest,
-    ListPtysResponse, ListServicesRequest, ListServicesResponse, ListSurfacesRequest,
-    ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest, ManageServiceResponse,
-    MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput, ReadFileRequest,
-    ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse, RequestKeyframeRequest,
-    ResizePtyRequest, ServiceAction, StartGpuStreamRequest, StopGpuStreamRequest,
-    StopGpuStreamResponse, SurfaceInputEvent, WatchRequest, WatchResponse, WriteFileRequest,
-    WriteFileResponse,
+    AppListScope, AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest,
+    AuthIssueTokenResponse, AuthRevokeTokenRequest, AuthRevokeTokenResponse,
+    CloseNotificationRequest, CloseNotificationResponse, ClosePtyRequest, CloseSurfaceRequest,
+    CloseSurfaceResponse, ConfigureSurfaceRequest, ConfigureSurfaceResponse, ContainerAction,
+    ContainerLogsRequest, CoreAuditListRequest, CoreAuditListResponse, CoreConfigRequest,
+    CoreConfigResponse, CoreManagedPackagesRequest, CoreManagedPackagesResponse,
+    CoreManagedServiceActionRequest, CoreManagedServiceActionResponse, CoreManagedServicesRequest,
+    CoreManagedServicesResponse, CoreStatusRequest, CoreStatusResponse, CreatePtyRequest,
+    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, ErrorCode, FileEntry, FileType,
+    FocusSurfaceRequest, FocusSurfaceResponse, FsTarget, GetGpuInfoRequest, GetMetricsRequest,
+    GetMetricsResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
+    InstallPackagesResponse, InvokeNotificationActionRequest, InvokeNotificationActionResponse,
+    KairoError, KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse,
+    ListContainersRequest, ListDirectoryRequest, ListDirectoryResponse, ListNotificationsResponse,
+    ListPackagesRequest, ListPackagesResponse, ListProcessesRequest, ListProcessesResponse,
+    ListPtysRequest, ListPtysResponse, ListServicesRequest, ListServicesResponse,
+    ListSurfacesRequest, ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest,
+    ManageServiceResponse, MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput,
+    ReadFileRequest, ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse,
+    RequestKeyframeRequest, ResizePtyRequest, ServiceAction, StartGpuStreamRequest,
+    StopGpuStreamRequest, StopGpuStreamResponse, SurfaceInputEvent, WatchRequest, WatchResponse,
+    WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode, ProtocolError};
 use prost::Message as ProstMessage;
@@ -45,6 +45,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{Instrument, debug, error, info, warn};
 
+use crate::app_catalog::AppCatalog;
 use crate::app_manager::{AppError, AppManager};
 use crate::auth::{ActorPrincipal, TokenManager};
 use crate::config::AgentConfig;
@@ -646,6 +647,21 @@ impl Session {
         Ok(())
     }
 
+    /// Resolve the app list for a scope through the OS image catalog so that
+    /// core apps, home/dock placement, native launch routing and hidden-app
+    /// suppression are all applied before the client sees anything.
+    async fn list_apps(&self, scope: AppListScope) -> Vec<kairo_protocol::v1::LinuxApp> {
+        let discovered = self.app.list_applications().await;
+        let (revision, image, bindings) = match self.core.os_image().active_image() {
+            Ok((snapshot, image, bindings)) => (snapshot.revision, image, bindings),
+            Err(e) => {
+                warn!(error = %e, "os image unavailable; returning discovered apps unclassified");
+                return discovered;
+            }
+        };
+        AppCatalog::new(&image, revision, bindings, discovered).list(scope)
+    }
+
     async fn handle_message(
         &mut self,
         out_tx: &mpsc::Sender<WsMessage>,
@@ -1209,6 +1225,7 @@ impl Session {
                         message: e.to_string(),
                         installed_packages: Vec::new(),
                         failed_packages: req.package_names,
+                        app_results: Vec::new(),
                     },
                 };
                 let mut buf = Vec::new();
@@ -1546,8 +1563,8 @@ impl Session {
                 }
             }
             Opcode::AppList => {
-                let _req = ListAppsRequest::decode(message.payload)?;
-                let apps = self.app.list_applications().await;
+                let req = ListAppsRequest::decode(message.payload)?;
+                let apps = self.list_apps(req.scope()).await;
                 let resp = ListAppsResponse { apps };
                 let mut buf = Vec::new();
                 resp.encode(&mut buf)?;
@@ -1677,7 +1694,10 @@ impl Session {
                     .await
                 {
                     Ok(()) => {
-                        let resp = ConfigureSurfaceResponse { success: true };
+                        let resp = ConfigureSurfaceResponse {
+                            success: true,
+                            ..Default::default()
+                        };
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(
@@ -1699,7 +1719,7 @@ impl Session {
                         .await?;
                     }
                     Err(_) => {
-                        let resp = ConfigureSurfaceResponse { success: false };
+                        let resp = ConfigureSurfaceResponse::default();
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(

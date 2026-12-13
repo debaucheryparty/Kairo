@@ -102,11 +102,25 @@ message InstallPackagesRequest {
   repeated string package_names = 1;
 }
 
+enum PackageAppStatus {
+  PACKAGE_APP_STATUS_UNSPECIFIED = 0;
+  PACKAGE_APP_STATUS_APPLIED = 1;
+  PACKAGE_APP_STATUS_NO_ELIGIBLE_APPS = 2;
+  PACKAGE_APP_STATUS_RECONCILE_PENDING = 3;
+}
+
+message PackageAppResult {
+  string package_name = 1;
+  repeated string app_ids = 2;
+  PackageAppStatus status = 3;
+}
+
 message InstallPackagesResponse {
   bool success = 1;
   string message = 2;
   repeated string installed_packages = 3;
   repeated string failed_packages = 4;
+  repeated PackageAppResult app_results = 5;
 }
 
 message RemovePackagesRequest {
@@ -188,4 +202,76 @@ message AuthRevokeTokenRequest {
 
 message AuthRevokeTokenResponse {
   bool revoked = 1;
+}
+
+message OsImageSnapshot {
+  string revision = 1;
+  string image_id = 2;
+  string version = 3;
+  uint64 build_number = 4;
+  string manifest_digest_hex = 5;
+  string image_digest_hex = 6;
+  string bindings_digest_hex = 7;
+  string manifest_json = 8;
+  string image_json = 9;
+  string bindings_json = 10;
+  uint64 updated_at_ms = 11;
+}
+
+message OsImageBlobChunk {
+  string digest_hex = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool eof = 4;
+}
+
+message GetOsImageRequest {
+  string if_none_match_revision = 1;
+  string asset_digest_hex = 2;
+  uint64 offset = 3;
+  uint32 max_bytes = 4;
+  repeated string capabilities = 5;
+}
+
+message GetOsImageResponse {
+  bool unchanged = 1;
+  OsImageSnapshot snapshot = 2;
+  OsImageBlobChunk chunk = 3;
+}
+
+message CheckOsImageUpdateRequest {
+  string image_id = 1;
+  uint64 client_version_code = 2;
+  string manifest_url = 3;
+}
+
+message CheckOsImageUpdateResponse {
+  string status = 1;
+  string active_manifest_digest = 2;
+  string candidate_version = 3;
+  uint64 candidate_build_number = 4;
+  string candidate_release_notes = 5;
+  string candidate_manifest_digest = 6;
+}
+
+message ApplyOsImageUpdateRequest {
+  string image_id = 1;
+  string expected_active_manifest_digest = 2;
+  string candidate_manifest_digest = 3;
+  string manifest_url = 4;
+  string custom_image_json = 5;
+}
+
+message ApplyOsImageUpdateResponse {
+  string revision = 1;
+  string active_manifest_digest = 2;
+  bool already_active = 3;
+  string version = 4;
+  uint64 build_number = 5;
+}
+
+message OsImageChangedEvent {
+  string revision = 1;
+  string active_manifest_digest = 2;
+  string bindings_digest = 3;
 }

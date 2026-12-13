@@ -1,9 +1,12 @@
 pub mod apt;
+#[cfg(target_os = "linux")]
+mod desktop;
 pub mod dnf;
 pub mod pacman;
 pub mod unsupported;
 pub mod validation;
 
+pub use crate::traits::PackageDesktopEntry;
 pub use apt::AptPackageManager;
 pub use dnf::DnfPackageManager;
 pub use pacman::PacmanPackageManager;

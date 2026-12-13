@@ -18,9 +18,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.kairo_client_ffi.FfiActionResult
+import uniffi.kairo_client_ffi.FfiAppListScope
+import uniffi.kairo_client_ffi.FfiMobileViewport
+import uniffi.kairo_client_ffi.FfiOsImageApplyResult
+import uniffi.kairo_client_ffi.FfiOsImageUpdateCheck
 import uniffi.kairo_client_ffi.FfiClientEvent
 import uniffi.kairo_client_ffi.FfiConnectionConfig
 import uniffi.kairo_client_ffi.FfiCoreStatus
@@ -89,6 +95,19 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     private val _apps = MutableStateFlow<List<FfiLinuxApp>>(emptyList())
     val apps: StateFlow<List<FfiLinuxApp>> = _apps.asStateFlow()
 
+    private val _osImageState = MutableStateFlow(OsImageState())
+    val osImageState: StateFlow<OsImageState> = _osImageState.asStateFlow()
+    private val imageMutex = Mutex()
+    private val catalogMutex = Mutex()
+    private val imageChanges = Channel<Unit>(Channel.CONFLATED)
+
+    private val _mobileViewportMode = MutableStateFlow(true)
+    val mobileViewportMode: StateFlow<Boolean> = _mobileViewportMode.asStateFlow()
+
+    fun setMobileViewportMode(enabled: Boolean) {
+        _mobileViewportMode.value = enabled
+    }
+
     private val _surfaces = MutableStateFlow<List<FfiRemoteSurface>>(emptyList())
     val surfaces: StateFlow<List<FfiRemoteSurface>> = _surfaces.asStateFlow()
 
@@ -137,11 +156,18 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
 
     private val eventListener = object : KairoEventListener {
         override fun onEvent(event: FfiClientEvent) {
-            events.trySend(event)
+            if (event is FfiClientEvent.OsImageChanged) {
+                imageChanges.trySend(Unit)
+            } else {
+                events.trySend(event)
+            }
         }
     }
 
     init {
+        scope.launch {
+            for (change in imageChanges) refreshCatalogAndImage()
+        }
         scope.launch {
             for (event in events) {
                 handleEvent(event)
@@ -159,6 +185,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         _pinnedAppIds.value = profile.pinnedApps.toSet()
         _connectionState.value = ConnectionState.Connecting(profile.name)
         return try {
+            _osImageState.value = withContext(Dispatchers.IO) { imageStore(profile).load() }
             val handshake = withContext(Dispatchers.IO) {
                 client.setEventListener(eventListener)
                 client.connect(
@@ -179,6 +206,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                 current.map { if (it.id == connectedProfile.id) connectedProfile else it }
             }
             _connectionState.value = ConnectionState.Connected(connectedProfile, handshake)
+            imageChanges.trySend(Unit)
             persistLastConnected(connectedProfile)
             handshake
         } catch (e: CancellationException) {
@@ -233,7 +261,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     suspend fun refreshHomeData() {
         withContext(Dispatchers.IO) {
             // The dashboard shows whatever the host answered; one failing section must not blank the rest.
-            runCatching { client.listApps() }.onSuccess { _apps.value = it }
+            refreshCatalogAndImage()
             runCatching { client.listSurfaces() }.onSuccess { _surfaces.value = it }
             runCatching { client.getMetrics() }.onSuccess { _metrics.value = it }
             runCatching { client.listNotifications() }.onSuccess { _notifications.value = it }
@@ -242,8 +270,77 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         }
     }
 
-    suspend fun listApps(): List<FfiLinuxApp> = withContext(Dispatchers.IO) {
-        client.listApps().also { _apps.value = it }
+    suspend fun listApps(scope: FfiAppListScope = FfiAppListScope.CATALOG): Result<List<FfiLinuxApp>> =
+        withContext(Dispatchers.IO) {
+            rpcResult {
+                catalogMutex.withLock {
+                    val session = connectedSession()
+                    client.listAppsScoped(scope).also { result ->
+                        if (scope == FfiAppListScope.CATALOG && _connectionState.value === session) {
+                            _apps.value = result
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun refreshApps() {
+        listApps()
+    }
+
+    private fun imageStore(profile: HostProfile) = OsImageStore(profileStore.appContext, profile.id)
+    private fun connectedSession(): ConnectionState.Connected =
+        _connectionState.value as? ConnectionState.Connected ?: error("No connected host")
+
+    suspend fun refreshOsImage(force: Boolean = false) = withContext(Dispatchers.IO) {
+        imageMutex.withLock {
+            val session = connectedSession()
+            val revision = if (force) "" else _osImageState.value.revision
+            val response = client.getOsImage(revision)
+            if (!response.unchanged && _connectionState.value === session) {
+                val state = imageStore(session.profile).install(requireNotNull(response.snapshot) { "Missing OS image snapshot" })
+                if (_connectionState.value === session) _osImageState.value = state
+            }
+        }
+    }
+
+    private suspend fun refreshCatalogAndImage() {
+        refreshApps()
+        rpcResult { refreshOsImage() }
+    }
+
+    private fun clientVersionCode(): ULong {
+        val context = profileStore.appContext
+        return context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode.toULong()
+    }
+
+    suspend fun checkOsImageUpdate(manifestUrl: String = ""): Result<FfiOsImageUpdateCheck> =
+        withContext(Dispatchers.IO) {
+            rpcResult {
+                connectedSession()
+                client.checkOsImageUpdate(_osImageState.value.theme.imageId, clientVersionCode(), manifestUrl)
+            }
+        }
+
+    suspend fun applyOsImageUpdate(
+        candidateDigest: String = "",
+        manifestUrl: String = "",
+        customImageJson: String = "",
+    ): Result<FfiOsImageApplyResult> = withContext(Dispatchers.IO) {
+        rpcResult {
+            val session = connectedSession()
+            if (_osImageState.value.activeManifestDigest.isEmpty()) refreshOsImage()
+            val image = _osImageState.value
+            val candidate = if (candidateDigest.isEmpty() && customImageJson.isEmpty()) {
+                val update = checkOsImageUpdate(manifestUrl).getOrThrow()
+                check(update.status in setOf("update_available", "up_to_date")) { update.status }
+                update.candidateManifestDigest
+            } else candidateDigest
+            check(_connectionState.value === session) { "Host changed during OS image update" }
+            client.applyOsImageUpdate(
+                image.theme.imageId, image.activeManifestDigest, candidate, manifestUrl, customImageJson,
+            ).also { refreshCatalogAndImage() }
+        }
     }
 
     suspend fun launchApp(
@@ -251,8 +348,14 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         exec: String,
         args: List<String> = emptyList(),
         workingDir: String = "",
+        viewport: FfiMobileViewport? = null,
     ): FfiLaunchResult = withContext(Dispatchers.IO) {
-        client.launchApp(appId, exec, args, workingDir)
+        val image = _osImageState.value
+        val binding = image.bindings[appId.removeSuffix(".desktop")]
+        client.launchAppWithViewport(
+            appId, exec, args, workingDir, mobileViewportMode.value, viewport,
+            binding?.bindingId.orEmpty(), image.revision,
+        )
     }
 
     suspend fun listSurfaces(): List<FfiRemoteSurface> = withContext(Dispatchers.IO) {
@@ -272,7 +375,13 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         x: Int = 0,
         y: Int = 0,
     ): Boolean = withContext(Dispatchers.IO) {
-        client.configureSurface(surfaceId, x, y, width, height, scaleDpi, orientation)
+        val dpi = scaleDpi.toULong().coerceAtLeast(1uL)
+        val viewport = if (scaleDpi > 0u) FfiMobileViewport(
+            widthDp = ((width.toULong() * 160uL + dpi / 2uL) / dpi).coerceIn(1uL, UInt.MAX_VALUE.toULong()).toUInt(),
+            heightDp = ((height.toULong() * 160uL + dpi / 2uL) / dpi).coerceIn(1uL, UInt.MAX_VALUE.toULong()).toUInt(),
+            scaleMilli = (dpi * 1000uL / 160uL).coerceAtMost(UInt.MAX_VALUE.toULong()).toUInt(),
+        ) else null
+        client.configureSurfaceWithViewport(surfaceId, x, y, width, height, scaleDpi, orientation, mobileViewportMode.value, viewport).success
     }
 
     suspend fun focusSurface(surfaceId: String): Boolean = withContext(Dispatchers.IO) {
@@ -372,10 +481,10 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         withContext(Dispatchers.IO) { client.listPackages(filter) }
 
     suspend fun installPackages(names: List<String>): FfiActionResult =
-        withContext(Dispatchers.IO) { client.installPackages(names) }
+        withContext(Dispatchers.IO) { client.installPackages(names).also { if (it.success) refreshCatalogAndImage() } }
 
     suspend fun removePackages(names: List<String>): FfiActionResult =
-        withContext(Dispatchers.IO) { client.removePackages(names) }
+        withContext(Dispatchers.IO) { client.removePackages(names).also { if (it.success) refreshCatalogAndImage() } }
 
     suspend fun coreStatus(): FfiCoreStatus = withContext(Dispatchers.IO) {
         client.coreStatus()
@@ -501,6 +610,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             }
             is FfiClientEvent.Notification -> upsertNotification(event)
             is FfiClientEvent.MediaState -> upsertMediaPlayer(event)
+            is FfiClientEvent.OsImageChanged -> imageChanges.trySend(Unit)
             is FfiClientEvent.KeyframeRequested -> Unit
             is FfiClientEvent.Disconnected -> onHostDisconnected(event.reason)
         }
@@ -521,6 +631,8 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                         width = event.width,
                         height = event.height,
                         backend = "",
+                        launchId = event.launchId,
+                        geometryRevision = event.geometryRevision,
                         state = event.state,
                     )
                 } else {
@@ -534,6 +646,8 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                                 width = if (event.width > 0u) event.width else surface.width,
                                 height = if (event.height > 0u) event.height else surface.height,
                                 state = event.state,
+                                launchId = event.launchId.ifBlank { surface.launchId },
+                                geometryRevision = maxOf(surface.geometryRevision, event.geometryRevision),
                             )
                         }
                     }
@@ -629,6 +743,14 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             break
         }
         return String(combined, 0, end, Charsets.UTF_8) to combined.copyOfRange(end, combined.size)
+    }
+
+    private inline fun <T> rpcResult(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     private fun Throwable.describe(): String = this::class.simpleName ?: "unknown failure"

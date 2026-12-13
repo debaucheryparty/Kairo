@@ -1,208 +1,216 @@
-# Kairo Transition Report (`KAIRO_TRANSITION.md`)
+# Kairo Transition Report
 
-**Status:** Proposal awaiting approval (no code or roadmap files modified yet)  
-**Target Repo State Inspected:** `main` @ `21e7d19`  
-**Rule of Evidence:** Every statement in **Part 1** and **Part 2** is verified from repository files or direct command output (`pnpm typecheck` on 2026-12-10; historical Rust runs cited from [`engineering/TEST_MATRIX.md`](engineering/TEST_MATRIX.md)). **Parts 3–6** are architectural proposals.
+**Status:** Proposal — awaiting approval. No production code was changed to produce this report.
+**Date:** 2026-12-13
+**Verified baselines**
+- Committed baseline: `main` @ `08f9030` ("switch Kairo OS to iOS-style Compose shell…").
+- Working tree: 20 modified files (+982/−38) plus 7 new paths (~3,000 lines) from the last interrupted worker swarm. **This tree does not compile** (see §1.2).
+- Verification host: instabox machine `yiu` (`m_agrc4mlmmpipcigxpbrigtdhda`), 4 vCPU / 8 GB, Debian 13, Rust 1.99, protoc 3.21.
+
+**Evidence rule:** `[V]` = verified from repository files or a command run during this audit.
+`[P]` = architectural proposal, not yet implemented or tested. Nothing in `[P]` has been built.
 
 ---
 
-## 1. Verified Repository Baseline
+## 0. Verdict
 
-### 1.1 Workspace Inventory & Current Health
+1. **The backend is further along than the docs claim, and the docs are wrong about it.** Agent, protocol, transport, discovery, adapters, managed userspace, PTY, file API and an H.264 surface pipeline are real and tested. `engineering/IMPLEMENTATION_STATUS.md` still calls the Android client "PLANNED"; it is 18,643 lines of working Kotlin `[V]`.
+2. **The current breakage is process, not architecture.** The previous swarm extended the protobuf schema and wrote new catalog/adapter modules, then stopped mid-wiring. `kairo-agent` now fails with 10 missing-field errors and `cargo fmt` fails `[V]`.
+3. **Option 3 is the only one that satisfies the constraints, and most of its substrate already exists.** A local iOS-styled shell over real remote apps, with zero-pixel presentation wherever the app exposes a non-pixel interface. Pixel transport cannot be eliminated for apps that only draw pixels; it can be reduced from "video" to lossless damage tiles (§3.1).
 
-| Component | Path | Verified Role & Key Findings | Status |
+---
+
+## 1. Verified state of the repository
+
+### 1.1 Inventory `[V]`
+
+| Path | Size | Verified role | State |
 |---|---|---|---|
-| **Common** | `crates/kairo-common` | `KairoId`, `CommonError`, workspace lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`). | Clean, tested (5 unit tests in `TEST_MATRIX.md`). |
-| **Protocol** | `crates/kairo-protocol` + `proto/kairo/v1/*.proto` | 13 `.proto` files compiled via `prost`/`prost-build`; 20-byte framing header (`KR`, `version = 1`, `MAX_MESSAGE_LEN = 16 MiB`). | Solid wire foundation (3 unit tests in `TEST_MATRIX.md`). |
-| **Transport** | `crates/kairo-transport` | WebSocket (`tokio-tungstenite` + `rustls-tls-native-roots`), `ReverseTunnelClient` (`tunnel.rs`, 352 LOC) multiplexing `VirtualStream`s, fallback probes. | Reusable (5 unit tests in `TEST_MATRIX.md`). |
-| **Discovery** | `crates/kairo-discovery` | Read-only `SystemProfile` probe (`os_info`, `hardware`, `packages`, `init`, `display` via `WAYLAND_DISPLAY`/`DISPLAY`, `privileges`, `isolation` checking cgroup v1/v2, userns, and AppArmor `apparmor_restrict_unprivileged_userns`). `os_info.rs:75` still hardcodes `native_adapter_available = false` (overridden in `session.rs`). | Tested (35 unit tests), Linux-focused, missing encoder/audio/compositor/Windows probes. |
-| **Bridge** | `crates/kairo-bridge` | Trait-based `PlatformAdapter` (`ServiceOps`, `PackageOps`, `ProcessOps`, `CommandRunner`). Implements Linux `apt`/`pacman`, `systemd`/`openrc`, and `CommonProcessManager`; non-Linux or `dnf` returns `Unsupported*`. | Clean seam (11 tests w/ mocks); missing `dnf`, Windows, display/input/audio/app traits. |
-| **Core** | `crates/kairo-core` | `ManagedUserspace` (tiered isolation + non-root layout), SHA-256 checksummed state store (`state.rs`), symlink/canonicalization-safe `FilesystemApi` (`ExecutionTarget::{Host, Managed}`), real package installer w/ receipts/rollback, `ServiceSupervisor` (`runtime.rs`, single-PID `libc::kill` stop), `config.rs`, `dots.rs`, `auth.rs` (`OperationLevel::Read` currently returns `Ok(())`), `audit.rs`. | Strongest asset (15 tests), **currently only exposed to `kairo-cli`, not over `kairo-protocol`**. |
-| **Agent** | `apps/kairo-agent` | WS + reverse-tunnel server (`server.rs`), auth rate limiter (5 fails/60s -> 300s lockout), `Session` (`session.rs`, 1,423 LOC), PTY (`pty.rs`), `AppManager` (`.desktop` scanner + singleton GUI backend), `GpuManager` (NVIDIA/DRM probe + stub streams), `MediaManager` (`playerctl` only), `NotificationManager` (in-memory stub). | Working core (14 unit + 25 integration tests), **has security/wiring drift (see §1.2)**. |
-| **Remote GUI** | `apps/kairo-agent/src/gui/x11.rs` | Spawns headless `Xvfb` (`1920x1080x24`, `:100..250`), forces `GDK_BACKEND=x11`/`QT_QPA_PLATFORM=xcb`, clears `WAYLAND_DISPLAY`, polls `x11rb` `damage` + `get_image(Z_PIXMAP)`, converts BGRA->RGBA and sends **uncompressed `raw_rgba`** frames. | Verified working for simple X11 (`xterm`), **unusable over mobile links** (~8 MB/frame). |
-| **CLI** | `apps/kairo-cli` | Drives `KairoCore` locally (packages, services, userspace, config, dots, audit). | Tested (included in `TEST_MATRIX.md` gate 12). |
-| **Desktop App** | `apps/kairo-desktop` | Tauri v2 wrapper + `kairo-backend` sidecar in `tauri.conf.json`. `binaries/` only has an empty `kairo-backend-aarch64-apple-darwin` placeholder (Linux `cargo check --workspace` fails unless `kairo-agent` is copied into `binaries/`). | Desktop-only artifact; blocks clean workspace builds on Linux. |
-| **Web Client** | `apps/kairo-web` | React 19 + Tailwind 4 + Material 3 + `@xterm/xterm` "end-4/Hyprland" browser desktop shell (`Desktop`, `Dock`, `TopBar`, `Workspaces`, `WindowManager`, `RemoteSurfaceViewer`). | `pnpm typecheck` **PASS (exit 0)** verified on 2026-12-10; **0 tests**; contains simulated UX & local storage leaks (see §1.2). |
-| **TS Runtime** | `packages/kairo-runtime` | Hand-rolled protobuf codec (`protocol.ts`) + 20-byte envelope (`envelope.ts`) + `ResilientTransport`. | `pnpm typecheck` **PASS**, **0 tests**, **drifted from `.proto`** (missing opcodes `62..64`, ignores `system_profile` in `HandshakeAck`). |
-| **CI & Install** | `.github/workflows/desktop-release.yml`, `scripts/install.sh` | CI only builds Tauri desktop bundles on tags. `install.sh` expects root + `systemd` + GitHub `kairo-agent-$TARGET.tar.gz` release assets (which CI does not build). | No PR test CI, no Linux agent release artifacts, no Android APK CI. |
+| `crates/kairo-common` | 32 LOC | IDs, errors, workspace lints (`unsafe_code`/`unwrap_used` denied) | Clean |
+| `crates/kairo-protocol` | 519 LOC + 13 protos | 20-byte framed protobuf, opcodes 1–153 (150–153 = OS image) | Clean |
+| `crates/kairo-transport` | 636 LOC | TLS WebSocket + reverse-tunnel client (`ReverseTunnelClient`) | Tested |
+| `crates/kairo-discovery` | 1,855 LOC | Host probe: OS, hardware, packages, init, display, isolation | Tested |
+| `crates/kairo-bridge` | 4,207 LOC | `PlatformAdapter` traits; apt/pacman/dnf/desktop ownership; systemd/openrc; Windows module | Tested |
+| `crates/kairo-core` | 10,515 LOC | `ManagedUserspace`, checksummed state, traversal-safe FS API, packages, services, config, dots, audit, `os_image` (2,214 LOC) | Tested |
+| `crates/kairo-client-ffi` | 3,758 LOC | UniFFI client: connect/TLS, SSH bootstrap (`russh`), apps, surfaces, FS, PTY, packages, services, OS image | Tested |
+| `apps/kairo-agent` | 19,140 LOC | WS/tunnel server, sessions, PTY, FS, app manager, X11 + Wayland backends, H.264 encoder, notifications, media | **Working tree broken** |
+| `apps/kairo-cli` | 881 LOC | Headless operator CLI | Tested |
+| `apps/kairo-android` | 41 Kotlin files, 18,643 LOC | `app` (shell) + `kairo-core` (FFI, repo, Keystore, video decode) | CI-built |
+| `apps/kairo-web`, `packages/kairo-runtime` | — | React desktop-in-browser + hand-rolled TS codec | Frozen |
+| `apps/kairo-desktop` | 98 LOC | Tauri wrapper | Frozen, excluded from workspace |
+| `apps/kairo-android/kairo-os` | 11 Kotlin files | Old AOSP/Lawnchair-era activities | **Orphaned** — not in `settings.gradle.kts` `[V]` |
+| `third_party/lawnchair`, `patches/*.patch`, `scripts/fetch-lawnchair.sh`, `kairo-core/build.lawnchair.gradle` | 256 MB | Abandoned AOSP launcher build | **Unused by the shipping APK** `[V]` |
 
-> **Test Note:** `pnpm typecheck` was directly run and passed (`tsc --noEmit` exit 0). Full `cargo test --workspace` was **not** re-run on this machine due to `/data` having 1.8 GiB free; [`engineering/TEST_MATRIX.md`](engineering/TEST_MATRIX.md) records the last verified run at 149 Windows / 154 Linux tests passing (2026-11-12).
+### 1.2 Build and test truth `[V]`
 
-### 1.2 Verified Defects, Drift & Conflicts with the Revised Vision
-
-1. **Superseded Roadmap (`engineering/KAIRO_OS.md`, `MASTER_ROADMAP.md` ADR-0012..0015):** The prior 2026-11-20 plan locked Kairo into a **browser-only (`apps/kairo-web`)** UI streaming a full **sway + wayvnc + noVNC** container desktop. That conflicts directly with the new mobile-first Pixel/Android shell operating the native host OS without wrapping it in a simulated desktop.
-2. **Legacy Agent Filesystem Bypass (`apps/kairo-agent/src/session.rs`):** `Session` still uses legacy `apps/kairo-agent/src/fs.rs` (`FilesystemHandler`), which only rejects `..` and lacks symlink canonicalization, ignoring `KairoCore::fs()` (`crates/kairo-core/src/fs.rs`) which already implements traversal-safe canonical checks and `ExecutionTarget::{Host, Managed}`.
-3. **Plaintext Token Log & Unimplemented Agent TLS (`apps/kairo-agent/src/server.rs`):**
-   - `server.rs:116` logs `auth_token = ?self.config.auth_token`, printing the `Option<String>` token in plaintext and bypassing `AgentConfig`'s redacted `Debug` implementation.
-   - `AgentConfig` defines `tls_cert`/`tls_key` (`config.rs`), but `Server::run` binds plain TCP + `accept_async` without TLS.
-   - Tokens have no expiry or per-session revocation, and `PermissionManager::require_level(OperationLevel::Read)` returns `Ok(())` unconditionally (`crates/kairo-core/src/auth.rs:48`).
-4. **Mobile-Hostile Graphics & Input Pipeline (`apps/kairo-agent/src/gui/x11.rs`, `gpu.rs`):**
-   - Sends uncompressed `raw_rgba` over WebSocket (`RawSurfaceFrame`), saturating mobile LTE/Wi-Fi and stressing 4 GB RAM devices.
-   - Hardcodes `1920x1080` `Xvfb`, provides no window manager (floating/unmanaged chrome, hardcoded `--force-device-scale-factor=1.25`), and forces apps off Wayland (`env_remove("WAYLAND_DISPLAY")`).
-   - `KeycodeMapper` handles ASCII/navigation XTEST keys only — no Android IME Unicode/compose/text-commit injection, no touch/pinch/drag-scroll mapping, no audio, no clipboard sync.
-   - `GpuManager::start_stream` and `get_stream_stats` (`gpu.rs`) are non-functional stubs (`"kairo-gpu://stream/{id}"`).
-5. **Simulated & Browser-Coupled UX in `apps/kairo-web`:**
-   - `BootScreen.tsx` plays timed fake SSH/provisioning steps.
-   - `AddServerModal.tsx` prompts for SSH credentials (`port 22`, password/key), whereas `kairo-agent` speaks token-authenticated Kairo WebSocket/Tunnel (`port 9600`), not SSH.
-   - `lib/api/server.ts` falls back to browser `IndexedDB` + hardcoded `"Local Ubuntu (WSL)"` / `username: "sahil"`; `storage/db.ts` writes `authToken` to `localStorage`; `TrashApp.tsx` and `SettingsApp.tsx` (wallpaper/bar) store fake browser-local state; `BrowserApp.tsx` embeds a local `<iframe>`.
-6. **Agent/Core Gaps for Real Remote OS Operations:**
-   - `AppManager` holds a single global `RemoteGuiBackend` shared across sessions; `launch_app` returns an empty `surface_id`.
-   - `NotificationManager` is an in-memory stub disconnected from host D-Bus (`org.freedesktop.Notifications`).
-   - `MediaManager` invokes `playerctl` only (no bidirectional audio stream).
-   - `system.rs` shells out directly to `docker` CLI outside `kairo-bridge`.
-   - `ServiceSupervisor::stop_service` signals only the root PID (`libc::kill`), risking orphaned child processes unless moved to process groups/cgroups.
-
----
-
-## 2. Component Classification Matrix
-
-| Bucket | Verified Components | Disposition |
+| Tree | Command | Result |
 |---|---|---|
-| **Reusable (Keep / Extend)** | `kairo-common`, `kairo-protocol` framing + `proto/kairo/v1/*.proto`, `kairo-transport` (WS + `ReverseTunnelClient`), `kairo-core` (`ManagedUserspace`, `FilesystemApi`, `package/*`, `ServiceSupervisor`, `config`, `dots`, `audit`, `state`), `kairo-discovery` (`hardware`, `isolation`, `packages`, `init`, `privileges`), `kairo-bridge` trait model + `apt`/`pacman`/`systemd`/`openrc`, `apps/kairo-agent` (`server` rate-limiter, `session` latest-wins frame queue, `pty`, `app_manager` `.desktop` scanner, `gpu` NVML/DRM detection), `apps/kairo-cli`. | Retain intact; preserve existing Rust unit/integration suites. |
-| **Incompatible (Replace / Re-architect)** | `gui/x11.rs` raw uncompressed `Xvfb` `1920x1080` `raw_rgba` pixel loop as primary mobile stream; `apps/kairo-web` React desktop-in-browser shell (`Desktop`/`Dock`/`Workspaces`/`WindowManager`) as primary client; `apps/kairo-desktop` Tauri sidecar wrapper; `packages/kairo-runtime` hand-rolled TS protobuf codec as Android transport. | Freeze/demote `kairo-web` & `kairo-desktop`; do not build Android around Tauri/WebView or raw RGBA. |
-| **Obsolete (Retire Gradually, Do Not Delete Yet)** | `engineering/KAIRO_OS.md` & `MASTER_ROADMAP.md` M10–M20 sway/noVNC web roadmap; `apps/kairo-agent/src/fs.rs` (superseded by `core.fs()`); fake `BootScreen`/`IndexedDB` WSL mock/`TrashApp`/`BrowserApp` iframe in `kairo-web`; stubbed `gpu.rs` `kairo-gpu://` URL generator; `docker` shell-outs in `system.rs` (migrate behind service/runtime traits). | Mark deprecated once replacements pass tests; zero deletion during transition approval. |
-| **Missing (Must Build)** | **Kairo Mobile (Android)** app (Kotlin + Jetpack Compose + Rust FFI `cargo-ndk`/`uniffi` client); **Kairo OS** Pixel-inspired mobile shell (Launcher, Multitasking/App Switcher, Remote Files, Notifications, Quick Settings); **Kairo Graphics** hardware/software **H.264/VP8** frame encoder + `MediaCodec` zero-copy Android `Surface` decoder; **Wayland headless compositor backend** (with XWayland fallback) + dynamic viewport/DPI/rotation resize; **Adaptive Application Layer** (touch->pointer/scroll, Android IME->Wayland text-input / XTEST, app discovery metadata/icons, orientation hints); **Audio stream** (PipeWire/Pulse -> Opus); **Host Notification D-Bus bridge**; **System/Session APIs** exposing `KairoCore` over `kairo-protocol`; **Platform Adapters** for `dnf` & Windows (`DXGI`/WGC, Win32 services/packages); **GitHub Actions CI** for `cargo test`, `kairo-agent` Linux tarballs, and Android APKs. | Implement incrementally per Part 6. |
+| `08f9030` (clean clone) | `cargo test --locked --workspace --no-fail-fast` | **304 passed, 0 failed, 2 ignored**, 44 test binaries |
+| Working tree | `cargo test` | **fails**: `could not compile kairo-agent (lib) due to 10 previous errors` |
+| Working tree | `cargo fmt --all -- --check` | **fails** (`app_adapter.rs`, 10+ diffs) |
+
+The 10 errors are all unfilled struct fields introduced by the protobuf additions: `LaunchAppResponse{adapter_profile, applied_viewport, geometry_revision, launch_id, launch_mode, native_screen_id}`, `RemoteSurface{launch_id, geometry_revision}`, `ConfigureSurfaceResponse`, `SurfaceFrame{geometry_revision}`, `SurfaceLifecycleEvent`, `InstallPackagesResponse{app_results}`, `LinuxApp{app_kind, adapter_profile, …}`, plus one type-annotation error at `app_adapter.rs:43`.
+
+**Consequence:** the last known-good artefact is `08f9030`. Everything below treats that commit as the baseline to preserve, and treats the working tree as unfinished work to reconcile — not as a foundation.
+
+### 1.3 Pieces of the revised vision that already exist `[V]`
+
+- **iOS-style local shell:** `MainActivity` hosts a Compose `NavHost` with onboarding, home, switcher, surface, terminal, files, control-centre and system routes; `IosShellTheme.kt` provides squircles, wallpaper, grouped cards and a frosted dock.
+- **Remote-app-only launcher:** no `LauncherApps`, `queryIntentActivities` or `getInstalledApplications` call exists anywhere in the Android sources. The grid is fed exclusively by the agent's app list.
+- **Launch-mode plumbing:** `AppLaunchMode{NATIVE_TERMINAL, NATIVE_FILES, NATIVE_BROWSER, NATIVE_UI, MOBILE_SURFACE_STREAM}` and `MobileViewport{width_dp, height_dp, scale_milli}` already exist in `app.proto`; `KairoRepository.launchApp` sends `mobileViewportMode` (default `true`) plus a viewport.
+- **Adaptive rules engine (new, unwired):** `app_adapter.rs` (262 LOC) resolves launch mode, adapter profile and a 400×800 dp mobile viewport, launches Chromium-family apps with a mobile UA, and can run GTK apps through `broadwayd` (`GDK_BACKEND=broadway`) for WebView rendering. `app_catalog.rs` (213 LOC) classifies apps as `Home` / `Library` / `Hidden`, hiding distro utilities. **Neither module is referenced from `session.rs`** `[V]`.
+- **OTA OS image backend (new):** `crates/kairo-core/src/os_image/` (2,214 LOC) with schema, SHA-256 content-addressed store, resolver and default bundle; opcodes 150–153; FFI methods `get_os_image/check_os_image_update/apply_os_image_update`; Android `OsImageStore.kt` + repository wiring + unit test. **No agent handler exists** (`grep GetOsImage apps/kairo-agent` → empty), so OTA is not end-to-end `[V]`.
+- **Video pipeline:** `gui/encoder.rs` drives `ffmpeg`/x264 with GOP-aware buffering, IDR recovery and a latest-wins queue; Android has `H264StreamDecoder`, `AnnexB`, `DecoderSyncPolicy` and `RemoteSurfaceScreen`.
+- **Security work from the old report is done:** TLS acceptor wired (`server.rs`), token expiry/revocation (`TokenManager`), `OperationLevel::Read` now requires an authenticated actor, `session.rs` read/write go through `core.fs()`, `auth_token` is no longer logged `[V]`.
+
+### 1.4 Verified defects against the new vision `[V]`
+
+| # | Defect | Evidence |
+|---|---|---|
+| D1 | Working tree does not compile; `fmt` fails | §1.2 |
+| D2 | New catalog/adapter modules are dead code | no references outside their own files |
+| D3 | Phone launches still get a desktop surface | `x11.rs:432` starts `Xvfb` at `1920x1080x24`; `x11.rs:683-689` only resizes when `width≥1920 || height≥1080` and then clamps **up** to `max(1920) × max(1080)`, so a 412 dp portrait request becomes 1920 px wide |
+| D4 | Default transport is raw pixels | damage frames are `codec:"raw_rgba"`, uncompressed BGRA→RGBA; a 1920×1080 frame is ≈8.3 MB, 412×915 is ≈1.5 MB |
+| D5 | Wayland backend is fixed 1280×720 | `wayland.rs:19-20`, no viewport negotiation |
+| D6 | OTA OS image has no agent RPC handler | §1.3 |
+| D7 | `apps/kairo-android/kairo-os` is dead weight in the tree | not in Gradle settings |
+| D8 | `third_party/lawnchair` (256 MB) + patch + fetch script are unused | no Gradle reference |
+| D9 | Engineering docs contradict the code | `IMPLEMENTATION_STATUS.md`: Android "PLANNED"; `MASTER_ROADMAP` describes a Pixel/Material-3 shell, not the iOS shell that shipped |
+| D10 | No Android instrumented tests | `apps/kairo-android/**/src/test` only; no `androidTest` |
 
 ---
 
-## 3. Architectural Alignment with Revised Kairo Vision
+## 2. Component classification
+
+| Bucket | Components | Disposition |
+|---|---|---|
+| **Reusable as-is** | `kairo-common`, `kairo-protocol` (framing + protos), `kairo-transport` (TLS WS + reverse tunnel), `kairo-discovery`, `kairo-bridge` traits + apt/pacman/dnf/desktop ownership, `kairo-core` userspace/FS/packages/services/config/dots/audit/state, `kairo-cli`, agent PTY + sessions + file API + rate limiter, `kairo-client-ffi`, Android Keystore profile store + Cloud clients + SnapshotCache + unit tests | Keep; preserve every existing test |
+| **Reusable with adaptation** | `gui/x11.rs` damage loop (replace payload, keep capture), `gui/encoder.rs` (keep as opt-in tier), `gui/wayland.rs` (needs geometry negotiation), `RemoteSurfaceScreen` + decoder (needs a tile path), `os_image` (needs an agent handler + client UI), `app_catalog`/`app_adapter` (need wiring) | Extend, do not rewrite |
+| **Incompatible with the decision** | AOSP/Lawnchair launcher fork (`third_party/lawnchair`, `build.lawnchair.gradle`, fetch/patch scripts), `apps/kairo-android/kairo-os` (assumes Lawnchair hosts the shell) | Do not build, do not delete yet; isolate from the build |
+| **Obsolete / frozen** | `apps/kairo-web` (fake boot animation, IndexedDB fallbacks, iframe "browser"), `packages/kairo-runtime` (drifted codec), `apps/kairo-desktop`, `engineering/KAIRO_OS.md` (sway/wayvnc/noVNC), `MASTER_ROADMAP` Phases 0–5 / M10–M20, `KAIRO_ARCHITECTURE_CORRECTION.md` §2–§7 (Pixel/Lawnchair plan) | Mark superseded; keep on disk |
+| **Missing** | Session-root HOME isolation (§3.2); lossless tile transport (§3.1); agent OS-image handler; Android instrumented test; notification bridge to the host; audio; real resize in X11/Wayland; a green CI gate on the current tree | Build in small steps (§6) |
+
+---
+
+## 3. How the existing agent, protocol and graphics fit
+
+### 3.1 The streaming question (the honest answer)
+
+Every remote GUI app must send *something* over the network. A VPS renders with its own CPU/GPU, but the result can only reach the phone as pixels or as drawing commands. There is no third option, and no way to run an Android app "on the VPS" — the two machines share no address space.
+
+So "no video" is achievable; "no pixel-ish transport for pixel apps" is not. What we can do is stop using a *video codec* as the default and stop shipping desktop-sized frames.
+
+| Tier | Mechanism | What crosses the wire | Exists today |
+|---|---|---|---|
+| **G0 — Native / web views** | Native Compose views over real APIs: PTY terminal, file browser/SAF, packages, services, metrics, settings. Host-served web UI in a mobile-UA `WebView`. GTK apps via **Broadway**, which sends HTML5 canvas updates to a `WebView` (no framebuffer protocol, no video codec). | text / HTML / JSON / canvas ops | Terminal, files, system, FFI: `[V]`; Broadway: written, unwired `[V]`; WebView route: **missing** |
+| **G1 — Lossless damage tiles** `[P]` | Keep the existing X11 damage loop; replace `raw_rgba` with per-rect zlib/zstd tiles (`codec:"tiles"`), composited on the phone into a `Bitmap`. Sharp text, no codec, idle ≈ 0 bytes. | changed rectangles, compressed | damage detection `[V]`, tile codec `[P]` |
+| **G2 — X11 protocol forwarding** `[P]` | Forward the X11 wire protocol into an on-device X server; apps draw with primitives. Closest to "native feel". | drawing commands | none; needs a client X server (licence + size cost) |
+| **G3 — H.264** | Existing encoder/decoder, used only for motion-heavy apps. | video | `[V]` |
+
+Recommendation: **G0 for everything that has a non-pixel interface, G1 as the default for GUI apps, G3 opt-in per app, G2 deferred.** G2 is the only route that removes pixels entirely for GUI apps, but the mature Android X servers are copyleft (Termux:X11 GPL-3.0, Xpra GPL-2.0), which conflicts with a closed APK; a permissive implementation is a large project and should not gate the migration.
+
+This also answers "why does it feel like a video": because it *is* the worst case — full 1920×1080 raw frames, (D3, D4). Fixing the geometry and the payload removes the video feel without changing the architecture.
+
+### 3.2 "A separate folder for our OS" `[P]`
+
+The user's instinct is already half-built. `ManagedUserspace` gives a private root with `config/ packages/ services/ state/ logs/ cache/ tmp/` and a checksummed manifest `[V]`. Proposal: add two directories and use them when launching apps —
 
 ```
-┌────────────────────────────────────────────────────────────────────────────┐
-│ Android Device (Snapdragon 662 / 4 GB RAM)                                 │
-│  ┌──────────────────────────────┐   ┌───────────────────────────────────┐  │
-│  │ Kairo OS (Jetpack Compose)   │   │ Kairo Mobile Connectivity Layer   │  │
-│  │ • Pixel Launcher / Drawer    │   │ • Saved VPS Profiles (Android     │  │
-│  │ • Multitasking Surface Cards │   │   Keystore-encrypted credentials) │  │
-│  │ • Native Files / Settings    │   │ • Direct WSS/TLS or Reverse Tunnel│  │
-│  │ • Host Notification Mirror   │   │ • SSH Bootstrapper (opt. initial  │  │
-│  └──────────────┬───────────────┘   │   agent install only, zero infra) │  │
-│                 │                   └─────────────────┬─────────────────┘  │
-│  ┌──────────────▼─────────────────────────────────────▼─────────────────┐  │
-│  │ Kairo Client Core (Rust via UniFFI + Android MediaCodec / AudioTrack)│  │
-│  │ • Shared kairo-protocol + kairo-transport (no codec drift)           │  │
-│  │ • Hardware H.264 MediaCodec -> SurfaceView/SurfaceControl (0-copy)   │  │
-│  │ • Adaptive Input: Touch/IME/Gestures -> Kairo Input + Surface Resize │  │
-│  └──────────────────────────────────┬───────────────────────────────────┘  │
-└─────────────────────────────────────┼──────────────────────────────────────┘
-                                      │ WSS (TLS) or Reverse Tunnel (e2e)
-┌─────────────────────────────────────▼──────────────────────────────────────┐
-│ Remote Host / VPS (Native OS Preserved — Linux First, Windows Ready)       │
-│  ┌──────────────────────────────────────────────────────────────────────┐  │
-│  │ kairo-agent (Session / Surface Coordinator / Auth / Rate-Limiter)    │  │
-│  └───┬────────────────────┬───────────────────────┬─────────────────────┘  │
-│      │                    │                       │                        │
-│  ┌───▼────────────┐  ┌────▼──────────────┐  ┌─────▼─────────────────────┐  │
-│  │ Kairo Core     │  │ Platform Adapters │  │ Kairo Graphics & Adaptive │  │
-│  │ • Host &       │  │ (kairo-bridge)    │  │ • Headless Wayland +      │  │
-│  │   Managed FS   │  │ • Linux: systemd/ │  │   XWayland per-app/desktop│  │
-│  │ • Config/Dots  │  │   openrc, apt/    │  │ • VAAPI/NVENC/x264/openh2 │ │
-│  │ • Pkg/Service  │  │   pacman (+dnf)   │  │   64 -> NAL stream        │  │
-│  │   Supervisor   │  │ • D-Bus Notif &   │  │ • Viewport/DPI/Orientation│  │
-│  │ • Audit & Auth │  │   PipeWire Audio  │  │ • Wayland text-input/IME  │  │
-│  └────────────────┘  │ • Future: Windows │  │ • App discovery + icons   │  │
-│                      └───────────────────┘  └───────────────────────────┘  │
-└────────────────────────────────────────────────────────────────────────────┘
+~/.kairo/os/
+├── home/            HOME for every app launched by Kairo
+├── applications/    XDG_DATA_DIRS entry; Kairo-owned .desktop files
+├── config/          XDG_CONFIG_HOME
+├── cache/           XDG_CACHE_HOME
+├── tmp/             TMPDIR
+└── run/             XDG_RUNTIME_DIR (per session)
 ```
 
-### How Existing Subsystems Map
+Apps are spawned with those env vars (`AppCommand.environment` already exists) `[V]`. Effect: the host keeps its OS, packages and services untouched; everything an app writes lands inside one folder that can be snapshotted, reset or deleted. This is the practical reading of "don't give the OS full storage" — no VM image, no 40 GB iOS filesystem, a few hundred MB of per-user state.
 
-1. **Kairo Mobile -> `kairo-transport` + New Android Connectivity Layer:**
-   - Keep `kairo-transport`'s 20-byte framing and `ReverseTunnelClient` so VPS machines behind NAT still work with zero mandatory relay costs (user-hosted relay or direct TLS WebSocket / WireGuard / Tailscale / SSH local port forward).
-   - Provide an optional one-time **SSH bootstrapper** inside Kairo Mobile (e.g., `russh` in Rust FFI) solely to install/start `kairo-agent` on a fresh VPS and retrieve its enrollment token — eliminating fake `BootScreen` animations and broken curl-only onboarding.
-2. **Kairo OS -> Native Android Shell Replacing `kairo-web` Chrome:**
-   - The Pixel-inspired launcher, app drawer, dynamic wallpaper colors, notifications, multitasking cards, file manager, and settings live **natively on Android** (reusing Material 3 + Lawnchair/Launcher3 UI patterns), backed by live RPCs to `kairo-agent`. Every app opened from the launcher is a **real remote host application** (plus native Android views over real remote APIs like Files, Terminal PTY, System/Service Settings, and Notifications).
-3. **Kairo Core -> Unified System Control Plane:**
-   - Expose existing `KairoCore` capabilities (`fs`, `packages`, `services`, `config`, `dots`, `userspace`, `audit`) through additive `kairo-protocol` opcodes so mobile clients and `kairo-cli` share identical semantics and audit logs.
-4. **Platform Adapters -> Extended `kairo-bridge` + `kairo-discovery`:**
-   - Keep `ServiceOps`/`PackageOps`/`ProcessOps` traits; add `DisplayBackend`, `InputInjector`, `AudioBackend`, `NotificationBackend`, and `AppCatalog` traits inside a clean adapter boundary so Linux (`Wayland/XWayland`, `D-Bus`, `PipeWire`, `apt`/`pacman`/`dnf`) can later sit cleanly alongside a Windows adapter (`DXGI`/`WGC`, Win32 `SendInput`, WASAPI, `winget`/SCM).
-5. **Kairo Graphics + Adaptive Application Layer -> Replacing `raw_rgba` X11 Polling:**
-   - Replace uncompressed `raw_rgba` polling with an **encoded video surface pipeline** (hardware NVENC/VAAPI where available, fast CPU `openh264`/`x264` ultrafast zero-latency baseline fallback where headless VPS has no GPU) wrapped into existing `SurfaceFrame` (`codec = "h264-annexb"`, NAL packets, `damage_rects` optional/dirty hint, `latest-wins` queue already in `session.rs`).
-   - Add per-surface **negotiated geometry (`width`, `height`, `scale_dpi`, `orientation`)**: when the phone rotates or resizes a split/pip card, the client sends a resize event -> remote compositor resizes the app window/output rather than shrinking a fixed `1920x1080` desktop.
-   - Adapt Android touch/gestures into remote pointer/drag/wheel events and route Android keyboard/IME commits via Unicode/text-input protocol messages rather than raw X11 scan codes alone.
+### 3.3 Protocol and adapters
+
+`kairo-protocol` needs no new transport: the virtual-stream layer already carries opaque binary (it carries H.264 today), so tiles and X11 bytes fit without a second channel. `kairo-bridge` gains nothing new for this phase; the adapter work is inside the agent's launch path. Windows stays a separate trait implementation and is not pretended to exist.
 
 ---
 
-## 4. Minimum Changes Required to Transition Existing Code
+## 4. Minimum changes to transition (surgical, ordered)
 
-These surgical edits prepare the Rust backend without breaking existing tests or deleting `kairo-web`/`kairo-desktop`:
+Each item is small and independently testable. None deletes an existing implementation.
 
-1. **Fix Security & Wiring Drift in `apps/kairo-agent` & `crates/kairo-core`:**
-   - Remove plaintext `auth_token` logging in [`server.rs:116`](apps/kairo-agent/src/server.rs#L112-L119); wire `rustls` TLS acceptance when `tls_cert`+`tls_key` are configured (keep plain WS fallback only when explicitly unbound/loopback/tunneled).
-   - Route `session.rs` file opcodes (`Read/Write/List/Watch/Delete`) through `self.core.fs()` (`ExecutionTarget::Host`) instead of legacy `apps/kairo-agent/src/fs.rs`, immediately closing the symlink escape gap while keeping `FilesystemHandler` temporarily for backward test compatibility.
-   - Tighten `crates/kairo-core/src/auth.rs` so `OperationLevel::Read` verifies authenticated session actor identity, and issue scoped session tokens with expiry/revocation.
-   - Update [`ServiceSupervisor`](crates/kairo-core/src/runtime.rs) to spawn services in a new process group (`setsid`/`setpgid`) and terminate the process group (`-pid`).
-2. **Make `kairo-discovery` & `kairo-protocol` Transition-Ready (Additive Only):**
-   - Fix `os_info.rs:75` stale `native_adapter_available` flag and extend `SystemProfile` (`discovery.proto`) with compositor (`wayland`/`x11`), GPU encoders (`vaapi`/`nvenc`/`software`), audio (`pipewire`/`pulse`), and D-Bus availability.
-   - Add backward-compatible opcodes/messages to `proto/kairo/v1/` (without breaking `version = 1` handshake):
-     - `TextCommitEvent` / `TouchEvent` / `ClipboardSync` in `app.proto`.
-     - `ResizeSurfaceRequest` carrying `scale_dpi` and `orientation`.
-     - Encoded frame metadata (`keyframe`, `codec`, `pts_us`) on `SurfaceFrame` (keeping `"raw_rgba"` valid for legacy tests).
-     - `Core*` opcodes exposing `KairoCore` packages/services/config/dots/audit to `Kairo OS` Settings.
-     - App icon bytes/hash in `AppEntry` (`app.proto`) for the Pixel Launcher drawer.
-3. **Introduce `VideoEncoder` & Dynamic Surface Sizing in `apps/kairo-agent/src/gui/`:**
-   - Extract frame capture (`CaptureSource`) from frame encoding (`FrameEncoder`: `RawRgbaEncoder` for tests + `H264Encoder` via FFmpeg/x264/OpenH264 CLI or crate).
-   - Add a **Wayland headless compositor backend** (e.g., headless `wlroots`/`cage`/`labwc` or `gamescope`/`sway` scoped *per-app output*, with `Xvfb` + lightweight WM fallback when Wayland isn't available) so each app runs in a phone-aspect-ratio resizable window with proper DPI scaling (`GDK_SCALE`, `QT_SCALE_FACTOR`, Wayland fractional scale) instead of fixed `1920x1080`.
-   - Scope GUI surfaces per `Session` (or tracked ownership) in `AppManager` and populate `surface_id` deterministically on launch.
-4. **Decouple Workspace Builds & Fix Installer (`scripts/install.sh` + CI):**
-   - Exclude `apps/kairo-desktop` from default workspace checks when the Tauri sidecar binary isn't present (or check `kairo-agent` + workspace crates explicitly in CI) so Linux and GitHub Actions build cleanly.
-   - Update `scripts/install.sh` to support both rootless user (`~/.local/bin` + `systemctl --user`) and root (`systemd`) installs once GitHub Actions publishes `kairo-agent-x86_64-unknown-linux-gnu.tar.gz` and `aarch64-unknown-linux-gnu.tar.gz`.
-5. **Freeze Fake Flows in `apps/kairo-web`:**
-   - Do not delete `apps/kairo-web` yet, but freeze new desktop-shell features; sync `packages/kairo-runtime` opcodes only if web debug client remains needed during early agent bring-up.
+1. **Restore green.** Either finish the 10 missing protobuf fields (mechanical) or `git stash` the swarm changes and re-land them as one reviewable commit. Gate: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` green, matching `08f9030`'s 304 tests.
+2. **Isolate what is not built.** Remove `kairo-os`, `build.lawnchair.gradle`, `third_party/lawnchair`, the patch and the fetch script from the build path (leave files). Gate: `./gradlew :app:assembleDebug` needs no Lawnchair checkout.
+3. **Wire the catalog.** Call `AppCatalog` from the `ListApps` handler; return `Home`/`Library` scopes. Gate: a Debian VPS with 40 installed `.desktop` files yields ~4 core apps on Home and no `systemd-*`/`htop` noise.
+4. **Honour the viewport.** Pass `MobileViewport` into `X11Backend`/`WaylandBackend`; size the virtual screen to `width_dp × scale` and stop the `max(1920)` clamp. Gate: a 412×915 dp request yields a 1080×2400 virtual screen and a portrait window.
+5. **Session root (§3.2).** Add `home`/`applications` to the layout and export the env vars on launch. Gate: an app launched from Kairo writes config only under `~/.kairo/os/`.
+6. **Tile transport (§3.1 G1).** Add `codec:"tiles"` next to `raw_rgba`/`h264`; compress each damage rect (zlib level 1) and composite on Android. Gate: text app over LTE stays legible at <1 Mbps average; H.264 still selectable.
+7. **Agent OS-image handler.** Implement opcodes 150–153 in `session.rs` over the existing `os_image` store. Gate: theme/layout change lands without reinstalling the APK.
+8. **WebView tier.** Add the missing browser route so host-served web UI opens natively with a mobile UA. Gate: a remote `code-server`/Gitea opens full-screen, no desktop layout.
+9. **Docs truth pass.** Update `README`, `IMPLEMENTATION_STATUS`, `MASTER_ROADMAP` (supersede Phases 0–5), add an ADR for option 3. Gate: no doc claims a component is "planned" when it is shipped.
 
 ---
 
-## 5. Practical Mobile Application Foundation (Android / SD 662 / 4 GB RAM)
+## 5. Mobile application foundation
 
-### 5.1 Evaluation of AOSP & Lawnchair Components
+**Decision: one normal APK, no custom ROM, no AOSP fork.** Verified reasons: no laptop, free-tier CI only, Play Protect sensitivity, and a 4 GB target device. A custom Android build would need a >100 GB AOSP checkout, signing keys and a laptop-class build host — every constraint is violated.
 
-| Source / Component | License | Practical to Reuse? | Assessment for Kairo OS (SD 662 / 4 GB RAM) |
-|---|---|---|---|
-| **Lawnchair Workspace / Launcher3 fork** | Apache-2.0 | **Patterns & UI specs only (Selective)** | Lawnchair (`LawnchairLauncher/lawnchair`) is a heavy full AOSP `Launcher3` Android Gradle/Soong build coupled to `Quickstep` (`com.android.launcher3`, system Recents permissions, hidden AOSP APIs, icon-pack loaders). Forking all of Lawnchair adds huge build weight and breaks unprivileged APK builds on GitHub Actions. **Recommended:** Extract/mirror Lawnchair's UX patterns (At-a-Glance header, search dock, themed icons, folder sheets, grid metrics) in clean **Jetpack Compose + Material 3**, and optionally import only lightweight standalone icon-pack/Monet helper logic (Apache-2.0). |
-| **AOSP `Launcher3` / `ROLE_HOME`** | Apache-2.0 | **Role Intent only** | Declare `CATEGORY_HOME` optionally so users *can* set Kairo OS as their Android launcher if desired, while functioning primarily as a **normal unprivileged app** (no root, no `privileged_app` signature needed). |
-| **AOSP `MediaCodec` + `SurfaceView`** | Android SDK | **Yes — Mandatory Core** | Snapdragon 662 (Adreno 610 + Qualcomm Venus hardware video block) decodes 1080p H.264/HEVC in hardware with minimal CPU/RAM (<30 MB). Render NAL frames straight to `SurfaceView`/`SurfaceHolder` with zero CPU pixel copies (unlike WebView `<canvas>`). |
-| **AOSP `InputConnection` / `SoftwareKeyboardController`** | Android SDK | **Yes — Mandatory Core** | Captures Android IME composition, predictive text, backspace, and hardware keyboard events, translating them to Kairo `TextCommitEvent` / `KeyEvent` instead of broken scan-code heuristics. |
-| **Material 3 + `material-color-utilities`** | Apache-2.0 | **Yes — Core UI** | Provides authentic Android 14/15 Pixel look (`dynamicLightColorScheme` / `dynamicDarkColorScheme` on Android 12+, fallback seed palette on older/custom ROMs) at negligible RAM cost. |
-| **AOSP `WindowManager` Jetpack (`androidx.window`)** | Apache-2.0 | **Yes — Adaptive Layout** | Gives display insets, IME height, fold/tablet/landscape breakpoints so remote app surfaces automatically compute exact pixel size & DPI. |
+| Layer | Choice | Why |
+|---|---|---|
+| App container | Single `:app` + `:kairo-core` Gradle modules, `minSdk 29`, `targetSdk 35`, three ABIs | Already shipping `[V]` |
+| Shell | Jetpack Compose, iOS-style visual language, original iconography | Already implemented `[V]`; no Apple assets, no SF Pro (Apple licence), no Apple wallpapers |
+| Launcher role | Optional `CATEGORY_HOME` intent filter | Present `[V]`; user choice, not a requirement |
+| Native OS surface | PTY, `DocumentsProvider` + SAF, `MediaCodec`, `InputConnection`, `androidx.window` | Real Android APIs, no reimplementation |
+| Lawnchair / AOSP `Launcher3` | **Do not fork.** Take patterns only (grid metrics, folder sheet, search ordering) | Fork costs a 256 MB vendor tree, a ~12-minute CI build and privileged `Quickstep`/`SystemUI` APIs for a shell we already have `[V]` |
+| AOSP `DocumentsUI` | Borrow interaction patterns; keep our own `DocumentsProvider` | Avoids a second UI toolkit |
+| Remote apps | G0/G1/G3 tiers of §3.1 | No simulated apps anywhere |
 
-### 5.2 Recommended Android Client Stack (Built & Tested Without a Laptop)
-
-- **UI & Shell (`apps/kairo-android`):** Kotlin + Jetpack Compose (Material 3 Dynamic Color) + Navigation + `SurfaceView` for remote surfaces. Zero WebView/Chromium overhead (saves ~250–400 MB RAM vs Tauri/PWA on a 4 GB SD 662 phone).
-- **Shared Core (`crates/kairo-client-ffi`):** Small Rust library wrapping `kairo-protocol` + `kairo-transport` + `russh` (optional SSH bootstrap) exposed via **UniFFI** (Kotlin bindings) and compiled with `cargo-ndk` for `arm64-v8a` (SD 662) + `x86_64` (CI/emulator).
-  - Guarantees **zero protocol drift** between `kairo-agent` and Android.
-  - Keeps WebSocket I/O, framing, keepalive, reconnect backoff, and `latest-wins` NAL buffering in native Rust outside JVM GC pauses.
-- **Memory & Thermal Guardrails for Snapdragon 662 (4 GB RAM):**
-  - Target 720p–1080p scaled remote surfaces @ 30–60 fps adaptive bitrate (1–4 Mbps H.264 High/Constrained Baseline).
-  - **1 active foreground stream + paused snapshot thumbnails** for background remote apps in the Kairo OS app switcher (never decode 5 background video streams simultaneously).
-  - Cap decoded/pending NAL queue depth to `2` frames (`latest-wins` drop policy, mirroring `session.rs`).
-- **Phone-Only Development & Zero-Cost Infrastructure Workflow:**
-  - All Rust + Android APK builds run automatically in **GitHub Actions** (`ubuntu-latest`, free tier):
-    1. `rust-ci.yml`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace --exclude kairo-desktop`.
-    2. `release-agent.yml`: static/glibc `kairo-agent` binaries for `x86_64` & `aarch64` Linux attached to GitHub Releases.
-    3. `android-ci.yml`: builds `kairo-client-ffi` via `cargo-ndk` + Gradle `assembleDebug` (signed debug/nightly APK artifact downloadable directly on the phone) and tagged `assembleRelease` APK.
-  - Connectivity incurs **$0 mandatory cloud cost**: direct TLS/WS to user's VPS, SSH local tunnel, Tailscale/WireGuard mesh, or optional self-hosted `kairo-relay` (`crates/kairo-transport` tunnel).
+Memory budget for SD 662: one foreground surface (~40–80 MB decoded), thumbnails instead of live background surfaces, tile buffers capped at 2 frames. The existing latest-wins queue and `DecoderSyncPolicy` already encode that policy `[V]`.
 
 ---
 
-## 6. Incremental Migration Plan (Supersedes `MASTER_ROADMAP.md` M10–M20)
+## 6. Migration plan (supersedes `MASTER_ROADMAP.md` Phases 0–5 and M10–M20)
 
-Each phase is small, shippable, and tested on real Linux VPS/Debian servers + Android APK artifacts before advancing.
+Small steps, each shippable from a phone, each gated by a command that can run in GitHub Actions.
 
-| Phase | Goal | Key Deliverables | Exit Gate |
-|---|---|---|---|
-| **Phase 0: Baseline Hygiene & CI** | Clean builds, security fixes, automated builds on GitHub Actions. | Fix `server.rs:116` token log; wire `session.rs` to `core.fs()`; guard `auth.rs` `Read` checks; fix `ServiceSupervisor` process-group stop; add `rust-ci.yml` + `agent-release.yml` (producing `kairo-agent` tarballs for `install.sh`); mark old roadmap superseded. | Existing Rust tests pass in GH Actions; `install.sh` installs a real CI-built `kairo-agent` cleanly on Debian/Ubuntu VPS. |
-| **Phase 1: Core RPC & Discovery Alignment** | Expose full real-OS APIs & accurate host capabilities over `kairo-protocol`. | Additive `proto/kairo/v1` messages (Core packages/services/config/dots/audit, app icons, compositor/encoder capabilities, resize w/ DPI & orientation, IME `TextCommitEvent`); fix `os_info.rs:75`; add `dnf` adapter in `kairo-bridge`. | Integration tests verify remote client can list/manage real host files, packages, services, and `SystemProfile` capabilities over WS. |
-| **Phase 2: Encoded Graphics & Adaptive Linux Backend** | Replace `raw_rgba` bottleneck with adaptive, mobile-sized H.264 streams. | `FrameEncoder` trait (`H264` NAL stream + legacy `raw_rgba` fallback); per-surface headless Wayland compositor backend (`cage`/`wlroots`/XWayland) with `Xvfb` fallback; dynamic output resize/DPI (`GDK_SCALE`/`QT_SCALE_FACTOR`); Android-ready Unicode/touch->pointer/scroll injection. | Live Linux VPS test streams real GUI app (`xterm`/Firefox) at phone portrait dimensions in H.264 < 3 Mbps with resize & Unicode input working. |
-| **Phase 3: Kairo Mobile Foundation (Android APK)** | Connect from Snapdragon 662 phone to real VPS with hardware video decode. | `crates/kairo-client-ffi` (UniFFI + `cargo-ndk`); `apps/kairo-android` Kotlin/Compose app; Android Keystore saved machines + token/optional SSH agent bootstrap; `MediaCodec` H.264 `SurfaceView` renderer + touch/IME input loop; `android-ci.yml` APK builds. | Phone installs CI APK, connects to VPS, authenticates, opens PTY terminal + 1 hardware-decoded remote GUI app smoothly within <250 MB client RAM. |
-| **Phase 4: Kairo OS Pixel Shell & Native Integrations** | Turn the mobile app into a cohesive Pixel-inspired OS over the real VPS. | Compose Material 3 Dynamic Color shell (Lawnchair-inspired launcher/app drawer with real remote `.desktop` apps & icons, multitasking card switcher pausing inactive streams, native remote Files browser, Host Settings/Services view); Host D-Bus notification mirror -> Android notifications; clipboard sync; PipeWire/Pulse -> Opus audio playback. | Full daily-driver phone test: launch/switch multiple remote Linux apps, edit/transfer host files, receive host notifications, hear remote audio, zero fake/simulated views. |
-| **Phase 5: Hardening & Windows Adapter Readiness** | Production TLS, isolation polish, and cross-OS adapter verification. | Native TLS termination in `kairo-agent` (`tls_cert`/`tls_key`) + scoped expiring tokens; `kairo-bridge` + `DisplayBackend`/`InputInjector` Windows native implementation plan/prototype (`DXGI`/WGC, `SendInput`, Win32 SCM/winget); performance/memory soak benchmark on SD 662 + 4 GB RAM. | TLS end-to-end verified; memory/battery target met on SD 662; Linux & Windows compile/adapter contracts cleanly separated. |
+| Step | Scope | Exit gate |
+|---|---|---|
+| **T0 — Green again** | §4.1; freeze new agent features until green | CI: fmt, clippy, 304+ tests, APK builds |
+| **T1 — Tree hygiene** | §4.2, §4.9; supersede old roadmap text | APK builds without Lawnchair; docs match code |
+| **T2 — Real mobile launch** | §4.3, §4.4 | 40-entry host shows a clean Home; phone gets a portrait surface |
+| **T3 — Kairo folder** | §4.5 | App state confined to `~/.kairo/os/`; reset = delete one folder |
+| **T4 — No-video default** | §4.6 | Text app usable over mobile data; H.264 only when asked |
+| **T5 — Live OS image** | §4.7 | Theme/layout update without APK reinstall |
+| **T6 — Native tiers + hardening** | §4.8, notification bridge, audio spike, instrumented test on the real phone | Daily-driver pass: launch, switch, files, terminal, one GUI app, zero fake views |
+
+Explicitly **not** in this plan: custom ROM, iOS `.ipsw`/iDam/`iDroid`-style emulation, 40 GB on-device images, retained H.264 as the default path, Lawnchair fork, Windows/macOS promises.
 
 ---
 
-## 7. Open Decisions Before Phase 0 Implementation
+## 7. Risks and open decisions
 
-1. **Primary Encoder Dependency on Linux VPS:** Prefer bundling/calling system `ffmpeg`/`x264` (zero Rust C-sys build headaches on GitHub Actions, easy install via `apt`/`dnf`) vs linking `openh264`/`x264-rs` into `kairo-agent`? *(Recommendation: runtime `ffmpeg`/VAAPI/NVENC pipeline with `openh264` fallback or clean subprocess pipe first for fast Phase 2 delivery.)*
-2. **Legacy `apps/kairo-web` & `apps/kairo-desktop`:** Confirm keeping them frozen on disk (excluded from default CI fail gates) until Phase 4 Android parity, rather than archiving/removing them now.
-3. **Android Min/Target SDK:** Confirm targeting `minSdk = 29` (Android 10, covers virtually all SD 662 devices, guaranteed `MediaCodec` + modern Keystore) and `targetSdk = 35`.
+1. **Licence risk:** GPL-3.0 X server (Termux:X11) / GPL-2.0 (Xpra) cannot be linked into a closed APK. Either keep G1+H.264 or fund a permissive X11 path.
+2. **Apple IP:** an iOS *look* is fine; Apple assets, SF Pro and Apple icons are not licensable for this. All artwork must be original.
+3. **Swarm discipline:** the last parallel swarm left a red tree. Workers must own disjoint files and land behind a green gate; T0 exists because of this.
+4. **Bandwidth/latency reality:** tile transport is excellent for text and lists, poor for video; per-app adapter profiles must pick the tier, not the user.
+5. **Security posture:** TLS, token expiry and scoped FS are in `[V]`, but the agent is still not approved for public exposure; an audit is required before recommending open-internet binding.
+6. **Verification gap:** no physical SD 662 run is recorded. Until T6, all performance claims are unproven.
 
-*Waiting for your approval before implementing Phase 0.*
+---
+
+## 8. Evidence log
+
+```
+host      yiu (instabox m_agrc4mlmmpipcigxpbrigtdhda), Debian 13, 4 vCPU, 8 GB
+baseline  git clone https://github.com/debaucheryparty/Kairo @ 08f9030
+          cargo test --locked --workspace --no-fail-fast
+          → 44 test binaries, 304 passed, 0 failed, 2 ignored (exit 0)
+worktree  rsync of /data/home/Downloads/Kairo (20 modified + 7 new paths)
+          cargo test → exit 101, "kairo-agent (lib) … 10 previous errors"
+          cargo fmt --all -- --check → exit 1
+code      x11.rs:432 Xvfb 1920x1080x24; x11.rs:683-689 resize clamp;
+          x11.rs:578 codec "raw_rgba"; wayland.rs:19 1280x720;
+          proto/kairo/v1/app.proto AppLaunchMode/MobileViewport;
+          crates/kairo-core/src/os_image/* (2,214 LOC);
+          no GetOsImage handler in apps/kairo-agent.
+```
+
+**Nothing below the report was executed.** Awaiting approval before T0.

@@ -1,3 +1,5 @@
+use kairo_protocol::v1;
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiClientVersion {
     pub protocol_version: u32,
@@ -109,6 +111,257 @@ pub struct FfiProvisionResult {
     pub log_output: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppOrigin {
+    Unspecified,
+    Core,
+    UserInstalled,
+    SystemUtility,
+    Curated,
+}
+
+impl From<v1::AppOrigin> for FfiAppOrigin {
+    fn from(value: v1::AppOrigin) -> Self {
+        match value {
+            v1::AppOrigin::Unspecified => Self::Unspecified,
+            v1::AppOrigin::Core => Self::Core,
+            v1::AppOrigin::UserInstalled => Self::UserInstalled,
+            v1::AppOrigin::SystemUtility => Self::SystemUtility,
+            v1::AppOrigin::Curated => Self::Curated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppVisibility {
+    Unspecified,
+    Home,
+    Library,
+    Hidden,
+}
+
+impl From<v1::AppVisibility> for FfiAppVisibility {
+    fn from(value: v1::AppVisibility) -> Self {
+        match value {
+            v1::AppVisibility::Unspecified => Self::Unspecified,
+            v1::AppVisibility::Home => Self::Home,
+            v1::AppVisibility::Library => Self::Library,
+            v1::AppVisibility::Hidden => Self::Hidden,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppLaunchMode {
+    Unspecified,
+    NativeTerminal,
+    NativeFiles,
+    NativeBrowser,
+    NativeUi,
+    MobileSurfaceStream,
+}
+
+impl From<v1::AppLaunchMode> for FfiAppLaunchMode {
+    fn from(value: v1::AppLaunchMode) -> Self {
+        match value {
+            v1::AppLaunchMode::Unspecified => Self::Unspecified,
+            v1::AppLaunchMode::NativeTerminal => Self::NativeTerminal,
+            v1::AppLaunchMode::NativeFiles => Self::NativeFiles,
+            v1::AppLaunchMode::NativeBrowser => Self::NativeBrowser,
+            v1::AppLaunchMode::NativeUi => Self::NativeUi,
+            v1::AppLaunchMode::MobileSurfaceStream => Self::MobileSurfaceStream,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppListScope {
+    Unspecified,
+    Home,
+    Library,
+    Catalog,
+}
+
+impl From<FfiAppListScope> for v1::AppListScope {
+    fn from(value: FfiAppListScope) -> Self {
+        match value {
+            FfiAppListScope::Unspecified => Self::Unspecified,
+            FfiAppListScope::Home => Self::Home,
+            FfiAppListScope::Library => Self::Library,
+            FfiAppListScope::Catalog => Self::Catalog,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPackageAppStatus {
+    Unspecified,
+    Applied,
+    NoEligibleApps,
+    ReconcilePending,
+}
+
+impl From<v1::PackageAppStatus> for FfiPackageAppStatus {
+    fn from(value: v1::PackageAppStatus) -> Self {
+        match value {
+            v1::PackageAppStatus::Unspecified => Self::Unspecified,
+            v1::PackageAppStatus::Applied => Self::Applied,
+            v1::PackageAppStatus::NoEligibleApps => Self::NoEligibleApps,
+            v1::PackageAppStatus::ReconcilePending => Self::ReconcilePending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMobileViewport {
+    pub width_dp: u32,
+    pub height_dp: u32,
+    pub scale_milli: u32,
+}
+
+impl From<v1::MobileViewport> for FfiMobileViewport {
+    fn from(value: v1::MobileViewport) -> Self {
+        Self {
+            width_dp: value.width_dp,
+            height_dp: value.height_dp,
+            scale_milli: value.scale_milli,
+        }
+    }
+}
+
+impl From<FfiMobileViewport> for v1::MobileViewport {
+    fn from(value: FfiMobileViewport) -> Self {
+        Self {
+            width_dp: value.width_dp,
+            height_dp: value.height_dp,
+            scale_milli: value.scale_milli,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOsImageSnapshot {
+    pub revision: String,
+    pub image_id: String,
+    pub version: String,
+    pub build_number: u64,
+    pub manifest_digest_hex: String,
+    pub image_digest_hex: String,
+    pub bindings_digest_hex: String,
+    pub manifest_json: String,
+    pub image_json: String,
+    pub bindings_json: String,
+    pub updated_at_ms: u64,
+}
+
+impl From<v1::OsImageSnapshot> for FfiOsImageSnapshot {
+    fn from(value: v1::OsImageSnapshot) -> Self {
+        Self {
+            revision: value.revision,
+            image_id: value.image_id,
+            version: value.version,
+            build_number: value.build_number,
+            manifest_digest_hex: value.manifest_digest_hex,
+            image_digest_hex: value.image_digest_hex,
+            bindings_digest_hex: value.bindings_digest_hex,
+            manifest_json: value.manifest_json,
+            image_json: value.image_json,
+            bindings_json: value.bindings_json,
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOsImageUpdateCheck {
+    pub status: String,
+    pub active_manifest_digest: String,
+    pub candidate_version: String,
+    pub candidate_build_number: u64,
+    pub candidate_release_notes: String,
+    pub candidate_manifest_digest: String,
+}
+
+impl From<v1::CheckOsImageUpdateResponse> for FfiOsImageUpdateCheck {
+    fn from(value: v1::CheckOsImageUpdateResponse) -> Self {
+        Self {
+            status: value.status,
+            active_manifest_digest: value.active_manifest_digest,
+            candidate_version: value.candidate_version,
+            candidate_build_number: value.candidate_build_number,
+            candidate_release_notes: value.candidate_release_notes,
+            candidate_manifest_digest: value.candidate_manifest_digest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOsImageApplyResult {
+    pub revision: String,
+    pub active_manifest_digest: String,
+    pub already_active: bool,
+    pub version: String,
+    pub build_number: u64,
+}
+
+impl From<v1::ApplyOsImageUpdateResponse> for FfiOsImageApplyResult {
+    fn from(value: v1::ApplyOsImageUpdateResponse) -> Self {
+        Self {
+            revision: value.revision,
+            active_manifest_digest: value.active_manifest_digest,
+            already_active: value.already_active,
+            version: value.version,
+            build_number: value.build_number,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOsImageChangedEvent {
+    pub revision: String,
+    pub active_manifest_digest: String,
+    pub bindings_digest: String,
+}
+
+impl From<v1::OsImageChangedEvent> for FfiOsImageChangedEvent {
+    fn from(value: v1::OsImageChangedEvent) -> Self {
+        Self {
+            revision: value.revision,
+            active_manifest_digest: value.active_manifest_digest,
+            bindings_digest: value.bindings_digest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGetOsImageResult {
+    pub unchanged: bool,
+    pub snapshot: Option<FfiOsImageSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiConfigureSurfaceResponse {
+    pub success: bool,
+    pub applied_viewport: Option<FfiMobileViewport>,
+    pub geometry_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPackageAppResult {
+    pub package_name: String,
+    pub app_ids: Vec<String>,
+    pub status: FfiPackageAppStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInstallPackagesResponse {
+    pub success: bool,
+    pub message: String,
+    pub installed_packages: Vec<String>,
+    pub failed_packages: Vec<String>,
+    pub app_results: Vec<FfiPackageAppResult>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiLinuxApp {
     pub app_id: String,
@@ -122,6 +375,11 @@ pub struct FfiLinuxApp {
     pub icon_png: Vec<u8>,
     pub platform: String,
     pub app_kind: String,
+    pub origin: FfiAppOrigin,
+    pub visibility: FfiAppVisibility,
+    pub launch_mode: FfiAppLaunchMode,
+    pub native_screen_id: String,
+    pub adapter_profile: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -129,6 +387,12 @@ pub struct FfiLaunchResult {
     pub surface_id: String,
     pub process_id: String,
     pub state: String,
+    pub launch_mode: FfiAppLaunchMode,
+    pub native_screen_id: String,
+    pub adapter_profile: String,
+    pub launch_id: String,
+    pub applied_viewport: Option<FfiMobileViewport>,
+    pub geometry_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -140,6 +404,8 @@ pub struct FfiRemoteSurface {
     pub height: u32,
     pub backend: String,
     pub state: String,
+    pub launch_id: String,
+    pub geometry_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -154,6 +420,8 @@ pub struct FfiSurfaceInput {
     pub delta_y: i32,
     pub text: String,
     pub pointer_id: u32,
+    #[uniffi(default = 0)]
+    pub geometry_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -326,6 +594,7 @@ pub enum FfiClientEvent {
         is_full_frame: bool,
         is_keyframe: bool,
         fps_hint: u32,
+        geometry_revision: u64,
     },
     SurfaceLifecycle {
         surface_id: String,
@@ -338,6 +607,11 @@ pub enum FfiClientEvent {
         parent_id: String,
         is_transient: bool,
         app_id: String,
+        launch_id: String,
+        geometry_revision: u64,
+    },
+    OsImageChanged {
+        event: FfiOsImageChangedEvent,
     },
     TerminalOutput {
         pty_id: String,

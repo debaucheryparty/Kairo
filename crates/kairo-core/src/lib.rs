@@ -5,6 +5,7 @@ pub mod dots;
 pub mod env;
 pub mod error;
 pub mod fs;
+pub mod os_image;
 pub mod package;
 pub mod process;
 pub mod runtime;
@@ -27,7 +28,8 @@ pub use dots::{
 pub use env::EnvironmentApi;
 pub use error::CoreError;
 pub use fs::{EntryKind, FileMetadata, FilesystemApi, FsScope, ScopedFileEntry};
-pub use package::{ArtifactKind, PackageApi, PackageManifest};
+pub use os_image::OsImageStore;
+pub use package::{ArtifactKind, PackageApi, PackageDesktopEntry, PackageManifest};
 pub use process::ProcessApi;
 pub use runtime::{
     ManagedServiceSpec, RestartPolicy, ServiceState, ServiceStatus, ServiceSupervisor,
@@ -71,6 +73,7 @@ pub struct KairoCore {
     audit: Arc<AuditLog>,
     permissions: PermissionManager,
     userspace: Option<Arc<ManagedUserspace>>,
+    os_image: Arc<OsImageStore>,
 }
 
 impl KairoCore {
@@ -84,6 +87,7 @@ impl KairoCore {
         let system = SystemApi::new(profile_arc, adapter.clone(), &config.data_dir);
         let boundaries = system.boundaries().clone();
         let managed_root = boundaries.managed_root.clone();
+        let os_image = Arc::new(OsImageStore::new(&managed_root));
 
         let userspace: Option<Arc<ManagedUserspace>> = match ManagedUserspace::init(&managed_root) {
             Ok(space) => Some(Arc::new(space)),
@@ -127,6 +131,7 @@ impl KairoCore {
             audit,
             permissions,
             userspace,
+            os_image,
         }
     }
 
@@ -148,6 +153,11 @@ impl KairoCore {
     #[must_use]
     pub fn packages(&self) -> &PackageApi {
         &self.package
+    }
+
+    #[must_use]
+    pub fn os_image(&self) -> Arc<OsImageStore> {
+        Arc::clone(&self.os_image)
     }
 
     #[must_use]
