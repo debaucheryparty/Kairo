@@ -49,3 +49,11 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "warn"
+
+# Release builds ship to a small VPS and a 4 GB phone client: one fat binary that
+# optimises across crates and carries no symbol table is worth the slower link.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
