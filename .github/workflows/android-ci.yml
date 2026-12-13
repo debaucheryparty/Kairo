@@ -211,24 +211,25 @@ jobs:
           "${AAPT2}" dump permissions "${APK_PATH}"
           PERMISSIONS_DUMP="$("${AAPT2}" dump permissions "${APK_PATH}")"
           MANIFEST_TREE="$("${AAPT2}" dump xmltree "${APK_PATH}" --file AndroidManifest.xml)"
-          echo "${MANIFEST_TREE}" | grep -E 'dev\.kairo\.os|LawnchairLauncher|KairoGatewayActivity|KairoSurfaceActivity|KairoLaunchTrampolineActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'dev\.kairo\.os'
-          echo "${MANIFEST_TREE}" | grep -q 'LawnchairLauncher'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoGatewayActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoSurfaceActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoTerminalActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoFilesActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoRecentsActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoSystemActivity'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoDocumentsProvider'
-          echo "${MANIFEST_TREE}" | grep -q 'KairoLaunchTrampolineActivity'
-          if echo "${MANIFEST_TREE}" | grep -Eq 'android:debuggable.*(=true|0xffffffff)'; then
+          grep -E 'dev\.kairo\.os|LawnchairLauncher|KairoGatewayActivity|KairoSurfaceActivity|KairoLaunchTrampolineActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'dev\.kairo\.os' <<< "${MANIFEST_TREE}"
+          grep -q 'LawnchairLauncher' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoGatewayActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoSurfaceActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoTerminalActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoFilesActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoRecentsActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoSystemActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoDocumentsProvider' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoLaunchTrampolineActivity' <<< "${MANIFEST_TREE}"
+          if grep -Eq 'android:debuggable.*(=true|0xffffffff)' <<< "${MANIFEST_TREE}"; then
             echo "Release APK must not be debuggable!" >&2
             exit 1
           fi
-          FORBIDDEN_PERMS='MANAGE_EXTERNAL_STORAGE|CALL_PHONE|BIND_ACCESSIBILITY_SERVICE|BIND_NOTIFICATION_LISTENER_SERVICE|BIND_DEVICE_ADMIN|READ_SMS|RECEIVE_SMS|SEND_SMS|READ_CONTACTS|READ_HISTORY_BOOKMARKS|WRITE_HISTORY_BOOKMARKS|MANAGE_ACCESSIBILITY|MONITOR_INPUT|READ_FRAME_BUFFER|WRITE_SECURE_SETTINGS|REQUEST_INSTALL_PACKAGES|SYSTEM_ALERT_WINDOW|SYSTEM_APPLICATION_OVERLAY|READ_MEDIA_'
-          if echo "${PERMISSIONS_DUMP}" | grep -Eq "${FORBIDDEN_PERMS}" || echo "${MANIFEST_TREE}" | grep -Eq "${FORBIDDEN_PERMS}"; then
-            echo "Forbidden or Play Protect fraud-trigger permission found in Release APK manifest!" >&2
+          FORBIDDEN_PERMS='MANAGE_EXTERNAL_STORAGE|CALL_PHONE|BIND_ACCESSIBILITY_SERVICE|BIND_NOTIFICATION_LISTENER_SERVICE|BIND_DEVICE_ADMIN|READ_SMS|RECEIVE_SMS|SEND_SMS|READ_CONTACTS|READ_HISTORY_BOOKMARKS|WRITE_HISTORY_BOOKMARKS|MANAGE_ACCESSIBILITY|MONITOR_INPUT|READ_FRAME_BUFFER|WRITE_SECURE_SETTINGS|REQUEST_INSTALL_PACKAGES|SYSTEM_ALERT_WINDOW|SYSTEM_APPLICATION_OVERLAY|READ_MEDIA_|PACKAGE_USAGE_STATS|CAPTURE_BLACKOUT_CONTENT|ROTATE_SURFACE_FLINGER|WAKEUP_SURFACE_FLINGER'
+          if MATCHES="$(grep -E "${FORBIDDEN_PERMS}" <<< "${PERMISSIONS_DUMP}" || grep -E "${FORBIDDEN_PERMS}" <<< "${MANIFEST_TREE}")"; then
+            echo "Forbidden or Play Protect fraud-trigger permission found in Release APK manifest:" >&2
+            echo "${MATCHES}" >&2
             exit 1
           fi
 

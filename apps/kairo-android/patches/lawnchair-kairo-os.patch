@@ -1,8 +1,8 @@
 diff --git a/AndroidManifest-common.xml b/AndroidManifest-common.xml
-index efaca3a..d18aa53 100644
+index efaca3a..8b2c6b1 100644
 --- a/AndroidManifest-common.xml
 +++ b/AndroidManifest-common.xml
-@@ -32,22 +32,15 @@
+@@ -32,22 +32,14 @@
      with some minor changed based on the derivative app.
      -->
  
@@ -11,7 +11,6 @@ index efaca3a..d18aa53 100644
      <uses-permission android:name="android.permission.SET_WALLPAPER_HINTS" />
      <uses-permission android:name="android.permission.BIND_APPWIDGET" />
 -    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
      <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
      <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 -    <uses-permission android:name="android.permission.READ_DEVICE_CONFIG" />
@@ -26,7 +25,24 @@ index efaca3a..d18aa53 100644
      <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
  
      <!--
-@@ -167,14 +160,6 @@
+@@ -105,16 +97,6 @@
+             </intent-filter>
+         </receiver>
+ 
+-        <service
+-            android:name="com.android.launcher3.notification.NotificationListener"
+-            android:label="@string/notification_dots_service_title"
+-            android:exported="true"
+-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+-            <intent-filter>
+-                <action android:name="android.service.notification.NotificationListenerService" />
+-            </intent-filter>
+-        </service>
+-
+         <meta-data android:name="android.nfc.disable_beam_default"
+                        android:value="true" />
+ 
+@@ -167,14 +149,6 @@
              </intent-filter>
          </activity>
  
@@ -143,71 +159,88 @@ index 7682c2d..771d533 100644
      bundleAndroidAsset = true
      androidAssetReportPath = 'licenses.json'
 diff --git a/github/AndroidManifest.xml b/github/AndroidManifest.xml
-index 5035d02..06434de 100644
+index 5035d02..51e5aa3 100644
 --- a/github/AndroidManifest.xml
 +++ b/github/AndroidManifest.xml
-@@ -3,6 +3,60 @@
+@@ -3,6 +3,4 @@
      xmlns:android="http://schemas.android.com/apk/res/android"
      xmlns:tools="http://schemas.android.com/tools">
  
 -    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
-+    <!-- Strip Play Protect Fraud Protection triggers & unused sensitive/privileged permissions -->
-+    <uses-permission android:name="android.permission.READ_CONTACTS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_HISTORY_BOOKMARKS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.WRITE_HISTORY_BOOKMARKS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" tools:node="remove" />
-+    <uses-permission android:name="android.permission.MANAGE_USERS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.STATUS_BAR" tools:node="remove" />
-+    <uses-permission android:name="android.permission.STATUS_BAR_SERVICE" tools:node="remove" />
-+    <uses-permission android:name="android.permission.SUSPEND_APPS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.FLASHLIGHT" tools:node="remove" />
-+    <uses-permission android:name="android.permission.ACCESS_CONTEXTUAL_SEARCH" tools:node="remove" />
-+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.MANAGE_ACTIVITY_TASKS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" tools:node="remove" />
-+    <uses-permission android:name="android.permission.STOP_APP_SWITCHES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.SET_ORIENTATION" tools:node="remove" />
-+    <uses-permission android:name="android.permission.READ_FRAME_BUFFER" tools:node="remove" />
-+    <uses-permission android:name="android.permission.MANAGE_ACCESSIBILITY" tools:node="remove" />
-+    <uses-permission android:name="android.permission.MONITOR_INPUT" tools:node="remove" />
-+    <uses-permission android:name="android.permission.ALLOW_SLIPPERY_TOUCHES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.SYSTEM_APPLICATION_OVERLAY" tools:node="remove" />
-+    <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES_FULL" tools:node="remove" />
-+    <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.MANAGE_KEY_GESTURES" tools:node="remove" />
-+    <uses-permission android:name="android.permission.BROADCAST_CLOSE_SYSTEM_DIALOGS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.START_TASKS_FROM_RECENTS" tools:node="remove" />
-+    <uses-permission android:name="android.permission.REMOVE_TASKS" tools:node="remove" />
-+    <uses-permission android:name="com.google.android.apps.nexuslauncher.permission.QSB" tools:node="remove" />
-+    <uses-permission android:name="com.kieronquinn.app.smartspacer.permission.ACCESS_SMARTSPACER" tools:node="remove" />
- 
-+    <application>
-+        <service
-+            android:name="com.android.launcher3.notification.NotificationListener"
-+            tools:node="remove" />
-+        <service
-+            android:name="app.lawnchair.LawnchairAccessibilityService"
-+            tools:node="remove" />
-+        <service
-+            android:name="com.android.quickstep.TouchInteractionService"
-+            tools:node="remove" />
-+        <receiver
-+            android:name="app.lawnchair.gestures.handlers.SleepMethodDeviceAdmin$SleepDeviceAdmin"
-+            tools:node="remove" />
-+        <activity
-+            android:name="com.android.quickstep.interaction.AllSetActivity"
-+            tools:node="remove" />
-+    </application>
+-
  </manifest>
+diff --git a/lawnchair/AndroidManifest.xml b/lawnchair/AndroidManifest.xml
+index 75e363c..e720973 100644
+--- a/lawnchair/AndroidManifest.xml
++++ b/lawnchair/AndroidManifest.xml
+@@ -20,33 +20,12 @@
+     xmlns:tools="http://schemas.android.com/tools">
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+-    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+-    <uses-permission android:name="com.google.android.apps.nexuslauncher.permission.QSB" />
+-    <uses-permission android:name="com.kieronquinn.app.smartspacer.permission.ACCESS_SMARTSPACER"/>
+-    <uses-permission android:name="android.permission.READ_CONTACTS" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+-    <uses-permission android:name="android.permission.READ_HISTORY_BOOKMARKS" />
+-    <uses-permission android:name="android.permission.WRITE_HISTORY_BOOKMARKS" />
+-    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" tools:ignore="ProtectedPermissions"/>
+-    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" tools:ignore="ProtectedPermissions"/>
+-    <uses-permission android:name="android.permission.MANAGE_USERS" tools:ignore="ProtectedPermissions"/>
+-    <uses-permission android:name="android.permission.FORCE_STOP_PACKAGES" tools:ignore="ProtectedPermissions"/>
+-    <uses-permission android:name="android.permission.STATUS_BAR_SERVICE" tools:ignore="ProtectedPermissions"/>
+-    <uses-permission android:name="android.permission.SUSPEND_APPS" tools:ignore="ProtectedPermissions" />
+-    <uses-permission android:name="android.permission.FLASHLIGHT" />
+ 
+     <!-- Support non-cellular enabled devices -->
+     <uses-feature android:name="android.hardware.telephony" android:required="false" />
+ 
+-    <!-- Support Circle-to-Search (Omni) for QuickSwitch -->
+-    <uses-permission android:name="android.permission.ACCESS_CONTEXTUAL_SEARCH"
+-        tools:ignore="ProtectedPermissions" />
+-
+     <!--override minSdk declared in it-->
+     <uses-sdk tools:overrideLibrary="com.kieronquinn.app.smartspacer.sdk" />
+ 
+@@ -132,33 +111,6 @@
+             android:name="app.lawnchair.smartspace.SmartspacePreferencesShortcut"
+             android:theme="@style/Theme.Transparent" />
+ 
+-        <receiver
+-            android:name="app.lawnchair.gestures.handlers.SleepMethodDeviceAdmin$SleepDeviceAdmin"
+-            android:description="@string/dt2s_admin_hint"
+-            android:exported="true"
+-            android:label="@string/derived_app_name"
+-            android:permission="android.permission.BIND_DEVICE_ADMIN">
+-            <meta-data
+-                android:name="android.app.device_admin"
+-                android:resource="@xml/sleep_policy" />
+-            <intent-filter>
+-                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+-            </intent-filter>
+-        </receiver>
+-
+-        <service
+-            android:name="app.lawnchair.LawnchairAccessibilityService"
+-            android:exported="false"
+-            android:label="@string/derived_app_name"
+-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+-            <intent-filter>
+-                <action android:name="android.accessibilityservice.AccessibilityService" />
+-            </intent-filter>
+-            <meta-data
+-                android:name="android.accessibilityservice"
+-                android:resource="@xml/accessibility_service_config" />
+-        </service>
+-
+         <provider
+             android:name="app.lawnchair.bugreport.FileProvider"
+             android:authorities="${applicationId}.fileprovider"
 diff --git a/lawnchair/src/app/lawnchair/LawnchairApp.kt b/lawnchair/src/app/lawnchair/LawnchairApp.kt
 index 8aa0a0d..822a5de 100644
 --- a/lawnchair/src/app/lawnchair/LawnchairApp.kt
@@ -388,10 +421,24 @@ index 6930b2e..2e14c1f 100644
 +    kotlinx.serialization.KSerializer serializer(...);
 +}
 diff --git a/quickstep/AndroidManifest-launcher.xml b/quickstep/AndroidManifest-launcher.xml
-index 8cae175..f58ddf1 100644
+index 8cae175..ae31a67 100644
 --- a/quickstep/AndroidManifest-launcher.xml
 +++ b/quickstep/AndroidManifest-launcher.xml
-@@ -34,6 +34,7 @@
+@@ -25,6 +25,13 @@
+ 
+     <uses-sdk android:targetSdkVersion="33" android:minSdkVersion="26"
+         tools:overrideLibrary="com.kieronquinn.app.smartspacer.sdk.client"/>
++
++    <!-- Strip privileged system permissions inherited from wmshell subproject -->
++    <uses-permission android:name="android.permission.CAPTURE_BLACKOUT_CONTENT" tools:node="remove" />
++    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" tools:node="remove" />
++    <uses-permission android:name="android.permission.ROTATE_SURFACE_FLINGER" tools:node="remove" />
++    <uses-permission android:name="android.permission.WAKEUP_SURFACE_FLINGER" tools:node="remove" />
++    <uses-permission android:name="android.permission.READ_FRAME_BUFFER" tools:node="remove" />
+     
+     <!--
+     Manifest entries specific to Launcher3. This is merged with AndroidManifest-common.xml.
+@@ -34,6 +41,7 @@
      <application
          android:name="app.lawnchair.LawnchairApp"
          android:backupAgent="com.android.launcher3.LauncherBackupAgent"
@@ -399,7 +446,7 @@ index 8cae175..f58ddf1 100644
          android:fullBackupOnly="true"
          android:fullBackupContent="@xml/backupscheme"
          android:hardwareAccelerated="true"
-@@ -50,6 +51,7 @@
+@@ -50,6 +58,7 @@
          -->
          <activity
              android:name="app.lawnchair.LawnchairLauncher"
@@ -407,7 +454,7 @@ index 8cae175..f58ddf1 100644
              android:launchMode="singleTask"
              android:clearTaskOnLaunch="true"
              android:stateNotNeeded="true"
-@@ -69,12 +71,88 @@
+@@ -69,12 +78,88 @@
                  <category android:name="android.intent.category.DEFAULT" />
                  <category android:name="android.intent.category.MONKEY"/>
                  <category android:name="android.intent.category.LAUNCHER_APP" />
@@ -497,6 +544,89 @@ index 8cae175..f58ddf1 100644
 +
      </application>
  </manifest>
+diff --git a/quickstep/AndroidManifest.xml b/quickstep/AndroidManifest.xml
+index f159638..1cb7bce 100644
+--- a/quickstep/AndroidManifest.xml
++++ b/quickstep/AndroidManifest.xml
+@@ -21,36 +21,8 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+      xmlns:tools="http://schemas.android.com/tools">
+ 
+-    <uses-permission android:name="android.permission.BROADCAST_CLOSE_SYSTEM_DIALOGS" />
+-    <uses-permission android:name="android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS"/>
+     <uses-permission android:name="android.permission.VIBRATE"/>
+     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+-    <uses-permission android:name="android.permission.START_TASKS_FROM_RECENTS"/>
+-    <uses-permission android:name="android.permission.REMOVE_TASKS"/>
+-    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"/>
+-    <uses-permission android:name="android.permission.MANAGE_ACTIVITY_TASKS"/>
+-    <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW"/>
+-    <uses-permission android:name="android.permission.STATUS_BAR"/>
+-    <uses-permission android:name="android.permission.STATUS_BAR_SERVICE"/>
+-    <uses-permission android:name="android.permission.STOP_APP_SWITCHES"/>
+-    <uses-permission android:name="android.permission.SET_ORIENTATION"/>
+-    <uses-permission android:name="android.permission.READ_FRAME_BUFFER"/>
+-    <uses-permission android:name="android.permission.MANAGE_ACCESSIBILITY"/>
+-    <uses-permission android:name="android.permission.MONITOR_INPUT"/>
+-    <uses-permission android:name="android.permission.ALLOW_SLIPPERY_TOUCHES"/>
+-    <uses-permission android:name="android.permission.ACCESS_SHORTCUTS"/>
+-
+-    <uses-permission android:name="android.permission.SYSTEM_APPLICATION_OVERLAY" />
+-
+-    <!--
+-    Permission required to access profiles which are otherwise hidden
+-    from being visible via APIs, e.g. private profile.
+-    -->
+-    <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES_FULL" />
+-    <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES" />
+-
+-    <!-- Permission required to listen to recent, all app key gestures. -->
+-    <uses-permission android:name="android.permission.MANAGE_KEY_GESTURES" />
+ 
+     <!-- Permission required to start a WidgetPickerActivity. -->
+     <permission android:name="${applicationId}.permission.START_WIDGET_PICKER_ACTIVITY"
+@@ -68,15 +40,6 @@
+          android:restoreAnyVersion="true"
+          android:supportsRtl="true">
+ 
+-        <service android:name="com.android.quickstep.TouchInteractionService"
+-             android:permission="android.permission.STATUS_BAR_SERVICE"
+-             android:directBootAware="true"
+-             android:exported="true">
+-            <intent-filter>
+-                <action android:name="android.intent.action.QUICKSTEP_SERVICE"/>
+-            </intent-filter>
+-        </service>
+-
+         <activity android:name="com.android.quickstep.RecentsActivity"
+              android:excludeFromRecents="true"
+              android:launchMode="singleTask"
+@@ -131,25 +94,6 @@
+             </intent-filter>
+         </activity>
+ 
+-        <!--
+-        Activity following gesture nav onboarding.
+-        It's protected by android.permission.REBOOT to ensure that only system apps can start it
+-        (setup wizard already has this permission)
+-        -->
+-        <activity android:name="com.android.quickstep.interaction.AllSetActivity"
+-            android:autoRemoveFromRecents="true"
+-            android:excludeFromRecents="true"
+-            android:permission="android.permission.REBOOT"
+-            android:theme="@style/AllSetTheme"
+-            android:enableOnBackInvokedCallback="false"
+-            android:label="@string/allset_title"
+-            android:exported="true">
+-            <intent-filter>
+-                <action android:name="com.android.quickstep.action.GESTURE_ONBOARDING_ALL_SET"/>
+-                <category android:name="android.intent.category.DEFAULT"/>
+-            </intent-filter>
+-        </activity>
+-
+         <activity android:name="com.android.launcher3.QuickstepWidgetPickerActivity"
+             android:theme="@style/WidgetPickerActivityTheme"
+             android:excludeFromRecents="true"
 diff --git a/settings.gradle b/settings.gradle
 index 109cdb7..9f5f015 100644
 --- a/settings.gradle
