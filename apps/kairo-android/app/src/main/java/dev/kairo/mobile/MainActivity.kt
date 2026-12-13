@@ -71,8 +71,15 @@ import dev.kairo.mobile.ui.surface.RemoteSurfaceScreen
 import dev.kairo.mobile.ui.system.SystemScreen
 import dev.kairo.mobile.ui.terminal.TerminalScreen
 import dev.kairo.mobile.ui.theme.FrostedPanel
+import dev.kairo.mobile.ui.theme.HomeIndicator
 import dev.kairo.mobile.ui.theme.KairoTheme
 import dev.kairo.mobile.ui.theme.ShellWallpaper
+import dev.kairo.mobile.ui.theme.SwipeBackContainer
+import dev.kairo.mobile.ui.theme.iosPopEnter
+import dev.kairo.mobile.ui.theme.iosPopExit
+import dev.kairo.mobile.ui.theme.iosPressScale
+import dev.kairo.mobile.ui.theme.iosPushEnter
+import dev.kairo.mobile.ui.theme.iosPushExit
 
 private object Routes {
     const val ONBOARDING = "onboarding"
@@ -159,7 +166,10 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (dock.isNotEmpty() && !keyboardOpen) {
-                ShellDock(dock, currentRoute, ::openTopLevel)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    ShellDock(dock, currentRoute, ::openTopLevel)
+                    HomeIndicator(Modifier.padding(bottom = 4.dp))
+                }
             }
         },
     ) { innerPadding ->
@@ -167,6 +177,10 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
             navController = navController,
             startDestination = startDest,
             modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding),
+            enterTransition = { iosPushEnter },
+            exitTransition = { iosPushExit },
+            popEnterTransition = { iosPopEnter },
+            popExitTransition = { iosPopExit },
         ) {
             composable(Routes.ONBOARDING) {
                 OnboardingScreen(
@@ -194,27 +208,35 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                 )
             }
             composable(Routes.SWITCHER) {
-                AppSwitcherScreen(
-                    repo = repo,
-                    onBack = { navController.popBackStack() },
-                    onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
-                )
+                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
+                    AppSwitcherScreen(
+                        repo = repo,
+                        onBack = { navController.popBackStack() },
+                        onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
+                    )
+                }
             }
             composable(
                 route = Routes.SURFACE,
                 arguments = listOf(navArgument("surfaceId") { type = NavType.StringType }),
             ) { entry ->
-                RemoteSurfaceScreen(
-                    surfaceId = entry.arguments?.getString("surfaceId").orEmpty(),
-                    repo = repo,
-                    onBack = { navController.popBackStack() },
-                )
+                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
+                    RemoteSurfaceScreen(
+                        surfaceId = entry.arguments?.getString("surfaceId").orEmpty(),
+                        repo = repo,
+                        onBack = { navController.popBackStack() },
+                    )
+                }
             }
             composable(Routes.TERMINAL) {
-                TerminalScreen(repo = repo, onBack = { navController.popBackStack() })
+                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
+                    TerminalScreen(repo = repo, onBack = { navController.popBackStack() })
+                }
             }
             composable(Routes.FILES) {
-                FilesScreen(repo = repo, onBack = { navController.popBackStack() })
+                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
+                    FilesScreen(repo = repo, onBack = { navController.popBackStack() })
+                }
             }
             composable(Routes.CONTROL) {
                 ControlCenterScreen(
@@ -260,6 +282,7 @@ private fun ShellDock(items: List<DockItem>, currentRoute: String?, onNavigate: 
                             .weight(1f)
                             .heightIn(min = 54.dp)
                             .clip(shape)
+                            .iosPressScale(pressedScale = 0.88f)
                             .background(if (selected) colors.secondaryContainer else Color.Transparent)
                             .selectable(selected, onClick = { onNavigate(item.route) }, role = Role.Tab)
                             .padding(horizontal = 2.dp, vertical = 5.dp),
