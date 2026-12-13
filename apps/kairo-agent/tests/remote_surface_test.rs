@@ -26,7 +26,11 @@ fn x11_test_lock() -> &'static tokio::sync::Mutex<()> {
 async fn dump_backend_state(backend: &X11Backend, label: &str) {
     let surfaces = backend.list_surfaces().await;
     let procs = backend.list_processes().await;
-    eprintln!("[{label}] surfaces={} processes={}", surfaces.len(), procs.len());
+    eprintln!(
+        "[{label}] surfaces={} processes={}",
+        surfaces.len(),
+        procs.len()
+    );
     for surface in &surfaces {
         eprintln!(
             "  surface id={} app={} {}x{} at ({}, {}) title={:?} pid={:?}",
