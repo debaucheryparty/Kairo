@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -62,14 +63,11 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
-import dev.kairo.mobile.ui.files.FilesScreen
 import dev.kairo.mobile.ui.home.AppSwitcherScreen
 import dev.kairo.mobile.ui.home.ControlCenterScreen
 import dev.kairo.mobile.ui.home.HomeScreen
 import dev.kairo.mobile.ui.onboarding.OnboardingScreen
 import dev.kairo.mobile.ui.surface.RemoteSurfaceScreen
-import dev.kairo.mobile.ui.system.SystemScreen
-import dev.kairo.mobile.ui.terminal.TerminalScreen
 import dev.kairo.mobile.ui.theme.FrostedPanel
 import dev.kairo.mobile.ui.theme.HomeIndicator
 import dev.kairo.mobile.ui.theme.KairoTheme
@@ -129,6 +127,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
     val navController = rememberNavController()
+    // The composable lambda receiver is AnimatedContentScope, so bind the real Context explicitly.
+    val hostContext = LocalContext.current
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
     val startDest = remember {
@@ -228,15 +228,19 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     )
                 }
             }
+            // Terminal and Files are host-native OS surfaces. The host already owns
+            // them; the client never reimplements them. Launch the real activity.
             composable(Routes.TERMINAL) {
-                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
-                    TerminalScreen(repo = repo, onBack = { navController.popBackStack() })
-                }
+                LaunchHostActivity(
+                    intent = { dev.kairo.os.KairoTerminalActivity.createIntent(hostContext) },
+                    onReturn = { navController.popBackStack() },
+                )
             }
             composable(Routes.FILES) {
-                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
-                    FilesScreen(repo = repo, onBack = { navController.popBackStack() })
-                }
+                LaunchHostActivity(
+                    intent = { dev.kairo.os.KairoFilesActivity.createIntent(hostContext) },
+                    onReturn = { navController.popBackStack() },
+                )
             }
             composable(Routes.CONTROL) {
                 ControlCenterScreen(
@@ -254,14 +258,27 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                 )
             }
             composable(Routes.SYSTEM) {
-                SystemScreen(repo = repo, onBack = { navController.popBackStack() })
+                LaunchHostActivity(
+                    intent = { dev.kairo.os.KairoSystemActivity.createIntent(hostContext) },
+                    onReturn = { navController.popBackStack() },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ShellDock(items: List<DockItem>, currentRoute: String?, onNavigate: (String) -> Unit) {
+private fun LaunchHostActivity(intent: () -> Intent, onReturn: () -> Unit) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        context.startActivity(intent())
+        onReturn()
+    }
+}
+
+@Composable
+private fun ShellDock(
+    items: List<DockItem>, currentRoute: String?, onNavigate: (String) -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()

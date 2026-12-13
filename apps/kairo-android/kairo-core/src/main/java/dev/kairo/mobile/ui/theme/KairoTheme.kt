@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -28,17 +29,17 @@ import androidx.core.view.WindowCompat
 /**
  * Kairo's Material 3 theme.
  *
- * On Android 12+ the wallpaper-derived Material You palette is used when
- * [dynamicColor] is enabled, so the mobile client inherits the device's colour
- * scheme. Older devices fall back to a hand-tuned slate/teal/indigo palette that
- * mirrors the Kairo desktop shell (deep slate layers, teal primary actions,
- * indigo secondary accents).
+ * By default the hand-tuned Kairo palette (deep slate layers, teal primary
+ * actions, indigo secondary accents) is used so the client keeps the Kairo
+ * identity. Opting into [dynamicColor] on Android 12+ instead adopts the
+ * wallpaper-derived Material You scheme, trading brand fidelity for the
+ * device's colour scheme.
  */
 @Suppress("DEPRECATION")
 @Composable
 fun KairoTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -180,9 +181,7 @@ private val KairoShapes = Shapes(
     extraLarge = RoundedCornerShape(32.dp),
 )
 
-// ---------------------------------------------------------------------------
 // Dark palette — slate surfaces, teal primary, indigo secondary.
-// ---------------------------------------------------------------------------
 
 private val SlateZero = Color(0xFF0B0F14)
 private val SlateLowest = Color(0xFF10151C)
@@ -196,6 +195,41 @@ private val SlateOnSurface = Color(0xFFE3E9F2)
 private val SlateOnSurfaceVariant = Color(0xFFA9B6C7)
 private val SlateOutline = Color(0xFF7D8CA1)
 private val SlateOutlineVariant = Color(0xFF38455A)
+
+/**
+ * Structural edge colour used for framed surfaces (panels, cards). This is a
+ * deliberate Kairo token distinct from `outlineVariant`: the latter is a
+ * low-contrast hairline, while Wire is tuned to read as an actual panel edge.
+ */
+val Wire = Color(0xFF55698A)
+
+private val MinFrameRadius = 6.dp
+private val MaxFrameRadius = 24.dp
+
+/**
+ * Corner-radius rule for framed surfaces: `r = clamp(0.22 * height, 6.dp, 24.dp)`.
+ *
+ * Larger surfaces get proportionally softer corners, but never sharper than
+ * [MinFrameRadius] nor rounder than [MaxFrameRadius].
+ */
+fun frameCornerRadius(height: Dp): Dp =
+    (height * 0.22f).coerceIn(MinFrameRadius, MaxFrameRadius)
+
+/**
+ * Shape for a framed surface with the given [height] (see [frameCornerRadius]).
+ *
+ * When the surface has inner [contentPadding], pass it so the inner radius
+ * tracks the outer edge (`inner = outer - padding`, clamped at >= 0) — use this
+ * value for nested content that is clipped to the parent's silhouette.
+ */
+fun framedShape(
+    height: Dp,
+    contentPadding: Dp = 0.dp,
+): RoundedCornerShape {
+    val outer = frameCornerRadius(height)
+    val inner = (outer - contentPadding).coerceAtLeast(0.dp)
+    return RoundedCornerShape(inner)
+}
 
 private val Teal = Color(0xFF6FD9C9)
 private val TealOn = Color(0xFF00312C)
@@ -251,9 +285,7 @@ private val KairoDarkColors = darkColorScheme(
     scrim = Color(0xFF000000),
 )
 
-// ---------------------------------------------------------------------------
 // Light palette — cool paper surfaces, deeper teal primary, indigo secondary.
-// ---------------------------------------------------------------------------
 
 private val KairoLightColors = lightColorScheme(
     primary = Color(0xFF006B60),

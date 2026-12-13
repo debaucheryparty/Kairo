@@ -111,7 +111,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import org.connectbot.terminal.InlineImages
 import org.connectbot.terminal.ModifierManager
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
@@ -260,7 +259,6 @@ private class PtyTerminalSession(
         },
         autoDetectUrls = true,
         boldAsBright = true,
-        inlineImages = InlineImages.Off,
     )
 
     init {
@@ -312,11 +310,16 @@ private class PtyTerminalSession(
         }
     }
 
+    /** Sends clipboard text to the host PTY. Paste is host-side input, not a local buffer edit. */
+    fun paste(text: String) {
+        if (closed.get() || text.isEmpty()) return
+        inputChannel.trySend(text.toByteArray(Charsets.UTF_8))
+    }
+
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         inputChannel.close()
         sessionScope.cancel()
-        runCatching { emulator.close() }
     }
 }
 
@@ -700,7 +703,7 @@ private fun KairoTerminalScreen(
                                     ?.coerceToText(context)
                                     ?.toString()
                                 if (!text.isNullOrEmpty()) {
-                                    runCatching { activeSession.emulator.pasteText(text) }
+                                    activeSession.paste(text)
                                 }
                             },
                         )

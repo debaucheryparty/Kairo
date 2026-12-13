@@ -8,8 +8,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -136,13 +138,16 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     )
     val ptyOutputEvents: SharedFlow<Pair<String, ByteArray>> = _ptyOutputEvents.asSharedFlow()
 
-    private val _activeSurfaceFrames = MutableSharedFlow<FfiClientEvent.SurfaceFrame>(
-        replay = 0,
-        extraBufferCapacity = SURFACE_FRAME_BUFFER,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
+    // Frames are staged in a byte-bounded queue before being relayed to subscribers, so the
+    // retained payload cannot grow with the host's frame rate.
+    private val _activeSurfaceFrames = MutableSharedFlow<FfiClientEvent.SurfaceFrame>(replay = 0)
     val activeSurfaceFrames: SharedFlow<FfiClientEvent.SurfaceFrame> =
         _activeSurfaceFrames.asSharedFlow()
+
+    private val surfaceFrameLock = Any()
+    private val pendingSurfaceFrames = ArrayDeque<FfiClientEvent.SurfaceFrame>()
+    private var pendingSurfaceFrameBytes = 0
+    private val surfaceFrameSignals = Channel<Unit>(Channel.CONFLATED)
 
     private val snapshotCache = SnapshotCache<FfiClientEvent.SurfaceFrame> { it.data.size }
     val latestSnapshotBySurface: StateFlow<Map<String, FfiClientEvent.SurfaceFrame>> =
@@ -167,6 +172,9 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     init {
         scope.launch {
             for (change in imageChanges) refreshCatalogAndImage()
+        }
+        scope.launch {
+            for (signal in surfaceFrameSignals) drainSurfaceFrames()
         }
         scope.launch {
             for (event in events) {
@@ -305,8 +313,14 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     }
 
     private suspend fun refreshCatalogAndImage() {
-        refreshApps()
-        rpcResult { refreshOsImage() }
+        // The catalog and the OS image are independent; fetch them concurrently so the UI waits
+        // for the slower of the two instead of their sum.
+        coroutineScope {
+            val catalog = async { refreshApps() }
+            val image = async { rpcResult { refreshOsImage() } }
+            catalog.await()
+            image.await()
+        }
     }
 
     private fun clientVersionCode(): ULong {
@@ -577,6 +591,39 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         }
     }
 
+    /**
+     * Stages a frame for ordered relay to [activeSurfaceFrames]. Whole frames are enqueued under a
+     * lock so subscribers never observe reordering; if the byte budget would be exceeded, the
+     * oldest buffered frames are dropped first (each frame is either queued in full or not at all).
+     */
+    private fun enqueueSurfaceFrame(frame: FfiClientEvent.SurfaceFrame) {
+        synchronized(surfaceFrameLock) {
+            pendingSurfaceFrames.addLast(frame)
+            pendingSurfaceFrameBytes += frame.data.size
+            while (pendingSurfaceFrames.size > SURFACE_FRAME_BUFFER ||
+                pendingSurfaceFrameBytes > MAX_BUFFERED_FRAME_BYTES
+            ) {
+                val dropped = pendingSurfaceFrames.removeFirst()
+                pendingSurfaceFrameBytes -= dropped.data.size
+            }
+        }
+        if (frame.isFullFrame) {
+            snapshotCache.put(frame.surfaceId, frame)
+        }
+        surfaceFrameSignals.trySend(Unit)
+    }
+
+    private suspend fun drainSurfaceFrames() {
+        while (true) {
+            val frame = synchronized(surfaceFrameLock) {
+                pendingSurfaceFrames.removeFirstOrNull()?.also {
+                    pendingSurfaceFrameBytes -= it.data.size
+                }
+            } ?: return
+            _activeSurfaceFrames.tryEmit(frame)
+        }
+    }
+
     private fun resetSessionState() {
         _handshakeInfo.value = null
         _apps.value = emptyList()
@@ -587,6 +634,10 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         _ptys.value = emptyList()
         _pinnedAppIds.value = emptySet()
         snapshotCache.clear()
+        synchronized(surfaceFrameLock) {
+            pendingSurfaceFrames.clear()
+            pendingSurfaceFrameBytes = 0
+        }
         synchronized(terminalLock) {
             pendingTerminalBytes.clear()
             _terminalBacklogs.value = emptyMap()
@@ -596,10 +647,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     private fun handleEvent(event: FfiClientEvent) {
         when (event) {
             is FfiClientEvent.SurfaceFrame -> {
-                _activeSurfaceFrames.tryEmit(event)
-                if (event.isFullFrame) {
-                    snapshotCache.put(event.surfaceId, event)
-                }
+                enqueueSurfaceFrame(event)
             }
             is FfiClientEvent.SurfaceLifecycle -> applySurfaceLifecycle(event)
             is FfiClientEvent.TerminalOutput -> {
@@ -761,6 +809,8 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         const val EVENT_BUFFER = 512
         const val PTY_OUTPUT_BUFFER = 512
         const val SURFACE_FRAME_BUFFER = 64
+        // Four 1080p RGBA frames (1920 * 1080 * 4 bytes each); bounds retained frame payload.
+        const val MAX_BUFFERED_FRAME_BYTES = 4 * 1920 * 1080 * 4
         const val TERMINAL_BACKLOG_CHARS = 64 * 1024
         const val MAX_NOTIFICATIONS = 64
         const val MAX_UTF8_SEQUENCE = 4

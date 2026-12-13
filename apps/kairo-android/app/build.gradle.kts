@@ -12,9 +12,20 @@ fun signingValue(name: String): String? =
 fun requiredSigningValue(name: String): String =
     requireNotNull(signingValue(name)) { "Set $name when using KAIRO_KEYSTORE_PATH." }
 
+// The in-repo community keystore is a *public* certificate: its password is
+// published in apps/kairo-android/signing/README.md, so it is not a secret and
+// hardcoding it here leaks nothing. Invokers can still override it with a
+// gradle property or environment variable. It is deliberately NOT lazily
+// evaluated: Gradle configures signingConfigs for every task, so requiring an
+// env var here would break `assembleDebug` too.
+val COMMUNITY_KEYSTORE_PUBLIC_PASSWORD = "kairo-community-release"
+
+fun communitySigningValue(name: String): String =
+    signingValue(name) ?: COMMUNITY_KEYSTORE_PUBLIC_PASSWORD
+
 android {
     namespace = "dev.kairo.mobile"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.kairo.os"
@@ -41,9 +52,9 @@ android {
                 keyPassword = requiredSigningValue("KAIRO_KEY_PASSWORD")
             } else {
                 storeFile = file("../signing/kairo-community-release.jks")
-                storePassword = "kairo-community-release"
+                storePassword = communitySigningValue("KAIRO_COMMUNITY_STORE_PASSWORD")
                 keyAlias = "kairo-community"
-                keyPassword = "kairo-community-release"
+                keyPassword = communitySigningValue("KAIRO_COMMUNITY_KEY_PASSWORD")
             }
         }
     }
@@ -69,13 +80,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
     }
 
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    sourceSets {
+        getByName("main") {
+            // The Kairo OS shell (launcher-free activities, filesystem provider and remote
+            // app bridge) ships in the same APK as the gateway: it imports the app's theme
+            // and core runtime, so it is compiled as part of :app rather than a separate lib.
+            java.srcDir("../kairo-os/src/main/java")
+            res.srcDir("../kairo-os/src/main/res")
+        }
     }
 
     packaging {
@@ -97,6 +120,9 @@ dependencies {
     androidTestImplementation(composeBom)
 
     implementation("androidx.navigation:navigation-compose:2.8.3")
+
+    // ConnectBot terminal emulator (libvterm) backing KairoTerminalActivity.
+    implementation("org.connectbot:termlib:0.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

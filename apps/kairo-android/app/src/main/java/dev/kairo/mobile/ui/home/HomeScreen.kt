@@ -11,7 +11,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -581,55 +580,77 @@ private fun Badge(label: String, vector: ImageVector?, artwork: ImageBitmap? = n
 @Composable
 fun AppSwitcherScreen(repo: KairoRepository, onBack: () -> Unit, onOpenSurface: (String) -> Unit) {
     val scope = rememberCoroutineScope()
+    // Every entry is a real X11 window reported by the host (Opcode::SurfaceList).
+    // The client never invents windows or apps here.
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val snapshots by repo.latestSnapshotBySurface.collectAsStateWithLifecycle()
     var error by remember { mutableStateOf<String?>(null) }
+    var focusingId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(repo) { remoteProbe { repo.listSurfaces() } }
+
+    fun focusAndOpen(surface: FfiRemoteSurface) {
+        if (focusingId != null) return
+        focusingId = surface.surfaceId
+        error = null
+        scope.launch {
+            try {
+                // Ask the host WM to raise and focus this exact X11 window, then
+                // stream it. If the host refuses, still open the stream so the
+                // user is never stranded.
+                val focused = runCatching { repo.focusSurface(surface.surfaceId) }.getOrDefault(false)
+                if (!focused) error = "The host did not confirm focus for this window."
+                onOpenSurface(surface.surfaceId)
+            } finally {
+                focusingId = null
+            }
+        }
+    }
 
     Scaffold(
         containerColor = Color.Transparent,
         topBar = { ShellTopBar("App Switcher", onBack) },
     ) { padding ->
-        LazyColumn(
-            Modifier.fillMaxSize().padding(padding),
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 260.dp),
+            modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            error?.let { message -> item { ErrorBanner(message) { error = null } } }
+            error?.let { message ->
+                item(span = { GridItemSpan(maxLineSpan) }) { ErrorBanner(message) { error = null } }
+            }
             if (surfaces.isEmpty()) {
-                item { EmptyPanel("No open windows", "Launch a remote app from Home to see it here.") }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyPanel(
+                        "No host windows",
+                        "The host reported no open windows. Launch an app from Home, then return here.",
+                    )
+                }
             } else {
-                item {
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        val cardWidth = (maxWidth * 0.88f).coerceAtMost(520.dp)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(surfaces, key = { it.surfaceId }) { surface ->
-                                val frame = snapshots[surface.surfaceId]
-                                val preview by produceState<ImageBitmap?>(null, frame) {
-                                    value = withContext(Dispatchers.Default) {
-                                        frame?.let { decodeRgbaPreview(it.codec, it.width.toLong(), it.height.toLong(), it.data) }
-                                    }
-                                }
-                                WindowCard(
-                                    surface = surface,
-                                    preview = preview,
-                                    modifier = Modifier.width(cardWidth),
-                                    onOpen = { onOpenSurface(surface.surfaceId) },
-                                    onClose = {
-                                        scope.launch {
-                                            runCatching {
-                                                check(repo.closeSurface(surface.surfaceId)) {
-                                                    "The host could not close this window."
-                                                }
-                                            }.onFailure { error = it.shortMessage() }
-                                        }
-                                    },
-                                )
-                            }
+                items(surfaces, key = { it.surfaceId }) { surface ->
+                    val frame = snapshots[surface.surfaceId]
+                    val preview by produceState<ImageBitmap?>(null, frame) {
+                        value = withContext(Dispatchers.Default) {
+                            frame?.let { decodeRgbaPreview(it.codec, it.width.toLong(), it.height.toLong(), it.data) }
                         }
                     }
+                    WindowCard(
+                        surface = surface,
+                        preview = preview,
+                        focusing = focusingId == surface.surfaceId,
+                        onOpen = { focusAndOpen(surface) },
+                        onClose = {
+                            scope.launch {
+                                runCatching {
+                                    check(repo.closeSurface(surface.surfaceId)) {
+                                        "The host could not close this window."
+                                    }
+                                }.onFailure { error = it.shortMessage() }
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -640,23 +661,33 @@ fun AppSwitcherScreen(repo: KairoRepository, onBack: () -> Unit, onOpenSurface: 
 private fun WindowCard(
     surface: FfiRemoteSurface,
     preview: ImageBitmap?,
-    modifier: Modifier,
+    focusing: Boolean,
     onOpen: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val label = surface.title.ifBlank { surface.appId.ifBlank { "Remote window" } }
-    FrostedPanel(modifier) {
+    // Title and WM class both come straight from the host.
+    val label = surface.title.ifBlank { "Untitled window" }
+    val wmClass = surface.appId.ifBlank { "unknown" }
+    FrostedPanel(Modifier.fillMaxWidth()) {
         Column {
-            Surface(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
+            Surface(onClick = onOpen, enabled = !focusing, modifier = Modifier.fillMaxWidth()) {
                 Box(
                     Modifier.fillMaxWidth().aspectRatio(1.9f)
                         .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (preview != null) {
-                        Image(preview, "Open $label", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                        Image(preview, "Focus $label", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                     } else {
-                        Icon(Icons.Rounded.Computer, "Open $label", Modifier.size(42.dp))
+                        Icon(Icons.Rounded.Computer, "Focus $label", Modifier.size(42.dp))
+                    }
+                    if (focusing) {
+                        Box(
+                            Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.4f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 2.dp)
+                        }
                     }
                 }
             }
@@ -664,13 +695,21 @@ private fun WindowCard(
                 Modifier.padding(start = 14.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    label,
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "WM_CLASS · $wmClass",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 IconButton(onClick = onClose) {
                     Icon(Icons.Rounded.Close, "Close $label")
                 }
@@ -924,9 +963,7 @@ private fun MediaPlayerCard(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Notification tray
-// ---------------------------------------------------------------------------
 
 @Composable
 private fun NotificationTray(

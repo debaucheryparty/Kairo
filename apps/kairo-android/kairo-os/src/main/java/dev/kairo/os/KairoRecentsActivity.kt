@@ -1,10 +1,14 @@
 package dev.kairo.os
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.view.PixelCopy
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -121,6 +125,44 @@ class KairoRecentsActivity : ComponentActivity() {
         }
     }
 
+    private var taskThumbnailCaptured = false
+
+    override fun onStop() {
+        // Capture exactly one snapshot of the Recents surface for the system task switcher
+        // before this window is torn down. `onStop` is the last point where the window is
+        // still valid; the decorated view is already gone in `onDestroy`.
+        val window = window
+        if (!taskThumbnailCaptured && window != null) {
+            taskThumbnailCaptured = true
+            captureTaskThumbnail(window)
+        }
+        super.onStop()
+    }
+
+    private fun captureTaskThumbnail(window: Window) {
+        val decor = window.decorView
+        val width = decor.width
+        val height = decor.height
+        if (width <= 0 || height <= 0) return
+        val bitmap = runCatching {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: return
+        runCatching {
+            PixelCopy.request(
+                window,
+                bitmap,
+                { result ->
+                    if (result == PixelCopy.SUCCESS) {
+                        runCatching {
+                            setTaskDescription(ActivityManager.TaskDescription("Recents", bitmap))
+                        }
+                    }
+                },
+                android.os.Handler(mainLooper),
+            )
+        }
+    }
+
     companion object {
         fun createIntent(context: Context): Intent =
             Intent(context, KairoRecentsActivity::class.java).apply {
@@ -234,6 +276,7 @@ private fun ActiveSurfacesOverviewScreen(
                         surface = surface,
                         preview = preview,
                         frameCodec = frame?.codec,
+                        hasFrame = frame != null,
                         onOpen = {
                             scope.launch {
                                 runCatching { repo.focusSurface(surface.surfaceId) }
@@ -370,6 +413,7 @@ private fun SurfaceOverviewCard(
     surface: FfiRemoteSurface,
     preview: ImageBitmap?,
     frameCodec: String?,
+    hasFrame: Boolean,
     onOpen: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -400,7 +444,9 @@ private fun SurfaceOverviewCard(
                         bitmap = preview,
                         contentDescription = "Preview of ${surface.title}",
                         modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
+                        // Show the whole host window; cropping would hide part of what
+                        // the Linux host is actually displaying.
+                        contentScale = ContentScale.Fit,
                     )
                 } else {
                     Column(
@@ -421,7 +467,13 @@ private fun SurfaceOverviewCard(
                             }
                         }
                         Text(
-                            text = frameCodec?.uppercase() ?: "LIVE STREAM",
+                            // Honest label: report the real codec when a frame exists,
+                            // otherwise say there is no frame instead of claiming "live".
+                            text = if (hasFrame && !frameCodec.isNullOrBlank()) {
+                                frameCodec.uppercase()
+                            } else {
+                                "NO FRAME"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -570,6 +622,36 @@ private fun EmptySurfacesCard(
 private suspend fun decodeRgbaSnapshot(
     frame: FfiClientEvent.SurfaceFrame,
     maxDimension: Int = 512,
+): ImageBitmap? {
+    return when {
+        frame.codec.equals("raw_rgba", ignoreCase = true) -> decodeRawRgbaSnapshot(frame, maxDimension)
+        isH264Codec(frame.codec) -> decodeH264Snapshot(frame)
+        else -> null
+    }
+}
+
+private fun isH264Codec(codec: String): Boolean {
+    val normalized = codec.lowercase().replace('-', '_')
+    return normalized == "h264" ||
+        normalized == "avc" ||
+        normalized == "avc1" ||
+        normalized.contains("h264") ||
+        normalized.contains("avc")
+}
+
+/** Decodes an encoded H.264 keyframe into a bitmap; null when the codec or decode fails. */
+private fun decodeH264Snapshot(frame: FfiClientEvent.SurfaceFrame): ImageBitmap? {
+    // Only keyframes carry a complete picture; inter-frames depend on prior frames.
+    if (!frame.isKeyframe) return null
+    if (frame.data.isEmpty()) return null
+    return runCatching {
+        BitmapFactory.decodeByteArray(frame.data, 0, frame.data.size)
+    }.getOrNull()?.asImageBitmap()
+}
+
+private suspend fun decodeRawRgbaSnapshot(
+    frame: FfiClientEvent.SurfaceFrame,
+    maxDimension: Int,
 ): ImageBitmap? {
     if (!frame.codec.equals("raw_rgba", ignoreCase = true)) return null
     // Delta/partial frames are patches against the previous image and cannot be decoded

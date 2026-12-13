@@ -219,6 +219,10 @@ fun RemoteSurfaceScreen(
 
     val trackpadCursor = remember { mutableStateOf(Offset.Unspecified) }
 
+    // One RGBA staging buffer per surface; the composable owns it so effect restarts never
+    // allocate a fresh multi-megabyte pixel array.
+    val rgbaBuffer = remember(surfaceId) { RgbaFrameBuffer() }
+
     val decoder = remember(surfaceId) {
         H264StreamDecoder(
             onRequestKeyframe = {
@@ -245,7 +249,6 @@ fun RemoteSurfaceScreen(
         panOffset = Offset.Zero
     }
 
-    // --- lifecycle -------------------------------------------------------------------
 
     LaunchedEffect(surfaceId) {
         trackpadCursor.value = Offset.Unspecified
@@ -279,7 +282,6 @@ fun RemoteSurfaceScreen(
         }
     }
 
-    // --- video pipeline --------------------------------------------------------------
 
     val surfaceView = remember {
         SurfaceView(context).apply {
@@ -319,8 +321,7 @@ fun RemoteSurfaceScreen(
         }
     }
 
-    LaunchedEffect(surfaceId, decoder) {
-        val rgbaBuffer = RgbaFrameBuffer()
+    LaunchedEffect(surfaceId, decoder, rgbaBuffer) {
         val rgbaLock = Mutex()
         val rgbaUpdates = Channel<Unit>(Channel.CONFLATED)
         var bitmap: Bitmap? = null
@@ -384,7 +385,6 @@ fun RemoteSurfaceScreen(
             }
     }
 
-    // --- IME bridging ----------------------------------------------------------------
 
     LaunchedEffect(showImeBar) {
         if (showImeBar) {
@@ -467,7 +467,6 @@ fun RemoteSurfaceScreen(
 
     val showSurfaceBar = surfaces.size > 1 || onOpenOverview != null
 
-    // --- composition -----------------------------------------------------------------
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -935,9 +934,7 @@ private fun TrackpadCursorOverlay(
     }
 }
 
-// -------------------------------------------------------------------------------------
 // Input gestures
-// -------------------------------------------------------------------------------------
 
 /**
  * Direct touch: absolute widget coordinates are mapped onto the remote frame dimensions
@@ -1087,9 +1084,7 @@ private suspend fun PointerInputScope.handleTrackpadGestures(
     }
 }
 
-// -------------------------------------------------------------------------------------
 // Input helpers
-// -------------------------------------------------------------------------------------
 
 /**
  * Builds a wire ready [FfiSurfaceInput]. Field order mirrors the UniFFI record:
@@ -1201,7 +1196,11 @@ internal class RgbaFrameBuffer {
         val y = if (frame.isFullFrame) 0 else frame.y
         context.ensureActive()
         if (frame.isFullFrame) {
-            if (pixels.size != pixelCount.toInt()) pixels = IntArray(pixelCount.toInt())
+            // Reallocate only when the incoming frame dimensions actually change; otherwise
+            // keep writing into the buffer this composable already owns.
+            if (surfaceWidth != width || surfaceHeight != height || pixels.size != pixelCount.toInt()) {
+                pixels = IntArray(pixelCount.toInt())
+            }
             surfaceWidth = width
             surfaceHeight = height
         } else if (x < 0 || y < 0 || x > surfaceWidth - width || y > surfaceHeight - height) {
@@ -1249,9 +1248,7 @@ internal class RgbaFrameBuffer {
     }
 }
 
-// -------------------------------------------------------------------------------------
 // Bars
-// -------------------------------------------------------------------------------------
 
 @Composable
 private fun ImeInputBar(

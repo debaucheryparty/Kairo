@@ -34,11 +34,17 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,14 +78,30 @@ internal fun FrostedPanel(
 ) {
     val colors = MaterialTheme.colorScheme
     val fill = colors.surfaceContainerHigh.copy(alpha = if (isSystemInDarkTheme()) 0.79f else 0.86f)
-    val border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.66f))
+    val border = BorderStroke(1.dp, Wire)
+    // Panels are sized by their content; track the realised height so the
+    // silhouette follows the r = clamp(0.22 * height, 6.dp, 24.dp) rule.
+    // onSizeChanged reports raw pixels, so convert with toDp(); using
+    // `it.height.dp` would treat pixels as dp and pin the radius at the max.
+    val density = LocalDensity.current
+    var panelHeight by remember { mutableStateOf(48.dp) }
+    val shape = framedShape(panelHeight)
+    val heightTracker = Modifier.onSizeChanged {
+        panelHeight = with(density) { it.height.toDp() }
+    }
     if (onClick == null) {
-        Surface(modifier = modifier, shape = ShellSquircle, color = fill, border = border, content = content)
+        Surface(
+            modifier = modifier.then(heightTracker),
+            shape = shape,
+            color = fill,
+            border = border,
+            content = content,
+        )
     } else {
         Surface(
             onClick = onClick,
-            modifier = modifier.heightIn(min = 48.dp),
-            shape = ShellSquircle,
+            modifier = modifier.heightIn(min = 48.dp).then(heightTracker),
+            shape = shape,
             color = fill,
             border = border,
             content = content,
