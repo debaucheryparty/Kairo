@@ -7,24 +7,34 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kairo_bridge::PlatformBridge;
 use kairo_common::KairoId;
-use kairo_core::{AuthContext, CoreConfig, ExecutionTarget, KairoCore};
+use kairo_core::{
+    AuthContext, ConfigDocument, CoreConfig, CoreError, EntryKind, ExecutionTarget, FsScope,
+    KairoCore, load_state,
+};
 use kairo_discovery;
 use kairo_protocol::v1::{
-    AttachPtyRequest, AttachPtyResponse, CloseNotificationRequest, CloseNotificationResponse,
-    ClosePtyRequest, CloseSurfaceRequest, CloseSurfaceResponse, ConfigureSurfaceRequest,
-    ConfigureSurfaceResponse, ContainerAction, ContainerLogsRequest, CreatePtyRequest,
-    CreatePtyResponse, ErrorCode, FocusSurfaceRequest, FocusSurfaceResponse, GetGpuInfoRequest,
-    GetMetricsRequest, GetMetricsResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
-    InstallPackagesResponse, InvokeNotificationActionRequest, InvokeNotificationActionResponse,
-    KairoError, KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse,
-    ListContainersRequest, ListDirectoryRequest, ListNotificationsResponse, ListPackagesRequest,
+    AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest, AuthIssueTokenResponse,
+    AuthRevokeTokenRequest, AuthRevokeTokenResponse, CloseNotificationRequest,
+    CloseNotificationResponse, ClosePtyRequest, CloseSurfaceRequest, CloseSurfaceResponse,
+    ConfigureSurfaceRequest, ConfigureSurfaceResponse, ContainerAction, ContainerLogsRequest,
+    CoreAuditListRequest, CoreAuditListResponse, CoreConfigRequest, CoreConfigResponse,
+    CoreManagedPackagesRequest, CoreManagedPackagesResponse, CoreManagedServiceActionRequest,
+    CoreManagedServiceActionResponse, CoreManagedServicesRequest, CoreManagedServicesResponse,
+    CoreStatusRequest, CoreStatusResponse, CreatePtyRequest, CreatePtyResponse, DeleteFileRequest,
+    DeleteFileResponse, ErrorCode, FileEntry, FileType, FocusSurfaceRequest, FocusSurfaceResponse,
+    FsTarget, GetGpuInfoRequest, GetMetricsRequest, GetMetricsResponse, HandshakeAck,
+    HandshakeInit, InstallPackagesRequest, InstallPackagesResponse,
+    InvokeNotificationActionRequest, InvokeNotificationActionResponse, KairoError,
+    KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse, ListContainersRequest,
+    ListDirectoryRequest, ListDirectoryResponse, ListNotificationsResponse, ListPackagesRequest,
     ListPackagesResponse, ListProcessesRequest, ListProcessesResponse, ListPtysRequest,
     ListPtysResponse, ListServicesRequest, ListServicesResponse, ListSurfacesRequest,
     ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest, ManageServiceResponse,
     MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput, ReadFileRequest,
-    RemovePackagesRequest, RemovePackagesResponse, ResizePtyRequest, ServiceAction,
-    StartGpuStreamRequest, StopGpuStreamRequest, StopGpuStreamResponse, SurfaceInputEvent,
-    WatchRequest, WatchResponse, WriteFileRequest,
+    ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse, RequestKeyframeRequest,
+    ResizePtyRequest, ServiceAction, StartGpuStreamRequest, StopGpuStreamRequest,
+    StopGpuStreamResponse, SurfaceInputEvent, WatchRequest, WatchResponse, WriteFileRequest,
+    WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode, ProtocolError};
 use prost::Message as ProstMessage;
@@ -35,27 +45,18 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{Instrument, debug, error, info, warn};
 
-use crate::app_manager::AppManager;
+use crate::app_manager::{AppError, AppManager};
+use crate::auth::{ActorPrincipal, TokenManager};
 use crate::config::AgentConfig;
-use crate::fs::{FilesystemHandler, FsError};
 use crate::gpu::{GpuError, GpuManager};
+use crate::gui::StreamCodec;
+use crate::gui::encoder::SurfaceFrameQueue;
 use crate::media::MediaManager;
 use crate::metrics::MetricsCollector;
 use crate::notification::NotificationManager;
 use crate::process::ProcessManager;
 use crate::pty::{PtyError, PtyManager};
 use crate::system::{SystemError, SystemManager};
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -136,9 +137,12 @@ impl Drop for ActiveWatcher {
 pub struct Session {
     session_id: KairoId,
     config: Arc<AgentConfig>,
+    tokens: Arc<TokenManager>,
+    authenticated_actor: String,
+    principal: ActorPrincipal,
     state: SessionState,
-    fs: FilesystemHandler,
     pty: Arc<PtyManager>,
+    pty_streams: HashMap<String, tokio::task::AbortHandle>,
     metrics: Arc<MetricsCollector>,
     process: Arc<ProcessManager>,
     system: Arc<SystemManager>,
@@ -151,13 +155,25 @@ pub struct Session {
     watcher: Option<ActiveWatcher>,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        for stream in self.pty_streams.values() {
+            stream.abort();
+        }
+        if self.state == SessionState::Ready {
+            self.pty.close_session(&self.principal);
+        }
+    }
+}
+
 impl Session {
     #[must_use]
     pub fn with_pty(config: Arc<AgentConfig>, pty: Arc<PtyManager>) -> Self {
+        let app = Arc::new(AppManager::from_preference(config.gui_backend));
         Self::with_components(
             config,
             pty,
-            Arc::new(AppManager::new()),
+            app,
             Arc::new(GpuManager::new()),
             Arc::new(MediaManager::new()),
             Arc::new(NotificationManager::new()),
@@ -198,16 +214,21 @@ impl Session {
         media: Arc<MediaManager>,
         notification: Arc<NotificationManager>,
     ) -> Self {
-        let fs_root = if !config.data_dir.is_empty() {
-            config.data_dir.clone()
-        } else if cfg!(windows) {
-            std::env::var("SystemDrive")
-                .map(|d| format!("{d}\\"))
-                .unwrap_or_else(|_| "C:\\".to_string())
-        } else {
-            "/".to_string()
-        };
-        let fs = FilesystemHandler::new(fs_root);
+        let tokens = Arc::new(TokenManager::new(config.auth_token.clone(), config.no_auth));
+        Self::with_core_and_tokens(config, tokens, core, pty, app, gpu, media, notification)
+    }
+
+    #[must_use]
+    pub fn with_core_and_tokens(
+        config: Arc<AgentConfig>,
+        tokens: Arc<TokenManager>,
+        core: Arc<KairoCore>,
+        pty: Arc<PtyManager>,
+        app: Arc<AppManager>,
+        gpu: Arc<GpuManager>,
+        media: Arc<MediaManager>,
+        notification: Arc<NotificationManager>,
+    ) -> Self {
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let standard_dirs = [
                 "Desktop",
@@ -229,12 +250,22 @@ impl Session {
         let bridge = Arc::new(PlatformBridge::from_profile(
             &core.system().profile().clone(),
         ));
+        let session_id = KairoId::new();
+        let authenticated_actor = session_id.to_string();
+        let principal = ActorPrincipal::for_session(
+            authenticated_actor.clone(),
+            false,
+            &session_id.to_string(),
+        );
         Self {
-            session_id: KairoId::new(),
+            session_id,
             config,
+            tokens,
+            authenticated_actor,
+            principal,
             state: SessionState::Authenticating,
-            fs,
             pty,
+            pty_streams: HashMap::new(),
             metrics,
             process,
             system,
@@ -261,6 +292,24 @@ impl Session {
     #[must_use]
     pub fn state(&self) -> SessionState {
         self.state
+    }
+
+    fn auth_context(&self, confirmed: bool) -> AuthContext {
+        let profile = self.core.system().profile();
+        AuthContext::new(
+            self.authenticated_actor.clone(),
+            profile.is_elevated,
+            profile.has_sudo,
+        )
+        .with_confirmed(confirmed)
+    }
+
+    fn map_fs_target(target: i32) -> FsScope {
+        match FsTarget::try_from(target).unwrap_or(FsTarget::Session) {
+            FsTarget::Session => FsScope::Session,
+            FsTarget::Managed => FsScope::Managed,
+            FsTarget::Host => FsScope::Host,
+        }
     }
 
     pub async fn run<S>(&mut self, stream: WebSocketStream<S>) -> Result<(), SessionError>
@@ -301,18 +350,19 @@ impl Session {
 
         let (mut ws_tx, mut ws_rx) = stream.split();
         let (high_tx, mut high_rx) = mpsc::channel::<WsMessage>(512);
-        let latest_frames: Arc<Mutex<HashMap<String, WsMessage>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let frame_queue: Arc<Mutex<SurfaceFrameQueue>> =
+            Arc::new(Mutex::new(SurfaceFrameQueue::new(60)));
         let frame_notify = Arc::new(Notify::new());
 
-        let pending_frames_writer = latest_frames.clone();
+        let pending_frames_writer = frame_queue.clone();
         let frame_notify_writer = frame_notify.clone();
 
         let writer_handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    Some(high_msg) = high_rx.recv() => {
+                    high_msg = high_rx.recv() => {
+                        let Some(high_msg) = high_msg else { break };
                         let res = ws_tx.send(high_msg).await;
                         if res.is_err() {
                             break;
@@ -321,11 +371,7 @@ impl Session {
                     _ = frame_notify_writer.notified() => {
                         let next_frame = {
                             let mut lock = pending_frames_writer.lock().await;
-                            if let Some(key) = lock.keys().next().cloned() {
-                                lock.remove(&key)
-                            } else {
-                                None
-                            }
+                            lock.pop_next().map(|(_, f)| WsMessage::Binary(Bytes::from(f.payload)))
                         };
 
                         if let Some(frame_msg) = next_frame {
@@ -355,8 +401,12 @@ impl Session {
         .instrument(span));
 
         // Attach this session to the AppManager event stream
-        self.app
-            .attach_session(high_tx.clone(), latest_frames.clone(), frame_notify.clone());
+        let app_handles = self.app.attach_session(
+            self.principal.clone(),
+            high_tx.clone(),
+            frame_queue.clone(),
+            frame_notify.clone(),
+        );
 
         let mut media_rx = self.media.subscribe();
         let high_tx_media = high_tx.clone();
@@ -396,32 +446,63 @@ impl Session {
             }
         });
 
-        while let Some(msg_res) = ws_rx.next().await {
-            let ws_msg = msg_res.map_err(|e| SessionError::ConnectionClosed(e.to_string()))?;
-
-            match ws_msg {
-                WsMessage::Binary(data) => {
-                    self.handle_message(&high_tx, data).await?;
-                }
-                WsMessage::Close(_) => {
-                    info!(session_id = %self.session_id, "client closed connection");
+        let mut token_changes = self.tokens.subscribe();
+        let mut expiry_checks = tokio::time::interval(Duration::from_secs(1));
+        let result = async {
+            loop {
+                if !self.tokens.is_active(&self.principal.token_id) {
                     break;
                 }
-                WsMessage::Ping(payload) => {
-                    let _ = high_tx.send(WsMessage::Pong(payload)).await;
+                let next = tokio::select! {
+                    biased;
+                    _ = token_changes.changed() => continue,
+                    _ = expiry_checks.tick() => continue,
+                    next = ws_rx.next() => next,
+                };
+                let Some(msg_res) = next else { break };
+                let ws_msg = msg_res.map_err(|e| SessionError::ConnectionClosed(e.to_string()))?;
+
+                match ws_msg {
+                    WsMessage::Binary(data) => {
+                        self.handle_message(&high_tx, data).await?;
+                    }
+                    WsMessage::Close(_) => {
+                        info!(session_id = %self.session_id, "client closed connection");
+                        break;
+                    }
+                    WsMessage::Ping(payload) => {
+                        let _ = high_tx.send(WsMessage::Pong(payload)).await;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+
+            Ok(())
         }
+        .await;
 
         self.state = SessionState::Terminated;
         self.watcher = None;
+        for stream in self.pty_streams.drain().map(|(_, stream)| stream) {
+            stream.abort();
+        }
+        self.pty.close_session(&self.principal);
+        for h in app_handles {
+            h.abort();
+        }
         media_handle.abort();
         notif_handle.abort();
-        writer_handle.abort();
-        let _ = writer_handle.await;
+        drop(high_tx);
+        let mut writer_handle = writer_handle;
+        if timeout(Duration::from_secs(1), &mut writer_handle)
+            .await
+            .is_err()
+        {
+            writer_handle.abort();
+            let _ = writer_handle.await;
+        }
 
-        Ok(())
+        result
     }
 
     async fn handle_handshake<S>(
@@ -468,45 +549,52 @@ impl Session {
             "received valid HandshakeInit"
         );
 
-        if let Some(expected_token) = self
-            .config
-            .auth_token
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-        {
-            let client_token = init.auth_token.trim();
-            if client_token.is_empty()
-                || !constant_time_eq(client_token.as_bytes(), expected_token.as_bytes())
-            {
-                warn!("client handshake authentication failed: invalid token");
-                let ack = HandshakeAck {
-                    protocol_version: 1,
-                    agent_id: self.config.agent_id.to_string(),
-                    session_id: self.session_id.to_string(),
-                    capabilities: Vec::new(),
-                    authenticated: false,
-                    error_message: "authentication failed: invalid or missing auth token"
-                        .to_string(),
-                    system_profile: None,
-                };
-                let mut payload_buf = Vec::new();
-                let _ = ack.encode(&mut payload_buf);
-                let ack_message = KairoMessage::new(
-                    MessageKind::HandshakeAck,
-                    message.request_id,
-                    Bytes::from(payload_buf),
-                );
-                let _ = stream.send(WsMessage::Binary(ack_message.encode()?)).await;
-                return Err(SessionError::AuthenticationFailed);
-            }
-        }
+        let Some(validated) = self.tokens.validate(&init.auth_token) else {
+            warn!("client handshake authentication failed: invalid token");
+            let ack = HandshakeAck {
+                protocol_version: 1,
+                agent_id: self.config.agent_id.to_string(),
+                session_id: self.session_id.to_string(),
+                capabilities: Vec::new(),
+                authenticated: false,
+                error_message: "authentication failed: invalid or missing auth token".to_string(),
+                system_profile: None,
+            };
+            let mut payload_buf = Vec::new();
+            let _ = ack.encode(&mut payload_buf);
+            let ack_message = KairoMessage::new(
+                MessageKind::HandshakeAck,
+                message.request_id,
+                Bytes::from(payload_buf),
+            );
+            let _ = stream.send(WsMessage::Binary(ack_message.encode()?)).await;
+            return Err(SessionError::AuthenticationFailed);
+        };
+
+        let is_admin = validated.token_id == "bootstrap"
+            || self.config.no_auth
+            || !self.tokens.requires_auth();
+        self.principal = ActorPrincipal::for_session(
+            validated.token_id.clone(),
+            is_admin,
+            &self.session_id.to_string(),
+        );
+        self.authenticated_actor = if init.client_id.trim().is_empty() {
+            validated.token_id
+        } else {
+            format!("{}:{}", validated.token_id, init.client_id.trim())
+        };
 
         let home_capability = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .map(|h| format!("home:{h}"))
             .unwrap_or_else(|_| "home:/".to_string());
 
-        let mut system_profile = kairo_discovery::discover();
+        if init.capabilities.iter().any(|c| c == "video:h264") {
+            self.app.set_stream_codec(StreamCodec::H264).await;
+        }
+
+        let mut system_profile = self.core.system().profile().clone();
         system_profile.native_adapter_available =
             self.bridge.adapter().name() != "unsupported-platform";
 
@@ -524,7 +612,11 @@ impl Session {
                 "bridge.v1".to_string(),
                 "package.v1".to_string(),
                 "core.v1".to_string(),
+                "auth.v1".to_string(),
                 "app.v1".to_string(),
+                "video.h264.v1".to_string(),
+                "touch.v1".to_string(),
+                "ime.v1".to_string(),
                 "gpu.v1".to_string(),
                 "media.v1".to_string(),
                 "notification.v1".to_string(),
@@ -576,6 +668,44 @@ impl Session {
         }
     }
 
+    fn forward_pty_output(
+        &mut self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        pty_id: String,
+        mut output: tokio::sync::broadcast::Receiver<Vec<u8>>,
+    ) {
+        if let Some(previous) = self.pty_streams.remove(&pty_id) {
+            previous.abort();
+        }
+        let out_tx = out_tx.clone();
+        let stream_id = pty_id.clone();
+        let stream = tokio::spawn(async move {
+            loop {
+                let chunk = match output.recv().await {
+                    Ok(chunk) => chunk,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let output = PtyOutput {
+                    pty_id: stream_id.clone(),
+                    data: chunk,
+                };
+                let message = KairoMessage::with_opcode(
+                    MessageKind::Event,
+                    Opcode::TerminalOutput,
+                    0,
+                    output.encode_to_vec().into(),
+                );
+                if let Ok(encoded) = message.encode()
+                    && out_tx.send(WsMessage::Binary(encoded)).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.pty_streams.insert(pty_id, stream.abort_handle());
+    }
+
     async fn handle_request(
         &mut self,
         out_tx: &mpsc::Sender<WsMessage>,
@@ -587,8 +717,31 @@ impl Session {
         match opcode {
             Opcode::FsListDirectory => {
                 let req = ListDirectoryRequest::decode(message.payload)?;
-                match self.fs.list_directory(&req.path) {
-                    Ok(resp) => {
+                let scope = Self::map_fs_target(req.target);
+                let auth = self.auth_context(false);
+                match self
+                    .core
+                    .fs()
+                    .list_scoped(scope, Path::new(&req.path), &auth)
+                {
+                    Ok(entries) => {
+                        let proto_entries = entries
+                            .into_iter()
+                            .map(|entry| FileEntry {
+                                path: entry.name,
+                                file_type: match entry.kind {
+                                    EntryKind::File => FileType::File as i32,
+                                    EntryKind::Directory => FileType::Directory as i32,
+                                    EntryKind::Symlink => FileType::Symlink as i32,
+                                },
+                                size: entry.size,
+                                modified_at: entry.modified_secs,
+                                revision: entry.revision,
+                            })
+                            .collect();
+                        let resp = ListDirectoryResponse {
+                            entries: proto_entries,
+                        };
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(
@@ -599,13 +752,22 @@ impl Session {
                         );
                         self.send_frame(out_tx, msg).await?;
                     }
-                    Err(e) => self.send_fs_error(out_tx, opcode, request_id, e).await?,
+                    Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
                 }
             }
             Opcode::FsReadFile => {
                 let req = ReadFileRequest::decode(message.payload)?;
-                match self.fs.read_file(&req.path, req.offset, req.length) {
-                    Ok(resp) => {
+                let scope = Self::map_fs_target(req.target);
+                let auth = self.auth_context(false);
+                match self.core.fs().read_scoped_range(
+                    scope,
+                    Path::new(&req.path),
+                    req.offset,
+                    req.length,
+                    &auth,
+                ) {
+                    Ok((content, revision)) => {
+                        let resp = ReadFileResponse { content, revision };
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(
@@ -616,19 +778,28 @@ impl Session {
                         );
                         self.send_frame(out_tx, msg).await?;
                     }
-                    Err(e) => self.send_fs_error(out_tx, opcode, request_id, e).await?,
+                    Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
                 }
             }
             Opcode::FsWriteFile => {
                 let req = WriteFileRequest::decode(message.payload)?;
+                let scope = Self::map_fs_target(req.target);
+                let auth = self.auth_context(true);
                 let expected = if req.expected_revision.is_empty() {
                     None
                 } else {
                     Some(req.expected_revision.as_str())
                 };
 
-                match self.fs.write_file(&req.path, &req.content, expected) {
-                    Ok(resp) => {
+                match self.core.fs().write_scoped_checked(
+                    scope,
+                    Path::new(&req.path),
+                    &req.content,
+                    expected,
+                    &auth,
+                ) {
+                    Ok(revision) => {
+                        let resp = WriteFileResponse { revision };
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(
@@ -639,57 +810,90 @@ impl Session {
                         );
                         self.send_frame(out_tx, msg).await?;
                     }
-                    Err(e) => self.send_fs_error(out_tx, opcode, request_id, e).await?,
+                    Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
                 }
             }
-            Opcode::FsWatch => {
-                let req = WatchRequest::decode(message.payload)?;
-                match self.fs.watch_path(&req.path, req.recursive) {
-                    Ok((watcher, mut rx)) => {
-                        if let Some(prev) = self.watcher.take() {
-                            prev.abort_handle.abort();
-                        }
-
-                        let out_tx_clone = out_tx.clone();
-                        let task = tokio::spawn(async move {
-                            while let Some(event) = rx.recv().await {
-                                let mut buf = Vec::new();
-                                if event.encode(&mut buf).is_ok() {
-                                    let msg = KairoMessage::with_opcode(
-                                        MessageKind::Event,
-                                        Opcode::FsWatch,
-                                        0,
-                                        Bytes::from(buf),
-                                    );
-                                    if let Ok(encoded) = msg.encode()
-                                        && out_tx_clone
-                                            .send(WsMessage::Binary(encoded))
-                                            .await
-                                            .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-
-                        self.watcher = Some(ActiveWatcher {
-                            _watcher: watcher,
-                            abort_handle: task.abort_handle(),
-                        });
-
-                        let resp = WatchResponse { success: true };
+            Opcode::FsDelete => {
+                let req = DeleteFileRequest::decode(message.payload)?;
+                let scope = Self::map_fs_target(req.target);
+                let auth = self.auth_context(true);
+                match self
+                    .core
+                    .fs()
+                    .delete_scoped(scope, Path::new(&req.path), &auth)
+                {
+                    Ok(()) => {
+                        let resp = DeleteFileResponse { success: true };
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
                         let msg = KairoMessage::with_opcode(
                             MessageKind::Response,
-                            Opcode::FsWatch,
+                            Opcode::FsDelete,
                             request_id,
                             Bytes::from(buf),
                         );
                         self.send_frame(out_tx, msg).await?;
                     }
-                    Err(e) => self.send_fs_error(out_tx, opcode, request_id, e).await?,
+                    Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
+                }
+            }
+            Opcode::FsWatch => {
+                let req = WatchRequest::decode(message.payload)?;
+                let scope = Self::map_fs_target(req.target);
+                let auth = self.auth_context(false);
+                match self
+                    .core
+                    .fs()
+                    .resolve_watch_root(scope, Path::new(&req.path), &auth)
+                {
+                    Ok((base, resolved)) => {
+                        match crate::fs_watch::watch_resolved(base, &resolved, req.recursive) {
+                            Ok((watcher, mut rx)) => {
+                                self.watcher = None;
+
+                                let out_tx_clone = out_tx.clone();
+                                let task = tokio::spawn(async move {
+                                    while let Some(event) = rx.recv().await {
+                                        let mut buf = Vec::new();
+                                        if event.encode(&mut buf).is_ok() {
+                                            let msg = KairoMessage::with_opcode(
+                                                MessageKind::Event,
+                                                Opcode::FsWatch,
+                                                0,
+                                                Bytes::from(buf),
+                                            );
+                                            if let Ok(encoded) = msg.encode()
+                                                && out_tx_clone
+                                                    .send(WsMessage::Binary(encoded))
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+
+                                self.watcher = Some(ActiveWatcher {
+                                    _watcher: watcher,
+                                    abort_handle: task.abort_handle(),
+                                });
+
+                                let resp = WatchResponse { success: true };
+                                let mut buf = Vec::new();
+                                resp.encode(&mut buf)?;
+                                let msg = KairoMessage::with_opcode(
+                                    MessageKind::Response,
+                                    Opcode::FsWatch,
+                                    request_id,
+                                    Bytes::from(buf),
+                                );
+                                self.send_frame(out_tx, msg).await?;
+                            }
+                            Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
+                        }
+                    }
+                    Err(e) => self.send_core_error(out_tx, opcode, request_id, e).await?,
                 }
             }
             Opcode::TerminalCreatePty => {
@@ -705,124 +909,122 @@ impl Session {
                     Some(Path::new(&req.working_directory))
                 };
 
-                let (pty_id, mut pty_rx) =
-                    self.pty
-                        .create_pty(shell, req.cols as u16, req.rows as u16, cwd)?;
-
-                let out_tx_clone = out_tx.clone();
-                let pty_id_str = pty_id.to_string();
-                tokio::spawn(async move {
-                    while let Ok(chunk) = pty_rx.recv().await {
-                        let pty_out = PtyOutput {
-                            pty_id: pty_id_str.clone(),
-                            data: chunk,
+                match self.pty.create_pty(
+                    &self.principal,
+                    shell,
+                    req.cols as u16,
+                    req.rows as u16,
+                    cwd,
+                ) {
+                    Ok((pty_id, pty_rx)) => {
+                        self.forward_pty_output(out_tx, pty_id.to_string(), pty_rx);
+                        let resp = CreatePtyResponse {
+                            pty_id: pty_id.to_string(),
                         };
                         let mut buf = Vec::new();
-                        if pty_out.encode(&mut buf).is_ok() {
-                            let msg = KairoMessage::with_opcode(
-                                MessageKind::Event,
-                                Opcode::TerminalOutput,
-                                0,
-                                Bytes::from(buf),
-                            );
-                            if let Ok(encoded) = msg.encode()
-                                && out_tx_clone.send(WsMessage::Binary(encoded)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::TerminalCreatePty,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
                     }
-                });
-
-                let resp = CreatePtyResponse {
-                    pty_id: pty_id.to_string(),
-                };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::TerminalCreatePty,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                    Err(e) => {
+                        self.send_pty_error(out_tx, opcode, request_id, "pty.create", e)
+                            .await?;
+                    }
+                }
             }
             Opcode::TerminalAttach => {
                 let req = AttachPtyRequest::decode(message.payload)?;
-                let (backlog, mut pty_rx) = self.pty.attach_pty(&req.pty_id)?;
-
-                let out_tx_clone = out_tx.clone();
-                let pty_id_str = req.pty_id.clone();
-                tokio::spawn(async move {
-                    while let Ok(chunk) = pty_rx.recv().await {
-                        let pty_out = PtyOutput {
-                            pty_id: pty_id_str.clone(),
-                            data: chunk,
+                match self.pty.attach_pty(&self.principal, &req.pty_id) {
+                    Ok((backlog, pty_rx)) => {
+                        self.forward_pty_output(out_tx, req.pty_id.clone(), pty_rx);
+                        let resp = AttachPtyResponse {
+                            pty_id: req.pty_id,
+                            backlog,
                         };
                         let mut buf = Vec::new();
-                        if pty_out.encode(&mut buf).is_ok() {
-                            let msg = KairoMessage::with_opcode(
-                                MessageKind::Event,
-                                Opcode::TerminalOutput,
-                                0,
-                                Bytes::from(buf),
-                            );
-                            if let Ok(encoded) = msg.encode()
-                                && out_tx_clone.send(WsMessage::Binary(encoded)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::TerminalAttach,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
                     }
-                });
-
-                let resp = AttachPtyResponse {
-                    pty_id: req.pty_id,
-                    backlog,
-                };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::TerminalAttach,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                    Err(e) => {
+                        self.send_pty_error(out_tx, opcode, request_id, "pty.attach", e)
+                            .await?;
+                    }
+                }
             }
             Opcode::TerminalList => {
                 let _req = ListPtysRequest::decode(message.payload)?;
-                let sessions = self.pty.list_ptys()?;
-                let resp = ListPtysResponse { sessions };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::TerminalList,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                match self.pty.list_ptys(&self.principal) {
+                    Ok(sessions) => {
+                        let resp = ListPtysResponse { sessions };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::TerminalList,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                    Err(e) => {
+                        self.send_pty_error(out_tx, opcode, request_id, "pty.list", e)
+                            .await?;
+                    }
+                }
             }
             Opcode::TerminalInput => {
                 let req = PtyInput::decode(message.payload)?;
-                if let Err(e) = self.pty.write_input(&req.pty_id, &req.data) {
-                    warn!(error = %e, "pty write input failed");
+                if let Err(e) = self
+                    .pty
+                    .write_input(&self.principal, &req.pty_id, &req.data)
+                {
+                    if let PtyError::PermissionDenied(msg) = e {
+                        self.send_permission_denied(out_tx, opcode, request_id, "pty.input", msg)
+                            .await?;
+                    } else {
+                        warn!(error = %e, "pty write input failed");
+                    }
                 }
             }
             Opcode::TerminalResize => {
                 let req = ResizePtyRequest::decode(message.payload)?;
-                if let Err(e) = self
-                    .pty
-                    .resize(&req.pty_id, req.cols as u16, req.rows as u16)
-                {
-                    warn!(error = %e, "pty resize failed");
+                if let Err(e) = self.pty.resize(
+                    &self.principal,
+                    &req.pty_id,
+                    req.cols as u16,
+                    req.rows as u16,
+                ) {
+                    if let PtyError::PermissionDenied(msg) = e {
+                        self.send_permission_denied(out_tx, opcode, request_id, "pty.resize", msg)
+                            .await?;
+                    } else {
+                        warn!(error = %e, "pty resize failed");
+                    }
                 }
             }
             Opcode::TerminalClose => {
                 let req = ClosePtyRequest::decode(message.payload)?;
-                if let Err(e) = self.pty.close(&req.pty_id) {
-                    warn!(error = %e, "pty close failed");
+                match self.pty.close(&self.principal, &req.pty_id) {
+                    Ok(()) => {
+                        if let Some(stream) = self.pty_streams.remove(&req.pty_id) {
+                            stream.abort();
+                        }
+                    }
+                    Err(e) => {
+                        self.send_pty_error(out_tx, opcode, request_id, "pty.close", e)
+                            .await?;
+                    }
                 }
             }
             Opcode::MetricsGet => {
@@ -891,7 +1093,9 @@ impl Session {
             }
             Opcode::DockerContainerLogs => {
                 let req = ContainerLogsRequest::decode(message.payload)?;
-                let resp = self.system.container_logs(&req.container_id, req.tail)?;
+                let resp = self
+                    .system
+                    .container_logs(&req.container_id, req.tail.min(2000))?;
                 let mut buf = Vec::new();
                 resp.encode(&mut buf)?;
                 let msg = KairoMessage::with_opcode(
@@ -933,12 +1137,7 @@ impl Session {
                 let req = ManageServiceRequest::decode(message.payload)?;
                 let action =
                     ServiceAction::try_from(req.action).unwrap_or(ServiceAction::Unspecified);
-                let auth = AuthContext::new(
-                    self.session_id.to_string(),
-                    self.core.system().profile().is_elevated,
-                    self.core.system().profile().has_sudo,
-                )
-                .with_confirmed(true);
+                let auth = self.auth_context(true);
                 let resp = match self
                     .core
                     .services()
@@ -998,12 +1197,7 @@ impl Session {
             Opcode::PackageInstall => {
                 let req = InstallPackagesRequest::decode(message.payload)?;
                 let names: Vec<&str> = req.package_names.iter().map(|s| s.as_str()).collect();
-                let auth = AuthContext::new(
-                    self.session_id.to_string(),
-                    self.core.system().profile().is_elevated,
-                    self.core.system().profile().has_sudo,
-                )
-                .with_confirmed(true);
+                let auth = self.auth_context(true);
                 let resp = match self
                     .core
                     .packages()
@@ -1030,12 +1224,7 @@ impl Session {
             Opcode::PackageRemove => {
                 let req = RemovePackagesRequest::decode(message.payload)?;
                 let names: Vec<&str> = req.package_names.iter().map(|s| s.as_str()).collect();
-                let auth = AuthContext::new(
-                    self.session_id.to_string(),
-                    self.core.system().profile().is_elevated,
-                    self.core.system().profile().has_sudo,
-                )
-                .with_confirmed(true);
+                let auth = self.auth_context(true);
                 let resp = match self
                     .core
                     .packages()
@@ -1059,6 +1248,303 @@ impl Session {
                 );
                 self.send_frame(out_tx, msg).await?;
             }
+            Opcode::CoreStatus => {
+                let _req = CoreStatusRequest::decode(message.payload)?;
+                let userspace = self.core.userspace();
+                let managed_root = self
+                    .core
+                    .system()
+                    .boundaries()
+                    .managed_root
+                    .to_string_lossy()
+                    .to_string();
+                let managed_packages_count = self
+                    .core
+                    .packages()
+                    .list_installed(None, ExecutionTarget::Managed)
+                    .map_or(0, |v| v.len() as u32);
+                let managed_services_count = self.core.services().managed_status().len() as u32;
+                let audit_events_count = self.core.audit().len() as u32;
+                let config_applied_version = userspace
+                    .and_then(|space| {
+                        load_state::<ConfigDocument>(
+                            &space.root().join("state").join("applied-config.json"),
+                            "kairo-applied-config",
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .map(|doc| format!("v{} (gen {})", doc.data.version, doc.generation))
+                    .unwrap_or_default();
+
+                let resp = CoreStatusResponse {
+                    userspace_initialized: userspace.is_some(),
+                    managed_root,
+                    managed_packages_count,
+                    managed_services_count,
+                    audit_events_count,
+                    config_applied_version,
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreStatus,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreConfigApply => {
+                let req = CoreConfigRequest::decode(message.payload)?;
+                let resp = match serde_json::from_str::<ConfigDocument>(&req.document_json) {
+                    Ok(doc) => {
+                        let auth = self.auth_context(true);
+                        match kairo_core::config::apply(&self.core, &doc, &auth).await {
+                            Ok(report) => CoreConfigResponse {
+                                success: report.success,
+                                report_json: serde_json::to_string(&report)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                                message: if report.success {
+                                    "configuration applied".to_string()
+                                } else {
+                                    "configuration apply failed and rolled back".to_string()
+                                },
+                            },
+                            Err(e) => CoreConfigResponse {
+                                success: false,
+                                report_json: String::new(),
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    Err(e) => CoreConfigResponse {
+                        success: false,
+                        report_json: String::new(),
+                        message: format!("invalid config document JSON: {e}"),
+                    },
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreConfigApply,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreConfigDrift => {
+                let req = CoreConfigRequest::decode(message.payload)?;
+                let resp = match serde_json::from_str::<ConfigDocument>(&req.document_json) {
+                    Ok(doc) => match kairo_core::config::drift(&self.core, &doc) {
+                        Ok(items) => CoreConfigResponse {
+                            success: items.is_empty(),
+                            report_json: serde_json::to_string(&items)
+                                .unwrap_or_else(|_| "[]".to_string()),
+                            message: if items.is_empty() {
+                                "no drift detected".to_string()
+                            } else {
+                                format!("{} drift item(s) detected", items.len())
+                            },
+                        },
+                        Err(e) => CoreConfigResponse {
+                            success: false,
+                            report_json: String::new(),
+                            message: e.to_string(),
+                        },
+                    },
+                    Err(e) => CoreConfigResponse {
+                        success: false,
+                        report_json: String::new(),
+                        message: format!("invalid config document JSON: {e}"),
+                    },
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreConfigDrift,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreManagedPackages => {
+                let _req = CoreManagedPackagesRequest::decode(message.payload)?;
+                let pkgs = self
+                    .core
+                    .packages()
+                    .list_installed(None, ExecutionTarget::Managed)
+                    .unwrap_or_default();
+                let serializable: Vec<serde_json::Value> = pkgs
+                    .into_iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p.name,
+                            "version": p.version,
+                            "architecture": p.architecture,
+                            "description": p.description,
+                        })
+                    })
+                    .collect();
+                let resp = CoreManagedPackagesResponse {
+                    packages_json: serde_json::to_string(&serializable)
+                        .unwrap_or_else(|_| "[]".to_string()),
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreManagedPackages,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreManagedServices => {
+                let _req = CoreManagedServicesRequest::decode(message.payload)?;
+                let services = self.core.services().managed_status();
+                let resp = CoreManagedServicesResponse {
+                    services_json: serde_json::to_string(&services)
+                        .unwrap_or_else(|_| "[]".to_string()),
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreManagedServices,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreManagedServiceAction => {
+                let req = CoreManagedServiceActionRequest::decode(message.payload)?;
+                let action =
+                    ServiceAction::try_from(req.action).unwrap_or(ServiceAction::Unspecified);
+                let auth = self.auth_context(true);
+                let resp = match self
+                    .core
+                    .services()
+                    .manage_service(&req.service_name, action, ExecutionTarget::Managed, &auth)
+                    .await
+                {
+                    Ok(r) => CoreManagedServiceActionResponse {
+                        success: r.success,
+                        message: r.message,
+                    },
+                    Err(e) => CoreManagedServiceActionResponse {
+                        success: false,
+                        message: e.to_string(),
+                    },
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreManagedServiceAction,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::CoreAuditList => {
+                let req = CoreAuditListRequest::decode(message.payload)?;
+                let limit = (req.limit as usize).clamp(1, 500);
+                let events = self.core.audit().get_recent(limit);
+                let resp = CoreAuditListResponse {
+                    events_json: serde_json::to_string(&events)
+                        .unwrap_or_else(|_| "[]".to_string()),
+                };
+                let mut buf = Vec::new();
+                resp.encode(&mut buf)?;
+                let msg = KairoMessage::with_opcode(
+                    MessageKind::Response,
+                    Opcode::CoreAuditList,
+                    request_id,
+                    Bytes::from(buf),
+                );
+                self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::AuthIssueToken => {
+                let req = AuthIssueTokenRequest::decode(message.payload)?;
+                if !self.principal.is_admin {
+                    self.send_permission_denied(
+                        out_tx,
+                        opcode,
+                        request_id,
+                        "auth.issue_token",
+                        "only admin/bootstrap token may issue new tokens".to_string(),
+                    )
+                    .await?;
+                } else {
+                    let issued = match self.tokens.issue(&req.label, req.ttl_seconds) {
+                        Ok(record) => record,
+                        Err(e) => return self.send_core_error(out_tx, opcode, request_id, e).await,
+                    };
+                    self.core.audit().record(
+                        &self.authenticated_actor,
+                        ExecutionTarget::Managed,
+                        "auth.issue_token",
+                        kairo_core::AuditSeverity::Info,
+                        true,
+                        &format!("issued token {}", issued.token_id),
+                    );
+                    let resp = AuthIssueTokenResponse {
+                        token: issued.token,
+                        token_id: issued.token_id,
+                        expires_at_unix: issued.expires_at_unix,
+                    };
+                    let mut buf = Vec::new();
+                    resp.encode(&mut buf)?;
+                    let msg = KairoMessage::with_opcode(
+                        MessageKind::Response,
+                        Opcode::AuthIssueToken,
+                        request_id,
+                        Bytes::from(buf),
+                    );
+                    self.send_frame(out_tx, msg).await?;
+                }
+            }
+            Opcode::AuthRevokeToken => {
+                let req = AuthRevokeTokenRequest::decode(message.payload)?;
+                let target_id = req.token_id.trim();
+                let is_self_revoke = !target_id.is_empty() && target_id == self.principal.token_id;
+                if !self.principal.is_admin && !is_self_revoke {
+                    self.send_permission_denied(
+                        out_tx,
+                        opcode,
+                        request_id,
+                        "auth.revoke_token",
+                        format!("cannot revoke token '{target_id}' owned by another actor"),
+                    )
+                    .await?;
+                } else {
+                    let revoked = match self.tokens.revoke(target_id) {
+                        Ok(revoked) => revoked,
+                        Err(e) => return self.send_core_error(out_tx, opcode, request_id, e).await,
+                    };
+                    self.core.audit().record(
+                        &self.authenticated_actor,
+                        ExecutionTarget::Managed,
+                        "auth.revoke_token",
+                        kairo_core::AuditSeverity::Warning,
+                        revoked,
+                        &format!("revoked token {target_id}"),
+                    );
+                    let resp = AuthRevokeTokenResponse { revoked };
+                    let mut buf = Vec::new();
+                    resp.encode(&mut buf)?;
+                    let msg = KairoMessage::with_opcode(
+                        MessageKind::Response,
+                        Opcode::AuthRevokeToken,
+                        request_id,
+                        Bytes::from(buf),
+                    );
+                    self.send_frame(out_tx, msg).await?;
+                }
+            }
             Opcode::AppList => {
                 let _req = ListAppsRequest::decode(message.payload)?;
                 let apps = self.app.list_applications().await;
@@ -1075,7 +1561,7 @@ impl Session {
             }
             Opcode::AppLaunch => {
                 let req = LaunchAppRequest::decode(message.payload)?;
-                match self.app.launch_app(req).await {
+                match self.app.launch_app(&self.principal, req).await {
                     Ok(resp) => {
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;
@@ -1086,6 +1572,10 @@ impl Session {
                             Bytes::from(buf),
                         );
                         self.send_frame(out_tx, msg).await?;
+                    }
+                    Err(AppError::PermissionDenied(msg)) => {
+                        self.send_permission_denied(out_tx, opcode, request_id, "app.launch", msg)
+                            .await?;
                     }
                     Err(e) => {
                         let err = KairoError {
@@ -1107,67 +1597,167 @@ impl Session {
             }
             Opcode::SurfaceClose => {
                 let req = CloseSurfaceRequest::decode(message.payload)?;
-                let success = self.app.close_surface(&req.surface_id).await;
-                let resp = CloseSurfaceResponse { success };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::SurfaceClose,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                match self
+                    .app
+                    .close_surface(&self.principal, &req.surface_id)
+                    .await
+                {
+                    Ok(success) => {
+                        let resp = CloseSurfaceResponse { success };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::SurfaceClose,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                    Err(AppError::PermissionDenied(msg)) => {
+                        self.send_permission_denied(
+                            out_tx,
+                            opcode,
+                            request_id,
+                            "surface.close",
+                            msg,
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        let code = match e {
+                            AppError::SurfaceNotFound(_) => ErrorCode::NotFound,
+                            _ => ErrorCode::Internal,
+                        };
+                        self.send_error(out_tx, opcode, request_id, code, e.to_string())
+                            .await?;
+                    }
+                }
             }
             Opcode::SurfaceInput => {
                 let a0 = std::time::Instant::now();
                 let req = SurfaceInputEvent::decode(message.payload)?;
-                info!(
-                    "[AGENT WS] received input surface_id={} event_type={} key={} x={} y={} (decode: {:?})",
+                debug!(
+                    "[AGENT WS] received input surface_id={} event_type={} x={} y={} (decode: {:?})",
                     req.surface_id,
                     req.event_type,
-                    req.key,
                     req.x,
                     req.y,
                     a0.elapsed()
                 );
-                self.app.handle_surface_input(req).await;
+                if let Err(e) = self.app.handle_surface_input(&self.principal, req).await {
+                    if let AppError::PermissionDenied(msg) = e {
+                        self.send_permission_denied(
+                            out_tx,
+                            opcode,
+                            request_id,
+                            "surface.input",
+                            msg,
+                        )
+                        .await?;
+                    } else {
+                        debug!(error = %e, "surface input ignored");
+                    }
+                }
             }
             Opcode::SurfaceConfigure => {
                 let req = ConfigureSurfaceRequest::decode(message.payload)?;
-                let success = self
+                match self
                     .app
-                    .configure_surface(&req.surface_id, req.x, req.y, req.width, req.height)
+                    .configure_surface_display(
+                        &self.principal,
+                        &req.surface_id,
+                        req.x,
+                        req.y,
+                        req.width,
+                        req.height,
+                        req.scale_dpi,
+                        &req.orientation,
+                    )
                     .await
-                    .is_ok();
-                let resp = ConfigureSurfaceResponse { success };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::SurfaceConfigure,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                {
+                    Ok(()) => {
+                        let resp = ConfigureSurfaceResponse { success: true };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::SurfaceConfigure,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                    Err(AppError::PermissionDenied(msg)) => {
+                        self.send_permission_denied(
+                            out_tx,
+                            opcode,
+                            request_id,
+                            "surface.configure",
+                            msg,
+                        )
+                        .await?;
+                    }
+                    Err(_) => {
+                        let resp = ConfigureSurfaceResponse { success: false };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::SurfaceConfigure,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                }
             }
             Opcode::SurfaceFocus => {
                 let req = FocusSurfaceRequest::decode(message.payload)?;
-                let success = self.app.focus_surface(&req.surface_id).await.is_ok();
-                let resp = FocusSurfaceResponse { success };
-                let mut buf = Vec::new();
-                resp.encode(&mut buf)?;
-                let msg = KairoMessage::with_opcode(
-                    MessageKind::Response,
-                    Opcode::SurfaceFocus,
-                    request_id,
-                    Bytes::from(buf),
-                );
-                self.send_frame(out_tx, msg).await?;
+                match self
+                    .app
+                    .focus_surface(&self.principal, &req.surface_id)
+                    .await
+                {
+                    Ok(()) => {
+                        let resp = FocusSurfaceResponse { success: true };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::SurfaceFocus,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                    Err(AppError::PermissionDenied(msg)) => {
+                        self.send_permission_denied(
+                            out_tx,
+                            opcode,
+                            request_id,
+                            "surface.focus",
+                            msg,
+                        )
+                        .await?;
+                    }
+                    Err(_) => {
+                        let resp = FocusSurfaceResponse { success: false };
+                        let mut buf = Vec::new();
+                        resp.encode(&mut buf)?;
+                        let msg = KairoMessage::with_opcode(
+                            MessageKind::Response,
+                            Opcode::SurfaceFocus,
+                            request_id,
+                            Bytes::from(buf),
+                        );
+                        self.send_frame(out_tx, msg).await?;
+                    }
+                }
             }
             Opcode::SurfaceList => {
                 let _req = ListSurfacesRequest::decode(message.payload)?;
-                let surfaces = self.app.list_surfaces().await;
+                let surfaces = self.app.list_surfaces(&self.principal).await;
                 let resp = ListSurfacesResponse { surfaces };
                 let mut buf = Vec::new();
                 resp.encode(&mut buf)?;
@@ -1178,6 +1768,23 @@ impl Session {
                     Bytes::from(buf),
                 );
                 self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::SurfaceRequestKeyframe => {
+                let req = RequestKeyframeRequest::decode(message.payload)?;
+                if let Err(AppError::PermissionDenied(msg)) = self
+                    .app
+                    .request_keyframe(&self.principal, &req.surface_id)
+                    .await
+                {
+                    self.send_permission_denied(
+                        out_tx,
+                        opcode,
+                        request_id,
+                        "surface.request_keyframe",
+                        msg,
+                    )
+                    .await?;
+                }
             }
             Opcode::GpuGetInfo => {
                 let _req = GetGpuInfoRequest::decode(message.payload)?;
@@ -1364,18 +1971,22 @@ impl Session {
         Ok(())
     }
 
-    async fn send_fs_error(
+    async fn send_core_error(
         &self,
         out_tx: &mpsc::Sender<WsMessage>,
         opcode: Opcode,
         request_id: u64,
-        err: FsError,
+        err: CoreError,
     ) -> Result<(), SessionError> {
         let code = match err {
-            FsError::NotFound(_) => ErrorCode::NotFound,
-            FsError::PermissionDenied(_) | FsError::PathTraversal(_) => ErrorCode::PermissionDenied,
-            FsError::Conflict { .. } => ErrorCode::AlreadyExists,
-            FsError::Io(_) | FsError::Watcher(_) => ErrorCode::Internal,
+            CoreError::NotFound(_) => ErrorCode::NotFound,
+            CoreError::PermissionDenied(_) | CoreError::BoundaryViolation { .. } => {
+                ErrorCode::PermissionDenied
+            }
+            CoreError::Conflict { .. } => ErrorCode::AlreadyExists,
+            CoreError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+            CoreError::TargetUnsupported(_) => ErrorCode::Unavailable,
+            _ => ErrorCode::Internal,
         };
 
         let proto_err = KairoError {
@@ -1392,6 +2003,86 @@ impl Session {
 
         self.send_frame(out_tx, msg).await?;
         Ok(())
+    }
+
+    async fn send_error(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        opcode: Opcode,
+        request_id: u64,
+        code: ErrorCode,
+        message: String,
+    ) -> Result<(), SessionError> {
+        let proto_err = KairoError {
+            code: code as i32,
+            message,
+            request_id: request_id.to_string(),
+        };
+
+        let mut buf = Vec::new();
+        proto_err.encode(&mut buf)?;
+
+        let msg =
+            KairoMessage::with_opcode(MessageKind::Error, opcode, request_id, Bytes::from(buf));
+
+        self.send_frame(out_tx, msg).await?;
+        Ok(())
+    }
+
+    async fn send_permission_denied(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        opcode: Opcode,
+        request_id: u64,
+        action: &str,
+        message: String,
+    ) -> Result<(), SessionError> {
+        self.core.audit().record(
+            &self.authenticated_actor,
+            ExecutionTarget::Managed,
+            action,
+            kairo_core::AuditSeverity::Warning,
+            false,
+            &message,
+        );
+        self.send_error(
+            out_tx,
+            opcode,
+            request_id,
+            ErrorCode::PermissionDenied,
+            message,
+        )
+        .await
+    }
+
+    async fn send_pty_error(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        opcode: Opcode,
+        request_id: u64,
+        action: &str,
+        err: PtyError,
+    ) -> Result<(), SessionError> {
+        match err {
+            PtyError::PermissionDenied(msg) => {
+                self.send_permission_denied(out_tx, opcode, request_id, action, msg)
+                    .await
+            }
+            PtyError::NotFound(msg) => {
+                self.send_error(out_tx, opcode, request_id, ErrorCode::NotFound, msg)
+                    .await
+            }
+            other => {
+                self.send_error(
+                    out_tx,
+                    opcode,
+                    request_id,
+                    ErrorCode::Internal,
+                    other.to_string(),
+                )
+                .await
+            }
+        }
     }
 }
 

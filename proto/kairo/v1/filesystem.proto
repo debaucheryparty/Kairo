@@ -2,6 +2,12 @@ syntax = "proto3";
 
 package kairo.v1;
 
+enum FsTarget {
+  FS_TARGET_SESSION = 0;
+  FS_TARGET_MANAGED = 1;
+  FS_TARGET_HOST = 2;
+}
+
 message FileEntry {
   string path = 1;
   FileType file_type = 2;
@@ -19,6 +25,7 @@ enum FileType {
 
 message ListDirectoryRequest {
   string path = 1;
+  FsTarget target = 2;
 }
 
 message ListDirectoryResponse {
@@ -29,6 +36,7 @@ message ReadFileRequest {
   string path = 1;
   uint64 offset = 2;
   uint64 length = 3;
+  FsTarget target = 4;
 }
 
 message ReadFileResponse {
@@ -40,15 +48,26 @@ message WriteFileRequest {
   string path = 1;
   bytes content = 2;
   string expected_revision = 3;
+  FsTarget target = 4;
 }
 
 message WriteFileResponse {
   string revision = 1;
 }
 
+message DeleteFileRequest {
+  string path = 1;
+  FsTarget target = 2;
+}
+
+message DeleteFileResponse {
+  bool success = 1;
+}
+
 message WatchRequest {
   string path = 1;
   bool recursive = 2;
+  FsTarget target = 3;
 }
 
 message WatchResponse {

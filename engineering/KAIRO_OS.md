@@ -1,3 +1,7 @@
+> **SUPERSEDED (2026-12-10):** This browser-first (`apps/kairo-web` + `sway` + `wayvnc` + `noVNC`) specification is superseded by **ADR-0016** in [`DECISIONS.md`](DECISIONS.md), the revised [`MASTER_ROADMAP.md`](MASTER_ROADMAP.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), and [`../KAIRO_TRANSITION.md`](../KAIRO_TRANSITION.md). Kept intact as historical reference (notably ADR-0014 isolation tiers and ADR-0015 platform trait family).
+
+---
+
 # Kairo OS — Architecture and Direction
 
 **Status:** adopted direction (ADR-0012) · **Date:** 2026-11-20 · **Supersedes:** the

@@ -1,6 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::collapsible_if)]
 
-use kairo_agent::{GuiInputEvent, RemoteGuiBackend, SurfaceLifecycleState, X11Backend};
+use kairo_agent::gui::encoder::{
+    contains_idr_keyframe, is_ffmpeg_x264_available, parse_annex_b_nal_types,
+};
+use kairo_agent::{
+    GuiInputEvent, RemoteGuiBackend, StreamCodec, SurfaceLifecycleState, X11Backend,
+};
 use std::time::Duration;
 
 #[tokio::test]
@@ -400,6 +405,136 @@ async fn test_latency_measurements() {
         t_rapid_total
     );
     println!("   Damage frames received: {}", frames_received);
+
+    let _ = backend.close_surface(&surface_id).await;
+}
+
+#[tokio::test]
+async fn test_x11_h264_streaming_unicode_touch_and_keyframe_recovery() {
+    if !is_ffmpeg_x264_available() {
+        eprintln!("Skipping X11 H.264 test: ffmpeg libx264 unavailable");
+        return;
+    }
+
+    let backend = X11Backend::with_codec(Some(":153".to_string()), StreamCodec::H264);
+    if let Err(e) = backend.start().await {
+        eprintln!("Skipping X11 H.264 test (Xvfb unavailable: {e:?})");
+        return;
+    }
+
+    let mut frame_rx = backend.subscribe_frames();
+    let mut lifecycle_rx = backend.subscribe_lifecycle();
+
+    let pid = backend
+        .spawn_app(
+            "xterm",
+            "xterm",
+            &["-geometry".to_string(), "80x24".to_string()],
+            "",
+        )
+        .await
+        .expect("Failed to spawn xterm for H.264 test");
+    assert!(pid > 0);
+
+    let notif = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(n) = lifecycle_rx.recv().await {
+                if n.state == SurfaceLifecycleState::Created {
+                    return n;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for H.264 surface creation");
+    let surface_id = notif.surface.surface_id.clone();
+
+    let initial = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(f) = frame_rx.recv().await {
+                if f.surface_id == surface_id && f.codec == "h264" {
+                    return f;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for initial H.264 frame");
+
+    assert_eq!(initial.codec, "h264");
+    assert!(initial.is_keyframe, "initial H.264 frame must be IDR");
+    assert!(
+        contains_idr_keyframe(&initial.data),
+        "NALs: {:?}",
+        parse_annex_b_nal_types(&initial.data)
+    );
+    assert_eq!(initial.width % 2, 0);
+    assert_eq!(initial.height % 2, 0);
+    assert_eq!(initial.fps_hint, 30);
+
+    // Send Unicode text + touch events
+    backend
+        .send_input(
+            &surface_id,
+            GuiInputEvent::TextInput {
+                text: "echo hi\n".to_string(),
+            },
+        )
+        .await
+        .expect("Failed to send TextInput");
+    backend
+        .send_input(
+            &surface_id,
+            GuiInputEvent::Touch {
+                pointer_id: 0,
+                action: "touchstart".to_string(),
+                x: 80,
+                y: 80,
+            },
+        )
+        .await
+        .expect("Failed to send touchstart");
+    backend
+        .send_input(
+            &surface_id,
+            GuiInputEvent::Touch {
+                pointer_id: 0,
+                action: "touchend".to_string(),
+                x: 80,
+                y: 80,
+            },
+        )
+        .await
+        .expect("Failed to send touchend");
+
+    // Request forced keyframe recovery
+    backend
+        .request_keyframe(Some(&surface_id))
+        .await
+        .expect("Failed to request keyframe");
+
+    let recovered = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(f) = frame_rx.recv().await {
+                if f.surface_id == surface_id
+                    && f.codec == "h264"
+                    && f.sequence > initial.sequence
+                    && f.is_keyframe
+                {
+                    return f;
+                }
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for forced IDR recovery frame");
+    assert!(contains_idr_keyframe(&recovered.data));
+
+    // Configure DPI + orientation + geometry
+    backend
+        .configure_surface_display(&surface_id, 0, 0, 720, 640, 192, "portrait")
+        .await
+        .expect("Failed to configure DPI and portrait display");
 
     let _ = backend.close_surface(&surface_id).await;
 }

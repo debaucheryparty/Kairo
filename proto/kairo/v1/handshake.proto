@@ -9,6 +9,7 @@ message HandshakeInit {
   string client_id = 2;
   string auth_token = 3;
   int64 timestamp = 4;
+  repeated string capabilities = 5;
 }
 
 message HandshakeAck {

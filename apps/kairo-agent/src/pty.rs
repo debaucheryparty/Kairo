@@ -5,18 +5,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use kairo_common::KairoId;
+use kairo_core::{build_pty_scope_command, signal_kill_scoped};
 use kairo_protocol::v1::PtySessionInfo;
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tracing::{debug, info};
 
+use crate::auth::ActorPrincipal;
+
 pub const BACKLOG_CAPACITY: usize = 64 * 1024;
+const PTY_TASKS_MAX: u64 = 128;
 
 #[derive(Debug, Error)]
 pub enum PtyError {
     #[error("pty not found: {0}")]
     NotFound(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 
     #[error("pty spawn failed: {0}")]
     SpawnFailed(String),
@@ -64,13 +71,45 @@ impl RingBuffer {
 }
 
 struct PtyInstance {
-    master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    owner: String,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    scope_unit: Option<String>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     output_tx: broadcast::Sender<Vec<u8>>,
     backlog: Arc<Mutex<RingBuffer>>,
     shell: String,
     cols: u16,
     rows: u16,
+}
+
+impl Drop for PtyInstance {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.process_id();
+            // portable-pty creates the Unix session and shell process group.
+            // Job control can put the foreground command in a second group.
+            #[cfg(unix)]
+            if let Some(foreground) = self
+                .master
+                .as_ref()
+                .and_then(|master| master.process_group_leader())
+                .and_then(|group| u32::try_from(group).ok())
+                .filter(|group| Some(*group) != pid)
+            {
+                signal_kill_scoped(Some(foreground), None);
+            }
+            signal_kill_scoped(pid, self.scope_unit.as_deref());
+            thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+        self.master.take();
+        if let Ok(mut writer) = self.writer.lock() {
+            writer.take();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -94,6 +133,7 @@ impl PtyManager {
 
     pub fn create_pty(
         &self,
+        principal: &ActorPrincipal,
         shell: Option<&str>,
         cols: u16,
         rows: u16,
@@ -122,7 +162,11 @@ impl PtyManager {
         };
         let shell_cmd = shell.unwrap_or(&default_shell);
 
-        let mut cmd = CommandBuilder::new(shell_cmd);
+        let (program, scope_args, scope_unit) = build_pty_scope_command(shell_cmd, PTY_TASKS_MAX);
+        let mut cmd = CommandBuilder::new(program);
+        for arg in scope_args {
+            cmd.arg(arg);
+        }
         if let Some(dir) = cwd {
             cmd.cwd(dir);
         } else if let Ok(home) = std::env::var("HOME") {
@@ -133,13 +177,6 @@ impl PtyManager {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        let _child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| PtyError::SpawnFailed(e.to_string()))?;
-
-        drop(pair.slave);
-
         let writer = pair
             .master
             .take_writer()
@@ -148,6 +185,11 @@ impl PtyManager {
             .master
             .try_clone_reader()
             .map_err(|e| PtyError::Io(e.to_string()))?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::SpawnFailed(e.to_string()))?;
+        drop(pair.slave);
 
         let (output_tx, output_rx) = broadcast::channel(512);
         let backlog = Arc::new(Mutex::new(RingBuffer::new(BACKLOG_CAPACITY)));
@@ -166,9 +208,10 @@ impl PtyManager {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = buf[..n].to_vec();
-                        if let Ok(mut bg) = backlog_clone.lock() {
-                            bg.push(&chunk);
-                        }
+                        let mut bg = backlog_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        bg.push(&chunk);
                         let _ = btx.send(chunk);
                     }
                     Err(e) => {
@@ -181,8 +224,11 @@ impl PtyManager {
         });
 
         let instance = PtyInstance {
-            master: pair.master,
-            writer: Arc::new(Mutex::new(writer)),
+            owner: principal.resource_owner().to_string(),
+            master: Some(pair.master),
+            child: Some(child),
+            scope_unit,
+            writer: Arc::new(Mutex::new(Some(writer))),
             output_tx,
             backlog,
             shell: shell_cmd.to_string(),
@@ -196,12 +242,17 @@ impl PtyManager {
             .map_err(|e| PtyError::Io(e.to_string()))?;
         lock.insert(pty_id_str.clone(), instance);
 
-        info!(pty_id = %pty_id_str, "pty session created with 64KB backlog buffer");
+        info!(
+            pty_id = %pty_id_str,
+            owner_token_id = %principal.token_id,
+            "pty session created with 64KB backlog buffer"
+        );
         Ok((pty_id, output_rx))
     }
 
     pub fn attach_pty(
         &self,
+        principal: &ActorPrincipal,
         pty_id: &str,
     ) -> Result<(Vec<u8>, broadcast::Receiver<Vec<u8>>), PtyError> {
         let lock = self
@@ -213,12 +264,19 @@ impl PtyManager {
             .get(pty_id)
             .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?;
 
-        let backlog = match instance.backlog.lock() {
-            Ok(b) => b.get(),
-            Err(p) => p.into_inner().get(),
-        };
+        if !principal.can_access(&instance.owner) {
+            return Err(PtyError::PermissionDenied(format!(
+                "pty '{pty_id}' is owned by another session"
+            )));
+        }
 
-        let rx = instance.output_tx.subscribe();
+        let (backlog, rx) = {
+            let backlog = instance
+                .backlog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (backlog.get(), instance.output_tx.subscribe())
+        };
         info!(
             pty_id,
             backlog_len = backlog.len(),
@@ -227,7 +285,7 @@ impl PtyManager {
         Ok((backlog, rx))
     }
 
-    pub fn list_ptys(&self) -> Result<Vec<PtySessionInfo>, PtyError> {
+    pub fn list_ptys(&self, principal: &ActorPrincipal) -> Result<Vec<PtySessionInfo>, PtyError> {
         let lock = self
             .instances
             .lock()
@@ -235,30 +293,45 @@ impl PtyManager {
 
         let mut list = Vec::new();
         for (id, inst) in lock.iter() {
-            list.push(PtySessionInfo {
-                pty_id: id.clone(),
-                shell: inst.shell.clone(),
-                cols: u32::from(inst.cols),
-                rows: u32::from(inst.rows),
-            });
+            if principal.can_access(&inst.owner) {
+                list.push(PtySessionInfo {
+                    pty_id: id.clone(),
+                    shell: inst.shell.clone(),
+                    cols: u32::from(inst.cols),
+                    rows: u32::from(inst.rows),
+                });
+            }
         }
         Ok(list)
     }
 
-    pub fn write_input(&self, pty_id: &str, data: &[u8]) -> Result<(), PtyError> {
-        let lock = self
-            .instances
-            .lock()
-            .map_err(|e| PtyError::Io(e.to_string()))?;
+    pub fn write_input(
+        &self,
+        principal: &ActorPrincipal,
+        pty_id: &str,
+        data: &[u8],
+    ) -> Result<(), PtyError> {
+        let writer = {
+            let lock = self
+                .instances
+                .lock()
+                .map_err(|e| PtyError::Io(e.to_string()))?;
+            let instance = lock
+                .get(pty_id)
+                .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?;
+            if !principal.can_access(&instance.owner) {
+                return Err(PtyError::PermissionDenied(format!(
+                    "pty '{pty_id}' is owned by another session"
+                )));
+            }
+            Arc::clone(&instance.writer)
+        };
 
-        let instance = lock
-            .get(pty_id)
-            .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?;
+        let mut writer_guard = writer.lock().map_err(|e| PtyError::Io(e.to_string()))?;
 
-        let mut writer = instance
-            .writer
-            .lock()
-            .map_err(|e| PtyError::Io(e.to_string()))?;
+        let writer = writer_guard
+            .as_mut()
+            .ok_or_else(|| PtyError::Io("pty writer closed".to_string()))?;
 
         writer
             .write_all(data)
@@ -268,7 +341,13 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
+    pub fn resize(
+        &self,
+        principal: &ActorPrincipal,
+        pty_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PtyError> {
         let mut lock = self
             .instances
             .lock()
@@ -278,8 +357,18 @@ impl PtyManager {
             .get_mut(pty_id)
             .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?;
 
-        instance
+        if !principal.can_access(&instance.owner) {
+            return Err(PtyError::PermissionDenied(format!(
+                "pty '{pty_id}' is owned by another session"
+            )));
+        }
+
+        let master = instance
             .master
+            .as_ref()
+            .ok_or_else(|| PtyError::ResizeFailed("pty master closed".to_string()))?;
+
+        master
             .resize(PtySize {
                 rows,
                 cols,
@@ -295,18 +384,44 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn close(&self, pty_id: &str) -> Result<(), PtyError> {
-        let mut lock = self
-            .instances
-            .lock()
-            .map_err(|e| PtyError::Io(e.to_string()))?;
+    pub(crate) fn close_session(&self, principal: &ActorPrincipal) {
+        let closed: Vec<_> = {
+            let mut instances = self
+                .instances
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            instances
+                .extract_if(|_, instance| principal.can_access(&instance.owner))
+                .map(|(_, instance)| instance)
+                .collect()
+        };
+        drop(closed);
+    }
 
-        if lock.remove(pty_id).is_some() {
-            info!(pty_id = %pty_id, "pty session closed");
-            Ok(())
-        } else {
-            Err(PtyError::NotFound(pty_id.to_string()))
-        }
+    pub fn close(&self, principal: &ActorPrincipal, pty_id: &str) -> Result<(), PtyError> {
+        let instance = {
+            let mut lock = self
+                .instances
+                .lock()
+                .map_err(|e| PtyError::Io(e.to_string()))?;
+
+            let existing = lock
+                .get(pty_id)
+                .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?;
+
+            if !principal.can_access(&existing.owner) {
+                return Err(PtyError::PermissionDenied(format!(
+                    "pty '{pty_id}' is owned by another session"
+                )));
+            }
+
+            lock.remove(pty_id)
+                .ok_or_else(|| PtyError::NotFound(pty_id.to_string()))?
+        };
+
+        drop(instance);
+        info!(pty_id = %pty_id, "pty session closed");
+        Ok(())
     }
 }
 
@@ -320,16 +435,17 @@ mod tests {
     #[tokio::test]
     async fn test_pty_lifecycle_and_reattach() {
         let manager = PtyManager::new();
+        let owner = ActorPrincipal::new("ktk_owner", false);
         let (pty_id, mut rx) = manager
-            .create_pty(None, 80, 24, None)
+            .create_pty(&owner, None, 80, 24, None)
             .expect("create pty should succeed");
 
         manager
-            .resize(&pty_id.to_string(), 100, 30)
+            .resize(&owner, &pty_id.to_string(), 100, 30)
             .expect("resize should succeed");
 
         manager
-            .write_input(&pty_id.to_string(), b"\n")
+            .write_input(&owner, &pty_id.to_string(), b"\n")
             .expect("write input should succeed");
 
         let out = timeout(Duration::from_secs(3), rx.recv()).await;
@@ -338,7 +454,7 @@ mod tests {
         drop(rx);
 
         let (backlog, mut reattach_rx) = manager
-            .attach_pty(&pty_id.to_string())
+            .attach_pty(&owner, &pty_id.to_string())
             .expect("attach should succeed");
         assert!(
             !backlog.is_empty(),
@@ -346,14 +462,58 @@ mod tests {
         );
 
         manager
-            .write_input(&pty_id.to_string(), b"\n")
+            .write_input(&owner, &pty_id.to_string(), b"\n")
             .expect("write input after reattach");
 
         let out2 = timeout(Duration::from_secs(3), reattach_rx.recv()).await;
         assert!(out2.is_ok(), "should receive output after reattach");
 
         manager
-            .close(&pty_id.to_string())
+            .close(&owner, &pty_id.to_string())
             .expect("close should succeed");
+    }
+
+    #[tokio::test]
+    async fn test_pty_ownership_acl_blocks_cross_token_access() {
+        let manager = PtyManager::new();
+        let alice = ActorPrincipal::new("ktk_alice", false);
+        let bob = ActorPrincipal::new("ktk_bob", false);
+        let admin = ActorPrincipal::new("bootstrap", true);
+
+        let (pty_id, _rx) = manager
+            .create_pty(&alice, None, 80, 24, None)
+            .expect("alice create pty");
+        let id = pty_id.to_string();
+
+        // Bob cannot see, attach, write, resize, or close Alice's PTY.
+        assert!(manager.list_ptys(&bob).unwrap().is_empty());
+        assert_eq!(manager.list_ptys(&alice).unwrap().len(), 1);
+        assert!(manager.list_ptys(&admin).unwrap().is_empty());
+        let alice_other_session = ActorPrincipal::new("ktk_alice", false);
+        assert!(matches!(
+            manager.attach_pty(&alice_other_session, &id),
+            Err(PtyError::PermissionDenied(_))
+        ));
+
+        assert!(matches!(
+            manager.attach_pty(&bob, &id),
+            Err(PtyError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            manager.write_input(&bob, &id, b"id\n"),
+            Err(PtyError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            manager.resize(&bob, &id, 90, 25),
+            Err(PtyError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            manager.close(&bob, &id),
+            Err(PtyError::PermissionDenied(_))
+        ));
+
+        // PTY must still exist and work for Alice after Bob's unauthorized close attempt.
+        assert_eq!(manager.list_ptys(&alice).unwrap().len(), 1);
+        manager.close(&alice, &id).expect("alice close pty");
     }
 }

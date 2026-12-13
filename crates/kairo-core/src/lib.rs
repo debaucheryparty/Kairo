@@ -8,6 +8,7 @@ pub mod fs;
 pub mod package;
 pub mod process;
 pub mod runtime;
+pub mod scope;
 pub mod service;
 pub mod state;
 pub mod system;
@@ -25,14 +26,19 @@ pub use dots::{
 };
 pub use env::EnvironmentApi;
 pub use error::CoreError;
-pub use fs::{FileMetadata, FilesystemApi};
+pub use fs::{EntryKind, FileMetadata, FilesystemApi, FsScope, ScopedFileEntry};
 pub use package::{ArtifactKind, PackageApi, PackageManifest};
 pub use process::ProcessApi;
 pub use runtime::{
     ManagedServiceSpec, RestartPolicy, ServiceState, ServiceStatus, ServiceSupervisor,
 };
+pub use scope::{
+    ScopeCategory, apply_unix_process_fallback, build_pty_scope_command,
+    build_scoped_tokio_command, cleanup_scoped_descendants, signal_kill_scoped,
+    signal_terminate_scoped, systemd_user_scope_available,
+};
 pub use service::ServiceApi;
-pub use state::{StateDocument, load_state, store_state};
+pub use state::{StateDocument, load_state, sha256_hex, store_state};
 pub use system::{SystemApi, SystemBoundaries, SystemResources};
 pub use target::ExecutionTarget;
 pub use userspace::{ManagedUserspace, UserspaceState};

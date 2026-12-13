@@ -50,6 +50,7 @@ fn make_core(data_dir: &Path) -> KairoCore {
         isolation: None,
         support_tier: PlatformSupportTier::Tier1 as i32,
         native_adapter_available: true,
+        ..Default::default()
     };
     let adapter = select_adapter(&profile, runner);
     let bridge = Arc::new(PlatformBridge::new(adapter));

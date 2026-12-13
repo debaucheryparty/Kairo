@@ -11,6 +11,7 @@ message LinuxApp {
   string exec = 6;
   repeated string categories = 7;
   bool is_terminal = 8;
+  bytes icon_png = 9;
 }
 
 message ListAppsRequest {}
@@ -51,6 +52,8 @@ message SurfaceInputEvent {
   string key = 6;
   int32 delta_x = 7;
   int32 delta_y = 8;
+  string text = 9;
+  uint32 pointer_id = 10;
 }
 
 message SurfaceFrame {
@@ -64,6 +67,12 @@ message SurfaceFrame {
   int32 y = 8;
   uint64 timestamp_us = 9;
   bool is_full_frame = 10;
+  bool is_keyframe = 11;
+  uint32 fps_hint = 12;
+}
+
+message RequestKeyframeRequest {
+  string surface_id = 1;
 }
 
 message CloseSurfaceRequest {
@@ -80,6 +89,8 @@ message ConfigureSurfaceRequest {
   int32 y = 3;
   uint32 width = 4;
   uint32 height = 5;
+  uint32 scale_dpi = 6;
+  string orientation = 7;
 }
 
 message ConfigureSurfaceResponse {

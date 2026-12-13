@@ -53,6 +53,7 @@ fn make_ubuntu_profile(elevated: bool, has_sudo: bool) -> SystemProfile {
         isolation: None,
         support_tier: PlatformSupportTier::Tier1 as i32,
         native_adapter_available: true,
+        ..Default::default()
     }
 }
 

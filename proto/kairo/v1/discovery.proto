@@ -109,5 +109,9 @@ message SystemProfile {
   IsolationCapabilities isolation = 24;
   PlatformSupportTier support_tier = 25;
   bool native_adapter_available = 26;
-}
 
+  repeated string display_backends = 27;
+  repeated string video_encoders = 28;
+  repeated string audio_backends = 29;
+  bool dbus_session_available = 30;
+}

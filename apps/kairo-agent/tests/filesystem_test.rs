@@ -76,6 +76,7 @@ async fn test_filesystem_e2e_over_websocket() {
         path: "hello.txt".to_string(),
         content: b"remote linux filesystem test".to_vec(),
         expected_revision: String::new(),
+        ..Default::default()
     };
     let mut write_payload = Vec::new();
     write_req.encode(&mut write_payload).expect("encode write");
@@ -108,6 +109,7 @@ async fn test_filesystem_e2e_over_websocket() {
 
     let list_req = ListDirectoryRequest {
         path: String::new(),
+        ..Default::default()
     };
     let mut list_payload = Vec::new();
     list_req.encode(&mut list_payload).expect("encode list");
@@ -148,6 +150,7 @@ async fn test_filesystem_e2e_over_websocket() {
         path: "hello.txt".to_string(),
         offset: 0,
         length: 0,
+        ..Default::default()
     };
     let mut read_payload = Vec::new();
     read_req.encode(&mut read_payload).expect("encode read");
@@ -236,6 +239,7 @@ async fn test_filesystem_watch_e2e_over_websocket() {
     let watch_req = WatchRequest {
         path: String::new(),
         recursive: false,
+        ..Default::default()
     };
     let mut watch_payload = Vec::new();
     watch_req.encode(&mut watch_payload).expect("encode watch");
@@ -269,6 +273,7 @@ async fn test_filesystem_watch_e2e_over_websocket() {
         path: "watched_file.txt".to_string(),
         content: b"live sync event test".to_vec(),
         expected_revision: String::new(),
+        ..Default::default()
     };
     let mut write_payload = Vec::new();
     write_req.encode(&mut write_payload).expect("encode write");

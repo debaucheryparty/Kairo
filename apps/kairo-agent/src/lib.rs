@@ -6,8 +6,9 @@
 )]
 
 pub mod app_manager;
+pub mod auth;
 pub mod config;
-pub mod fs;
+mod fs_watch;
 pub mod gpu;
 pub mod gui;
 pub mod logging;
@@ -21,11 +22,15 @@ pub mod session;
 pub mod system;
 
 pub use app_manager::{AppError, AppManager};
-pub use config::AgentConfig;
-pub use fs::{FilesystemHandler, FsError};
+pub use auth::{ActorPrincipal, TokenManager};
+pub use config::{AgentConfig, GuiBackendPreference};
 pub use gpu::{GpuError, GpuManager};
+pub use gui::wayland::WaylandBackend;
 pub use gui::x11::X11Backend;
-pub use gui::{GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, SurfaceLifecycleState};
+pub use gui::{
+    GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, StreamCodec, SurfaceDamageFrame,
+    SurfaceLifecycleState, select_gui_backend,
+};
 pub use media::{MediaError, MediaManager};
 pub use metrics::MetricsCollector;
 pub use notification::NotificationManager;

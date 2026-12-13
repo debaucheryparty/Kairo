@@ -1,0 +1,255 @@
+name: Android APK & Unit Tests CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - 'apps/kairo-android/**'
+      - 'scripts/fetch-lawnchair.sh'
+      - 'scripts/apply-kairo-os-overlay.sh'
+      - '.github/workflows/android-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/kairo-client-ffi/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'crates/kairo-common/**'
+      - 'proto/**'
+      - 'apps/kairo-android/**'
+      - 'scripts/fetch-lawnchair.sh'
+      - 'scripts/apply-kairo-os-overlay.sh'
+      - '.github/workflows/android-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android-build:
+    name: Build Rust FFI + Kairo Core Tests + Kairo OS Release APK
+    runs-on: ubuntu-latest
+    # Coalesce push and pull_request runs for the same repository and head branch.
+    concurrency:
+      group: ${{ github.workflow }}-branch-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              sudo apt-get update --fix-missing && \
+                sudo apt-get install -y --no-install-recommends protobuf-compiler && break
+              sleep 5
+            done
+          fi
+          protoc --version
+
+      - name: Configure preinstalled Android NDK
+        run: |
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
+          if [ ! -d "${NDK_PATH}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_VERSION="27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          fi
+          echo "Using Android NDK at ${NDK_PATH}"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Setup JDK 17 for Kairo Core & App
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Android JNI native libraries into kairo-core (arm64-v8a + armeabi-v7a + x86_64)
+        run: |
+          mkdir -p apps/kairo-android/kairo-core/src/main/jniLibs
+          cargo ndk \
+            --platform 26 \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o apps/kairo-android/kairo-core/src/main/jniLibs \
+            build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
+          ls -lh apps/kairo-android/kairo-core/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so
+          ls -lh apps/kairo-android/kairo-core/src/main/jniLibs/armeabi-v7a/libkairo_client_ffi.so
+          ls -lh apps/kairo-android/kairo-core/src/main/jniLibs/x86_64/libkairo_client_ffi.so
+
+      - name: Generate Kotlin UniFFI bindings into kairo-core
+        run: |
+          cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library apps/kairo-android/kairo-core/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so \
+            --language kotlin --out-dir apps/kairo-android/kairo-core/src/main/java --no-format
+          test -f apps/kairo-android/kairo-core/src/main/java/uniffi/kairo_client_ffi/kairo_client_ffi.kt
+
+      - name: Run Kairo Core & Legacy App unit tests + debug APK
+        working-directory: apps/kairo-android
+        run: |
+          for attempt in 1 2 3; do
+            workers=2
+            if [ "$attempt" -gt 1 ]; then workers=1; fi
+            if gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug --no-parallel --max-workers="$workers"; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
+              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              sleep "$((attempt * 30))"
+            fi
+          done
+
+      - name: Cache upstream Lawnchair checkout
+        uses: actions/cache@v4
+        with:
+          path: third_party/lawnchair
+          key: lawnchair-${{ hashFiles('scripts/fetch-lawnchair.sh') }}
+
+      - name: Fetch pinned upstream Lawnchair and apply Kairo OS overlay
+        run: |
+          ./scripts/fetch-lawnchair.sh
+          ./scripts/apply-kairo-os-overlay.sh
+
+      - name: Configure Lawnchair release signing keystore
+        env:
+          KAIRO_KEYSTORE_BASE64: ${{ secrets.KAIRO_KEYSTORE_BASE64 }}
+          KAIRO_KEYSTORE_PASSWORD: ${{ secrets.KAIRO_KEYSTORE_PASSWORD }}
+          KAIRO_KEY_ALIAS: ${{ secrets.KAIRO_KEY_ALIAS }}
+          KAIRO_KEY_PASSWORD: ${{ secrets.KAIRO_KEY_PASSWORD }}
+        run: |
+          if [ -n "${KAIRO_KEYSTORE_BASE64}" ]; then
+            echo "Using repository release signing secrets for Kairo OS."
+            printf '%s' "${KAIRO_KEYSTORE_BASE64}" | base64 -d > third_party/lawnchair/release-keystore.jks
+            printf 'storeFile=release-keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "${KAIRO_KEYSTORE_PASSWORD}" \
+              "${KAIRO_KEY_ALIAS}" \
+              "${KAIRO_KEY_PASSWORD}" > third_party/lawnchair/keystore.properties
+          else
+            echo "Using public community release signing keystore for Kairo OS."
+            test -f apps/kairo-android/signing/kairo-community-release.jks
+            printf 'storeFile=../../apps/kairo-android/signing/kairo-community-release.jks\nstorePassword=kairo-community-release\nkeyAlias=kairo-community\nkeyPassword=kairo-community-release\n' \
+              > third_party/lawnchair/keystore.properties
+          fi
+
+      - name: Setup JDK 21 for Kairo OS (Lawnchair AGP 9)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '21'
+
+      - name: Build Kairo OS Release APK
+        working-directory: third_party/lawnchair
+        run: |
+          for attempt in 1 2 3; do
+            workers=2
+            if [ "$attempt" -gt 1 ]; then workers=1; fi
+            if ./gradlew --no-daemon assembleLawnWithQuickstepGithubRelease --stacktrace --no-parallel --max-workers="$workers"; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
+              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              sleep "$((attempt * 30))"
+            fi
+          done
+
+      - name: Verify Kairo OS Release APK contents and signature
+        run: |
+          APK_PATH="$(find third_party/lawnchair/build/outputs/apk -path '*/release/*.apk' -type f | head -n 1)"
+          test -n "${APK_PATH}" && test -f "${APK_PATH}"
+          echo "Built Kairo OS Release APK: ${APK_PATH}"
+          ls -lh "${APK_PATH}"
+
+          APK_CONTENTS="$(unzip -l "${APK_PATH}")"
+          echo "${APK_CONTENTS}" | grep -E 'libkairo_client_ffi\.so|libjnidispatch\.so'
+          echo "${APK_CONTENTS}" | grep -q 'lib/arm64-v8a/libkairo_client_ffi\.so'
+          echo "${APK_CONTENTS}" | grep -q 'lib/armeabi-v7a/libkairo_client_ffi\.so'
+          echo "${APK_CONTENTS}" | grep -q 'lib/x86_64/libkairo_client_ffi\.so'
+          if echo "${APK_CONTENTS}" | grep -E 'lib/(mips|mips64|armeabi|x86)/'; then
+            echo "Unexpected unsupported ABI libraries found in Release APK!" >&2
+            exit 1
+          fi
+
+          AAPT2="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
+          "${AAPT2}" dump permissions "${APK_PATH}"
+          PERMISSIONS_DUMP="$("${AAPT2}" dump permissions "${APK_PATH}")"
+          MANIFEST_TREE="$("${AAPT2}" dump xmltree "${APK_PATH}" --file AndroidManifest.xml)"
+          grep -E 'dev\.kairo\.os|LawnchairLauncher|KairoGatewayActivity|KairoSurfaceActivity|KairoLaunchTrampolineActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'dev\.kairo\.os' <<< "${MANIFEST_TREE}"
+          grep -q 'LawnchairLauncher' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoGatewayActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoSurfaceActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoTerminalActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoFilesActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoRecentsActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoSystemActivity' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoDocumentsProvider' <<< "${MANIFEST_TREE}"
+          grep -q 'KairoLaunchTrampolineActivity' <<< "${MANIFEST_TREE}"
+          if grep -Eq 'android:debuggable.*(=true|0xffffffff)' <<< "${MANIFEST_TREE}"; then
+            echo "Release APK must not be debuggable!" >&2
+            exit 1
+          fi
+          FORBIDDEN_PERMS='MANAGE_EXTERNAL_STORAGE|CALL_PHONE|BIND_ACCESSIBILITY_SERVICE|BIND_NOTIFICATION_LISTENER_SERVICE|BIND_DEVICE_ADMIN|READ_SMS|RECEIVE_SMS|SEND_SMS|READ_CONTACTS|READ_HISTORY_BOOKMARKS|WRITE_HISTORY_BOOKMARKS|MANAGE_ACCESSIBILITY|MONITOR_INPUT|READ_FRAME_BUFFER|WRITE_SECURE_SETTINGS|REQUEST_INSTALL_PACKAGES|SYSTEM_ALERT_WINDOW|SYSTEM_APPLICATION_OVERLAY|READ_MEDIA_|PACKAGE_USAGE_STATS|CAPTURE_BLACKOUT_CONTENT|ROTATE_SURFACE_FLINGER|WAKEUP_SURFACE_FLINGER'
+          if MATCHES="$(grep -E "${FORBIDDEN_PERMS}" <<< "${PERMISSIONS_DUMP}" || grep -E "${FORBIDDEN_PERMS}" <<< "${MANIFEST_TREE}")"; then
+            echo "Forbidden or Play Protect fraud-trigger permission found in Release APK manifest:" >&2
+            echo "${MATCHES}" >&2
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -x "${APKSIGNER}"
+          VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
+          echo "${VERIFY_OUT}"
+          echo "${VERIFY_OUT}" | grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true'
+          echo "${VERIFY_OUT}" | grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true'
+
+      - name: Upload Kairo OS Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-os-release-apk
+          path: third_party/lawnchair/build/outputs/apk/**/release/KairoOS*.apk
+          if-no-files-found: error
+
+      - name: Upload Legacy Kairo Mobile Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-mobile-debug-apk
+          path: apps/kairo-android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

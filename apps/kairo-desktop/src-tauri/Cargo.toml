@@ -8,8 +8,16 @@ repository = "https://github.com/debaucheryparty/Kairo"
 edition = "2021"
 rust-version = "1.77"
 
-[lints]
-workspace = true
+# Standalone empty workspace table so this frozen crate stays buildable
+# independently without blocking root `cargo check/test --workspace`.
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
 
 [lib]
 name = "app_lib"

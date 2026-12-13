@@ -8,6 +8,8 @@ mod privileges;
 mod process_util;
 
 use kairo_protocol::v1::{GpuInfo, IsolationCapabilities, PackageManager, SystemProfile};
+use std::process::Command;
+use std::time::Duration;
 use tracing::debug;
 
 pub use isolation::IsolationReport;
@@ -33,6 +35,12 @@ pub fn discover() -> SystemProfile {
     let username = privileges::current_username();
     let hostname = os_info::hostname();
     let iso = isolation::detect();
+    let display_backends = detect_display_backends();
+    let video_encoders = detect_video_encoders();
+    let audio_backends = detect_audio_backends();
+    let dbus_session_available = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
 
     debug!(
         os_id = %os.id,
@@ -41,6 +49,7 @@ pub fn discover() -> SystemProfile {
         init = ?init_system,
         display = ?display_server,
         support_tier = ?os.support_tier,
+        native_adapter_available = os.native_adapter_available,
         "discovery complete"
     );
 
@@ -96,5 +105,96 @@ pub fn discover() -> SystemProfile {
         }),
         support_tier: os.support_tier as i32,
         native_adapter_available: os.native_adapter_available,
+        display_backends,
+        video_encoders,
+        audio_backends,
+        dbus_session_available,
+    }
+}
+
+fn command_exists(bin: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("which");
+        cmd.arg(bin);
+        process_util::run_with_timeout(cmd, Duration::from_millis(500))
+            .is_some_and(|o| o.status.success())
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("where");
+        cmd.arg(bin);
+        process_util::run_with_timeout(cmd, Duration::from_millis(500))
+            .is_some_and(|o| o.status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bin;
+        false
+    }
+}
+
+fn detect_display_backends() -> Vec<String> {
+    let mut out = Vec::new();
+    if command_exists("Xvfb") {
+        out.push("x11-xvfb".to_string());
+    }
+    if command_exists("sway") {
+        out.push("wayland-sway".to_string());
+    }
+    if command_exists("cage") {
+        out.push("wayland-cage".to_string());
+    }
+    out
+}
+
+fn detect_video_encoders() -> Vec<String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-encoders"]);
+    let Some(output) = process_util::run_with_timeout(cmd, Duration::from_millis(1000)) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for enc in [
+        "h264_nvenc",
+        "h264_vaapi",
+        "h264_qsv",
+        "libx264",
+        "libopenh264",
+        "libvpx",
+    ] {
+        if text.contains(enc) {
+            out.push(enc.to_string());
+        }
+    }
+    out
+}
+
+fn detect_audio_backends() -> Vec<String> {
+    let mut out = Vec::new();
+    if command_exists("pipewire") {
+        out.push("pipewire".to_string());
+    }
+    if command_exists("pactl") {
+        out.push("pulseaudio".to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn system_profile_preserves_detected_native_adapter_availability() {
+        let detected = super::os_info::detect();
+        let profile = super::discover();
+        assert_eq!(profile.os_family, detected.family as i32);
+        assert_eq!(
+            profile.native_adapter_available,
+            detected.native_adapter_available
+        );
     }
 }

@@ -13,15 +13,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::error::CoreError;
+use crate::scope::{
+    DEFAULT_TERM_GRACE, ResourceBounds, ScopeCategory, build_launch_spec, signal_kill_scoped,
+    signal_terminate_scoped, teardown_scoped,
+};
 use crate::state::{load_state, store_state};
 use crate::userspace::ManagedUserspace;
 
 const SERVICES_KIND: &str = "kairo-managed-services";
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const SERVICE_TASKS_MAX: u64 = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +74,7 @@ pub enum ServiceState {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub name: String,
     pub description: String,
@@ -83,6 +87,8 @@ pub struct ServiceStatus {
 struct RuntimeState {
     state: ServiceState,
     pid: Option<u32>,
+    /// Transient systemd scope unit or container name owned by this run.
+    scope_unit: Option<String>,
     restarts: u32,
 }
 
@@ -102,6 +108,7 @@ impl ServiceEntry {
             runtime: std::sync::Mutex::new(RuntimeState {
                 state: ServiceState::Stopped,
                 pid: None,
+                scope_unit: None,
                 restarts: 0,
             }),
             stop_tx,
@@ -125,9 +132,48 @@ impl ServiceEntry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         runtime.state = state;
         runtime.pid = pid;
+        runtime.scope_unit = None;
         if let Some(count) = restarts_or_current(&runtime.restarts, restarts) {
             runtime.restarts = count;
         }
+    }
+
+    /// Records a live run together with the scope unit (or container name)
+    /// that must be torn down when the run ends.
+    fn set_running(&self, pid: Option<u32>, scope_unit: Option<String>, restarts: Option<u32>) {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.state = ServiceState::Running;
+        runtime.pid = pid;
+        runtime.scope_unit = scope_unit;
+        if let Some(count) = restarts_or_current(&runtime.restarts, restarts) {
+            runtime.restarts = count;
+        }
+    }
+
+    /// Teardown target of the current run, if the service is still running.
+    fn teardown_target(&self) -> (Option<u32>, Option<String>) {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runtime.state != ServiceState::Running {
+            return (None, None);
+        }
+        (runtime.pid, runtime.scope_unit.clone())
+    }
+
+    /// Forgets the teardown target once it has been torn down, so a stale PID
+    /// or unit is never signalled a second time.
+    fn clear_teardown_target(&self) {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runtime.pid = None;
+        runtime.scope_unit = None;
     }
 }
 
@@ -139,6 +185,7 @@ pub struct ServiceSupervisor {
     space: Arc<ManagedUserspace>,
     services: Arc<std::sync::Mutex<HashMap<String, Arc<ServiceEntry>>>>,
     restart_backoff: Duration,
+    resource_bounds: ResourceBounds,
 }
 
 impl ServiceSupervisor {
@@ -148,7 +195,23 @@ impl ServiceSupervisor {
             space,
             services: Arc::new(std::sync::Mutex::new(HashMap::new())),
             restart_backoff,
+            resource_bounds: ResourceBounds::tasks_only(SERVICE_TASKS_MAX),
         }
+    }
+
+    /// Sets the resource ceilings applied to every spawned service on Tier 0
+    /// (`MemoryMax`/`CPUQuota`/`TasksMax`) or Tier 1 (`--memory`/`--cpus`/
+    /// `--pids-limit`).
+    #[must_use]
+    pub fn with_resource_bounds(mut self, bounds: ResourceBounds) -> Self {
+        self.resource_bounds = bounds;
+        self
+    }
+
+    /// The resource ceilings currently applied to spawned services.
+    #[must_use]
+    pub fn resource_bounds(&self) -> ResourceBounds {
+        self.resource_bounds
     }
 
     fn services_file(&self) -> PathBuf {
@@ -283,8 +346,9 @@ impl ServiceSupervisor {
         let task_entry = Arc::clone(&entry);
         let logs_dir = self.space.logs_dir();
         let backoff = self.restart_backoff;
+        let bounds = self.resource_bounds;
         let handle = tokio::spawn(async move {
-            supervise(task_entry, logs_dir, backoff).await;
+            supervise(task_entry, logs_dir, backoff, bounds).await;
         });
         *entry.task.lock().await = Some(handle);
         Ok(())
@@ -292,7 +356,8 @@ impl ServiceSupervisor {
 
     /// Stops a running service: SIGTERM with a grace period on Unix (then
     /// SIGKILL), immediate termination on Windows. Waits for the supervision
-    /// task to record the final state.
+    /// task to record the final state and verifies the scope / process group
+    /// is gone before returning so `stop` leaks no orphans.
     pub async fn stop_service(&self, name: &str) -> Result<(), CoreError> {
         let entry = self.entry(name)?;
 
@@ -305,8 +370,22 @@ impl ServiceSupervisor {
             .map_err(|_| CoreError::InvalidArgument("service supervisor is gone".to_string()))?;
 
         let task = entry.task.lock().await.take();
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(STOP_GRACE * 2, handle).await;
+        if let Some(handle) = task
+            && tokio::time::timeout(STOP_GRACE * 2, handle).await.is_err()
+        {
+            // The supervision task outlived the escalation window; tear the
+            // recorded scope/group down directly instead of leaving it behind.
+            let (pid, scope_unit) = entry.teardown_target();
+            if pid.is_some() || scope_unit.is_some() {
+                let report = teardown_in_background(pid, scope_unit).await;
+                tracing::warn!(
+                    service = %name,
+                    group_cleared = report.group_cleared,
+                    survivors = ?report.survivors,
+                    "supervision task timed out; forced scope teardown"
+                );
+            }
+            entry.set_runtime(ServiceState::Stopped, None, None);
         }
         Ok(())
     }
@@ -405,7 +484,12 @@ impl ServiceSupervisor {
     }
 }
 
-async fn supervise(entry: Arc<ServiceEntry>, logs_dir: PathBuf, backoff: Duration) {
+async fn supervise(
+    entry: Arc<ServiceEntry>,
+    logs_dir: PathBuf,
+    backoff: Duration,
+    bounds: ResourceBounds,
+) {
     let mut stop_rx = entry.stop_rx.clone();
     let mut restarts: u32 = 0;
 
@@ -415,8 +499,8 @@ async fn supervise(entry: Arc<ServiceEntry>, logs_dir: PathBuf, backoff: Duratio
             return;
         }
 
-        let mut child = match spawn_service(&entry.spec).await {
-            Ok(child) => child,
+        let (mut child, scope_unit) = match spawn_service(&entry.spec, bounds).await {
+            Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(
                     service = %entry.spec.name,
@@ -428,12 +512,23 @@ async fn supervise(entry: Arc<ServiceEntry>, logs_dir: PathBuf, backoff: Duratio
             }
         };
         let pid = child.id();
-        entry.set_runtime(ServiceState::Running, pid, Some(restarts));
+        entry.set_running(pid, scope_unit.clone(), Some(restarts));
 
         let log_path = logs_dir.join(format!("{}.log", entry.spec.name));
         spawn_log_forwarders(&mut child, &log_path);
 
-        let status = wait_supervised(&mut child, &mut stop_rx, pid).await;
+        let status = wait_supervised(&mut child, &mut stop_rx, pid, scope_unit.as_deref()).await;
+        if let Some(pid) = pid {
+            let report = teardown_in_background(Some(pid), scope_unit.clone()).await;
+            if !report.group_cleared {
+                tracing::warn!(
+                    service = %entry.spec.name,
+                    survivors = ?report.survivors,
+                    "scoped process group still has members after teardown"
+                );
+            }
+        }
+        entry.clear_teardown_target();
         let success = status.as_ref().is_ok_and(|s| s.success());
 
         if *stop_rx.borrow_and_update() {
@@ -485,13 +580,12 @@ async fn wait_supervised(
     child: &mut tokio::process::Child,
     stop_rx: &mut watch::Receiver<bool>,
     pid: Option<u32>,
+    scope_unit: Option<&str>,
 ) -> Result<std::process::ExitStatus, std::io::Error> {
     let mut escalated = false;
     loop {
         if *stop_rx.borrow_and_update() && !escalated {
-            if let Some(pid) = pid {
-                signal_terminate(pid);
-            }
+            signal_terminate_scoped(pid, scope_unit);
             escalated = true;
         }
 
@@ -499,8 +593,7 @@ async fn wait_supervised(
             match tokio::time::timeout(STOP_GRACE, child.wait()).await {
                 Ok(status) => return status,
                 Err(_) => {
-                    // A failed kill means the child already exited on its
-                    // own; the wait below still yields the real status.
+                    signal_kill_scoped(pid, scope_unit);
                     let _ = child.start_kill();
                     return child.wait().await;
                 }
@@ -514,9 +607,18 @@ async fn wait_supervised(
     }
 }
 
-async fn spawn_service(spec: &ManagedServiceSpec) -> Result<tokio::process::Child, CoreError> {
-    let mut command = Command::new(&spec.command);
-    command.args(&spec.args);
+async fn spawn_service(
+    spec: &ManagedServiceSpec,
+    bounds: ResourceBounds,
+) -> Result<(tokio::process::Child, Option<String>), CoreError> {
+    let launch = build_launch_spec(
+        ScopeCategory::Service,
+        &spec.name,
+        &spec.command,
+        &spec.args,
+        bounds,
+    );
+    let mut command = launch.to_tokio_command();
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
@@ -526,7 +628,28 @@ async fn spawn_service(spec: &ManagedServiceSpec) -> Result<tokio::process::Chil
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    command.spawn().map_err(CoreError::Io)
+    let child = command.spawn().map_err(CoreError::Io)?;
+    Ok((child, launch.scope_unit))
+}
+
+/// Runs the blocking teardown off the async runtime threads and reports the
+/// result so callers can log survivors instead of leaking them silently.
+async fn teardown_in_background(
+    pid: Option<u32>,
+    scope_unit: Option<String>,
+) -> crate::scope::TeardownReport {
+    let unit = scope_unit;
+    match tokio::task::spawn_blocking(move || {
+        teardown_scoped(pid, unit.as_deref(), DEFAULT_TERM_GRACE)
+    })
+    .await
+    {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::warn!(error = %e, "scope teardown task failed");
+            crate::scope::TeardownReport::default()
+        }
+    }
 }
 
 /// Appends stdout and stderr to the service log file for this run.
@@ -600,23 +723,5 @@ fn drain(stream: Option<impl tokio::io::AsyncRead + Send + Unpin + 'static>) {
                 }
             }
         });
-    }
-}
-
-fn signal_terminate(pid: u32) {
-    #[cfg(unix)]
-    {
-        // SIGTERM lets managed services shut down cleanly; wait_supervised
-        // escalates to SIGKILL after the grace period.
-        //
-        // Safety: libc::kill only sends a signal to the given pid; it cannot
-        // cause memory unsafety. A stale pid fails with ESRCH, which is
-        // ignored — the supervision task still observes the child exiting.
-        #[allow(unsafe_code)]
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
     }
 }

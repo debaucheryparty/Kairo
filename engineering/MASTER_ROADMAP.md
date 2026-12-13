@@ -1,80 +1,54 @@
 # Kairo Master Roadmap
 
-Kairo OS is a complete desktop operating environment that runs on an existing Linux machine and
-is accessed from a browser: compositor-driven window management, workspaces, real applications,
-terminal, filesystem, notifications, audio, clipboard, settings, and persistent sessions
-(ADR-0012). The remote side is the existing Kairo agent extended with desktop-session
-orchestration and streaming (design: [KAIRO_OS.md](KAIRO_OS.md)); the host is never re-imaged
-and is used through controlled adapters.
+**Product Vision:** Kairo is a mobile-first, Pixel-inspired universal graphical computing environment that operates real remote operating systems (Linux first, cross-platform architecture) without replacing or re-imaging the host OS.
 
-This roadmap covers the complete production scope. Statuses live in
-[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md); test evidence in
-[TEST_MATRIX.md](TEST_MATRIX.md). M0–M9 are complete and preserved; their contracts
-(state store, package receipts, supervisor, audit, logging) are foundations, not legacy.
+**Client Foundation:** Kotlin + Jetpack Compose + Material 3 (with selective Lawnchair / AOSP Launcher3 UX patterns) backed by preserved Rust core/protocol/transport/adapter crates (`crates/*`, `apps/kairo-agent`, `apps/kairo-cli`).
 
-## Subsystems and phases
+> **Superseded Roadmap Notice:** The previous browser-first (`apps/kairo-web`) and desktop-first (`apps/kairo-desktop` / `sway` + `wayvnc` + `noVNC`) roadmap (`M13–M20` and desktop-scoped `M10` items from 2026-11-20) is **SUPERSEDED** by **ADR-0016**. Completed platform foundations **`M0–M9` are preserved** intact. Existing web and desktop clients are **frozen without deletion**.
 
-| Phase | Subsystem | Depends on | Scope |
-|---|---|---|---|
-| M0 | Engineering docs | — | This directory; kept synchronized with the code |
-| M1 | Baseline integrity | M0 | Workspace check/test/fmt/clippy clean; pre-existing uncommitted work verified and committed |
-| M2 | Core hardening | M1 | Filesystem boundary enforcement (traversal rejection, symlink/canonicalization), atomic writes, audit persistence |
-| M3 | Managed userspace | M2 | Persistent managed root layout (config, packages, services, state, logs, cache, tmp), init/migration-safe, ownership boundaries |
-| M4 | Declarative configuration | M3 | Versioned schema, desired/actual state, drift detection, idempotent apply, dependency ordering, transaction + rollback, backups |
-| M5 | Kairo Dots | M4 | Declarative profiles, managed dotfiles with templates, backup/restore, conflict + drift detection, import/export |
-| M6 | Managed packages | M3 | Real artifact acquisition, checksums, receipts, dependency graph, rollback |
-| M7 | Service runtime | M3 | Process supervision, restart policies, env injection, log capture, graceful shutdown, crash detection |
-| M8 | Observability | M2 | Structured logs, correlation IDs, log rotation/retention, error classification |
-| M9 | CLI | M3–M8 | Headless-first operator CLI over userspace, config, dots, packages, runtime |
-| M10 | Agent install/lifecycle | M9 | install.sh executed and verified on a clean host, upgrade/uninstall with data preservation, release artifact produced by CI |
-| M11 | Agent/transport hardening | M2 | Token expiry/revocation (SEC-07), socket-level message caps + output bounds (SEC-08), protocol version negotiation |
-| M12 | Cross-platform verification | M1 | Windows + Linux gates; macOS documented as unimplemented |
-| M13 | Host capability report + provisioning planner | M3, M9 | Extend `kairo-discovery` with display/audio/isolation/access probes and a per-host verdict; produce a dry-run provisioning plan (exact commands, root needs) gated by explicit approval (SEC-11); per-trait support tiers (ADR-0015) |
-| M14 | Desktop session orchestration | M13 | Supervisor teardown via process groups/cgroups; session registry persisted through the state store; sway-headless + wayvnc + mako + portals session launch per KAIRO_OS §6.1; reattach; per-session app catalog; client-driven resolution via sway IPC |
-| M15 | Desktop streaming v1 | M14 | Agent RFB⇄WS bridge under agent auth; noVNC embedded in the React client; text clipboard sync (wlr-data-control + keeper); chunked file-transfer channel; `desktop.v1` capability + new protocol messages (cursor shape, multi-monitor geometry, session resume) |
-| M16 | Session audio | M15 | Per-session PipeWire sink → Opus → WebRTC track (WS+AudioWorklet fallback); latency and drift acceptance tested |
-| M17 | Isolation tiers | M14 | T0/T1/T2 per ADR-0014 behind the capability report; container image per session; per-session IPC/audio rule enforced; T0 labeled shared-privilege |
-| M18 | Video v2 encode pipeline | M15 | Agent-side screencopy → x264/openh264 (licensing rule §12) → WebCodecs decode; FPS caps, bitrate adaptation, keyframe-on-attach; ZRLE fallback negotiation |
-| M19 | Desktop UX completion | M15–M18 | Settings + theming over the real stream; workspace UI backed by sway IPC; session persistence across agent restarts; multi-viewer arbitration policy; end-4 chrome integration tests |
-| M20 | OS installer/lifecycle | M13–M15 | Desktop-stack provisioning per distro matrix (KAIRO_OS §10), no-root and approval-gated paths, upgrade/uninstall with data preservation; supersedes the desktop-scoped remainder of the original M10 |
+---
 
-## Release milestones
+## Preserved Foundation (`M0–M9` — Complete)
 
-- **R0 (internal)** — M0–M1 complete, all engineering docs live, baseline committed and pushed. **Achieved.**
-- **R1 (alpha)** — M2–M4 complete on Windows + Linux with tests; managed config reproducible. **Achieved.**
-- **R2 (beta, platform)** — M5–M9 complete; packages install real artifacts; runtime supervises real apps; CLI usable headless. **Achieved.**
-- **R3 (production, platform)** — M10–M12 complete: install/upgrade/recovery verified on clean hosts; security review closed or accepted; docs sufficient for independent operation.
-- **R4 (desktop alpha)** — M13–M15 complete: one real desktop session (sway + wayvnc) streams into the browser on the Debian verification host with input, clipboard and file transfer; reattach works; capability report gates provisioning.
-- **R5 (desktop beta)** — M16–M17 + M20 complete: audio works end-to-end; sessions run in a real isolation tier; installer provisions the full stack on a fresh Debian 13 and Ubuntu 24.04 host.
-- **R6 (OS production)** — M18–M19 + M12-era gates: adaptive video, persistent sessions, UX complete, every claim backed by TEST_MATRIX evidence.
+| Milestone | Scope Preserved |
+|---|---|
+| `M0–M1` | Engineering documentation system, clean Rust workspace baselines |
+| `M2` | Managed FS hardening (traversal/symlink containment, atomic writes), audit log |
+| `M3` | Persistent `ManagedUserspace` layout + SHA-256 checksummed `state.rs` envelopes |
+| `M4` | Declarative versioned `ConfigDocument` engine w/ drift detection & rollback |
+| `M5` | Kairo Dots (profiles, `{{var}}` templates, backup/restore, git export/import) |
+| `M6` | Transactional managed packages (HTTP/local, SHA-256, zip-slip defense, receipts, rollback) |
+| `M7` | Real process `ServiceSupervisor` w/ restart policies, log capture, autostart |
+| `M8` | Structured daily-rotated logging (`--log-dir`, `--log-json`), 14-day retention, `session_id` spans |
+| `M9` | Headless `kairo` CLI over userspace, config, packages, services, and dots |
 
-## Production completion criteria (gate to R6)
+---
 
-1. `cargo check --workspace`, `cargo test --workspace`, `cargo fmt --all -- --check`,
-   `cargo clippy --workspace --all-targets -- -D warnings` all clean on Windows and Linux.
-2. All R3 criteria remain true (package integrity, idempotence, supervision, boundary tests,
-   fresh-clone builds, no plaintext secrets, audit of privileged actions, doc-claim agreement).
-3. A desktop session started on the Linux verification host streams to the browser client with
-   working input, clipboard, and file transfer; killing and reopening the tab resumes the session.
-4. The session tree is fully terminated when the session is stopped (no orphaned compositor,
-   VNC, or application processes) — verified by process audit after teardown.
-5. Provisioning never modifies the host without a presented plan and explicit approval; every
-   privileged step is audited; the capability report's verdict matches observed reality on
-   Ubuntu 24.04, Debian 13, Arch, and Fedora (tested on at least Debian 13 + one AppArmor-restricted host).
-6. Isolation tier T1 sessions cannot see host user files outside their container (tested);
-   audio/IPC sockets are never shared between sessions.
-7. The agent's binaries remain MIT-clean: no GPL linking (x264 only as a separately installed
-   host package or via openh264 fallback).
-8. Web client desktop-shell UI has automated tests covering boot, connect, stream attach,
-   and session resume.
+## Active Migration Plan (`Phases 0–5`)
 
-## Explicitly out of scope / deferred
+| Phase | Goal | Mandatory Scope & Exit Gate |
+|---|---|---|
+| **Phase 0** *(Current)* | **Baseline Preservation & Workspace/CI Hygiene** | 1. Preserve pre-pivot implementation (`backup/pre-mobile-pivot` branch + `pre-mobile-pivot-v0` tag at `21e7d19`).<br>2. Update vision, architecture, roadmap, and security docs; mark browser/desktop roadmap superseded.<br>3. Decouple frozen `apps/kairo-desktop/src-tauri` from root Cargo workspace so `cargo check/test --workspace` passes without Tauri WebKit/sidecar setup.<br>4. Add lightweight GitHub Actions CI (`.github/workflows/rust-ci.yml`) for Rust backend verification.<br>5. Document Android APK build strategy ([`ANDROID_BUILD_STRATEGY.md`](ANDROID_BUILD_STRATEGY.md)) and mandatory Phase 1 security blockers ([`SECURITY_REVIEW.md`](SECURITY_REVIEW.md)). |
+| **Phase 1** | **Mandatory Security Blockers, Core RPC & UniFFI CI Validation** | **Hard Gate (no public agent exposure until closed):**<br>1. Remove plaintext `auth_token` logging in `apps/kairo-agent/src/server.rs:116` (`SEC-06`).<br>2. Wire `rustls` TLS listener in `server.rs` using `tls_cert`/`tls_key`.<br>3. Add token expiry & revocation (`SEC-07`) and authenticate `OperationLevel::Read` in `crates/kairo-core/src/auth.rs` (`SEC-03`).<br>4. Route `session.rs` file opcodes through `KairoCore::fs()` (`ExecutionTarget::Host`) instead of legacy `apps/kairo-agent/src/fs.rs` (closing symlink escape gaps).<br>5. Bound socket/command output sizes (`SEC-08`) & move `ServiceSupervisor` teardown to process groups (`setsid`/`setpgid`).<br>6. Expose `KairoCore` APIs & updated `SystemProfile` (`os_info.rs:75` + capability fields) over additive `kairo-protocol` opcodes.<br>7. **UniFFI CI Spike:** Validate minimal `kairo-client-ffi` + `cargo-ndk` (`arm64-v8a`) + `uniffi-bindgen` cross-compile in GitHub Actions *before* extensive FFI implementation. |
+| **Phase 2** | **Improved X11/Xvfb Graphics & Adaptive Input** | Improve existing `apps/kairo-agent/src/gui/x11.rs` before attempting a Wayland replacement:<br>1. Replace `raw_rgba` pixel dumps with real encoded H.264 stream (`FrameEncoder` abstraction + codec-aware wire metadata).<br>2. Implement **codec-aware buffering & keyframe (IDR) recovery** rather than blindly dropping dependent P/B-frames.<br>3. Add dynamic per-surface resize, DPI scaling (`GDK_SCALE`/`QT_SCALE_FACTOR`), orientation adaptation, clipboard sync, and Android IME Unicode + touch->pointer/scroll injection.<br>4. Deterministic `surface_id` tracking per session in `AppManager`. |
+| **Phase 3** | **Kairo Mobile Foundation (`apps/kairo-android`)** | 1. Kotlin + Jetpack Compose + Material 3 app validated on Snapdragon 662 / 4 GB RAM via GitHub Actions APK builds (`android-ci.yml`).<br>2. Rust FFI client (`kairo-client-ffi`: `kairo-protocol` + `kairo-transport` + TLS + reverse tunnel).<br>3. Saved VPS profiles encrypted via Android Keystore.<br>4. **Real, secure SSH onboarding:** explicit user confirmation before host changes, strict SSH host key/fingerprint verification, real remote `kairo-agent` installation & token retrieval (no fake boot UI).<br>5. Hardware `MediaCodec` + `SurfaceView` renderer with codec-aware GOP buffering & keyframe recovery + PTY terminal + 1 live GUI surface. |
+| **Phase 4** | **Kairo OS Pixel Shell & Native Integrations** | 1. Pixel-inspired Compose + Material 3 Dynamic Color shell using selective Lawnchair / AOSP Launcher3 UX patterns (real remote app drawer w/ `.desktop` icons, multitasking card switcher pausing inactive streams at last keyframe, native remote Files & Host Settings/Services views).<br>2. Host D-Bus (`org.freedesktop.Notifications`) notification forwarding.<br>3. Bidirectional clipboard sync and PipeWire/Pulse -> Opus remote audio playback (`AudioTrack`). |
+| **Phase 5** | **Wayland Path, Isolation Tiers & Cross-Platform Adapters** | 1. Add headless Wayland compositor backend (`wlroots`/XWayland) behind `DisplayProvider` after X11 encoded streaming is proven.<br>2. Isolation tiers (rootless podman / systemd user scope per `ADR-0014`).<br>3. Windows native adapter design/prototype (`DXGI`/WGC, `SendInput`, Win32 SCM/packages) behind `kairo-bridge` traits (`ADR-0015`).<br>4. SD 662 memory/thermal soak benchmark and release APK signing pipeline. |
 
-- New kernel, Linux distribution build-out, mandatory Docker/systemd (isolation tiers use what
-  the host offers — containers are the preferred mechanism, not a requirement).
-- macOS support until a real adapter and a macOS test host exist (documented, not claimed).
-- Rewriting working agent/transport/protocol functionality without a demonstrated reason;
-  desktop-era work extends the existing crates (ADR-0004/0012).
-- ShojiWM as a dependency (ADR-0012).
-- Windows desktop backend implementation until the Linux path is proven (traits designed in
-  KAIRO_OS §5; sequencing deferred there).
+---
+
+## Superseded Roadmap Items (`2026-11-20` Archive)
+
+The following items from the prior roadmap are **superseded** and will not be pursued:
+- **M10 (desktop sidecar bundling) & M20 (web/desktop OS installer):** Replaced by `kairo-agent` Linux CI tarballs + explicit permission SSH onboarding in Phase 3.
+- **M13–M15 (`sway` + `wayvnc` + `noVNC` browser desktop):** Replaced by X11/Xvfb encoded H.264 first (Phase 2) and native Android `MediaCodec` (Phase 3), with Wayland deferred to Phase 5.
+- **M18–M19 (`apps/kairo-web` WebCodecs & React desktop shell completion):** `apps/kairo-web` and `apps/kairo-desktop` remain frozen on disk without new feature investment.
+
+---
+
+## Hard Non-Negotiables
+
+1. **No simulated OS or fake apps:** Every app, terminal, file, service, and notification is backed by the real remote host.
+2. **Host OS remains intact:** Never re-image or replace the host distribution.
+3. **Mobile hardware realism:** Design for Snapdragon 662 (4 GB RAM), phone-only workflows, and zero mandatory server/cloud relay costs.
+4. **No premature public exposure:** Agent stays unexposed to untrusted networks until every Phase 1 security blocker is verified closed.

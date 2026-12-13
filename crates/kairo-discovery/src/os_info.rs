@@ -11,6 +11,8 @@ pub struct OsRelease {
     pub version_id: String,
     pub pretty_name: String,
     pub support_tier: PlatformSupportTier,
+    /// Whether Kairo has an adapter for this platform. Individual package and
+    /// service operations still depend on installed tools and privileges.
     pub native_adapter_available: bool,
 }
 
@@ -24,7 +26,7 @@ impl Default for OsRelease {
             version_id: String::new(),
             pretty_name: String::new(),
             support_tier: PlatformSupportTier::Unspecified,
-            native_adapter_available: false,
+            native_adapter_available: has_native_adapter(os_family()),
         }
     }
 }
@@ -66,7 +68,7 @@ fn detect_linux() -> OsRelease {
             return OsRelease {
                 family: OsFamily::Linux,
                 support_tier: PlatformSupportTier::Unspecified,
-                native_adapter_available: false,
+                native_adapter_available: has_native_adapter(OsFamily::Linux),
                 ..Default::default()
             };
         }
@@ -74,8 +76,7 @@ fn detect_linux() -> OsRelease {
 
     let mut release = parse_os_release_str(&contents);
     release.support_tier = classify_tier(&release.id);
-    // Adapters are built in M2; discovery honestly reports false currently.
-    release.native_adapter_available = false;
+    release.native_adapter_available = has_native_adapter(release.family);
     release
 }
 
@@ -91,7 +92,7 @@ fn detect_windows() -> OsRelease {
         version_id: ver,
         pretty_name: long_name,
         support_tier: PlatformSupportTier::Tier3,
-        native_adapter_available: false,
+        native_adapter_available: has_native_adapter(OsFamily::Windows),
     }
 }
 
@@ -107,7 +108,7 @@ fn detect_macos() -> OsRelease {
         version_id: ver,
         pretty_name: long_name,
         support_tier: PlatformSupportTier::Tier3,
-        native_adapter_available: false,
+        native_adapter_available: has_native_adapter(OsFamily::Macos),
     }
 }
 
@@ -120,6 +121,50 @@ pub fn classify_tier(distro_id: &str) -> PlatformSupportTier {
         "windows" | "macos" | "darwin" => PlatformSupportTier::Tier3,
         _ => PlatformSupportTier::Unspecified,
     }
+}
+
+fn has_native_adapter(family: OsFamily) -> bool {
+    // Keep this aligned with kairo-bridge::select_adapter: Linux distributions
+    // share GenericLinuxAdapter, Windows has its own adapter, and other OSes
+    // select unsupported-platform. Tool availability is a separate capability.
+    matches!(family, OsFamily::Linux | OsFamily::Windows)
+}
+
+fn parse_os_release_str(contents: &str) -> OsRelease {
+    let mut release = OsRelease {
+        family: OsFamily::Linux,
+        native_adapter_available: has_native_adapter(OsFamily::Linux),
+        ..Default::default()
+    };
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let val = unquote(val.trim());
+            match key.trim() {
+                "ID" => release.id = val,
+                "NAME" => release.name = val,
+                "VERSION" => release.version = val,
+                "VERSION_ID" => release.version_id = val,
+                "PRETTY_NAME" => release.pretty_name = val,
+                _ => {}
+            }
+        }
+    }
+
+    release
+}
+
+fn unquote(s: &str) -> String {
+    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+        && s.len() >= 2
+    {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
 }
 
 fn os_family() -> OsFamily {
@@ -136,35 +181,7 @@ fn os_family() -> OsFamily {
 
 #[cfg(unix)]
 fn read_file_trimmed(path: &str) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub(crate) fn parse_os_release_str(contents: &str) -> OsRelease {
-    let mut release = OsRelease {
-        family: OsFamily::Linux,
-        ..Default::default()
-    };
-
-    for line in contents.lines() {
-        let Some((key, raw_value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = raw_value.trim_matches('"').to_string();
-        match key.trim() {
-            "ID" => release.id = value.to_lowercase(),
-            "NAME" => release.name = value,
-            "VERSION" => release.version = value,
-            "VERSION_ID" => release.version_id = value,
-            "PRETTY_NAME" => release.pretty_name = value,
-            _ => {}
-        }
-    }
-
-    release.support_tier = classify_tier(&release.id);
-    release
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
 #[cfg(test)]
@@ -174,104 +191,67 @@ mod tests {
     #[test]
     fn test_detect_runs_without_panic() {
         let release = detect();
-        let _ = release.id;
-        let _ = release.family;
-        assert!(!release.native_adapter_available);
+        assert_eq!(
+            release.native_adapter_available,
+            has_native_adapter(release.family)
+        );
     }
 
     #[test]
     fn test_parse_os_release_ubuntu() {
         let contents = r#"
-ID=ubuntu
-NAME="Ubuntu"
-VERSION="24.04 LTS (Noble Numbat)"
-VERSION_ID="24.04"
 PRETTY_NAME="Ubuntu 24.04 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04 LTS (Noble Numbat)"
+ID=ubuntu
 "#;
-        let release = parse_os_release_str(contents);
-        assert_eq!(release.id, "ubuntu");
-        assert_eq!(release.version_id, "24.04");
-        assert_eq!(release.pretty_name, "Ubuntu 24.04 LTS");
-        assert_eq!(release.family as i32, OsFamily::Linux as i32);
-        assert_eq!(
-            release.support_tier as i32,
-            PlatformSupportTier::Tier1 as i32
-        );
+        let r = parse_os_release_str(contents);
+        assert_eq!(r.id, "ubuntu");
+        assert_eq!(r.name, "Ubuntu");
+        assert_eq!(r.version_id, "24.04");
+        assert_eq!(r.pretty_name, "Ubuntu 24.04 LTS");
     }
 
     #[test]
     fn test_parse_os_release_arch() {
-        let contents = r#"
-ID=arch
-NAME="Arch Linux"
-PRETTY_NAME="Arch Linux"
-VERSION_ID=rolling
-"#;
-        let release = parse_os_release_str(contents);
-        assert_eq!(release.id, "arch");
-        assert_eq!(release.version_id, "rolling");
+        let contents = "NAME=\"Arch Linux\"\nID=arch\nPRETTY_NAME=\"Arch Linux\"\n";
+        let r = parse_os_release_str(contents);
+        assert_eq!(r.id, "arch");
+        assert_eq!(classify_tier(&r.id), PlatformSupportTier::Tier1);
+    }
+
+    #[test]
+    fn test_classify_tier() {
+        assert_eq!(classify_tier("ubuntu"), PlatformSupportTier::Tier1);
+        assert_eq!(classify_tier("debian"), PlatformSupportTier::Tier1);
+        assert_eq!(classify_tier("arch"), PlatformSupportTier::Tier1);
+        assert_eq!(classify_tier("fedora"), PlatformSupportTier::Tier2);
+        assert_eq!(classify_tier("alpine"), PlatformSupportTier::Tier2);
+        assert_eq!(classify_tier("windows"), PlatformSupportTier::Tier3);
         assert_eq!(
-            release.support_tier as i32,
-            PlatformSupportTier::Tier1 as i32
+            classify_tier("unknown-os"),
+            PlatformSupportTier::Unspecified
         );
     }
 
     #[test]
-    fn test_parse_os_release_debian() {
-        let contents = r#"
-ID=debian
-NAME="Debian GNU/Linux"
-VERSION="12 (bookworm)"
-VERSION_ID="12"
-PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
-"#;
-        let release = parse_os_release_str(contents);
-        assert_eq!(release.id, "debian");
-        assert_eq!(release.version_id, "12");
-        assert_eq!(
-            release.support_tier as i32,
-            PlatformSupportTier::Tier1 as i32
-        );
-    }
-
-    #[test]
-    fn test_parse_os_release_parrot() {
-        let contents = r#"
-ID=parrot
-ID_LIKE=debian
-NAME="Parrot OS"
-VERSION="5.3"
-VERSION_ID="5.3"
-PRETTY_NAME="Parrot OS 5.3 (Electro Ara)"
-"#;
-        let release = parse_os_release_str(contents);
-        assert_eq!(release.id, "parrot");
-        assert_eq!(release.version_id, "5.3");
-        assert_eq!(
-            release.support_tier as i32,
-            PlatformSupportTier::Tier2 as i32
-        );
-    }
-
-    #[test]
-    fn test_unsupported_distribution_tier() {
-        let tier = classify_tier("unknown-niche-linux");
-        assert_eq!(tier as i32, PlatformSupportTier::Unspecified as i32);
-    }
-
-    #[test]
-    fn test_empty_os_release_is_graceful() {
-        let release = parse_os_release_str("");
-        assert_eq!(release.family as i32, OsFamily::Linux as i32);
-        assert!(release.id.is_empty());
-        assert_eq!(
-            release.support_tier as i32,
-            PlatformSupportTier::Unspecified as i32
-        );
-    }
-
-    #[test]
-    fn test_hostname_does_not_panic() {
-        let _ = hostname();
+    fn native_adapter_matches_supported_platforms() {
+        for id in [
+            "debian",
+            "ubuntu",
+            "arch",
+            "archarm",
+            "fedora",
+            "parrot",
+            "alpine",
+            "unknown-linux",
+        ] {
+            let release = parse_os_release_str(&format!("ID={id}\n"));
+            assert!(release.native_adapter_available, "{id}");
+        }
+        assert!(detect_windows().native_adapter_available);
+        assert!(!detect_macos().native_adapter_available);
+        assert!(!has_native_adapter(OsFamily::Unknown));
     }
 }

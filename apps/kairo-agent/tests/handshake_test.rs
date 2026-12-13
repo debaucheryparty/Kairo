@@ -48,6 +48,7 @@ async fn test_successful_handshake() {
         client_id: "test-client".to_string(),
         auth_token: String::new(),
         timestamp: 0,
+        capabilities: Vec::new(),
     };
     let mut payload = Vec::new();
     init.encode(&mut payload).expect("encode init");
@@ -121,6 +122,7 @@ async fn test_version_mismatch_handshake_rejected() {
         client_id: "incompatible-client".to_string(),
         auth_token: String::new(),
         timestamp: 0,
+        capabilities: Vec::new(),
     };
     let mut payload = Vec::new();
     init.encode(&mut payload).expect("encode init");
@@ -180,6 +182,7 @@ async fn test_token_authentication_success_and_failure() {
         client_id: "bad-client".to_string(),
         auth_token: "wrong-password".to_string(),
         timestamp: 0,
+        capabilities: Vec::new(),
     };
     let mut bad_payload = Vec::new();
     bad_init.encode(&mut bad_payload).expect("encode bad init");
@@ -211,6 +214,7 @@ async fn test_token_authentication_success_and_failure() {
         client_id: "good-client".to_string(),
         auth_token: expected_token,
         timestamp: 0,
+        capabilities: Vec::new(),
     };
     let mut good_payload = Vec::new();
     good_init

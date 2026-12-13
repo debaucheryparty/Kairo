@@ -1,100 +1,67 @@
 # Kairo Architecture
 
-This document describes the architecture as it actually exists in the repository.
-Verified against the source on 2026-11-20 (HEAD `f634106`; see TEST_MATRIX.md for build
-evidence: gate 13, Windows 149 / Linux 154 tests). The target architecture for the Kairo OS
-direction is [KAIRO_OS.md](KAIRO_OS.md).
+This document records the **verified current codebase** (`main` @ `21e7d19` + Phase 0 workspace decoupling) alongside the **approved target architecture** ([`../KAIRO_TRANSITION.md`](../KAIRO_TRANSITION.md), **ADR-0016**).
 
-## System overview
+## System Overview (Target Alignment)
 
 ```
-+---------------------+        +-------------------+        +---------------------------+
-|  Local clients      |        |  Transport         |        |  Remote host (Linux/Win)  |
-|  kairo-web (React)  |<-----> |  WebSocket direct  |<-----> |  kairo-agent              |
-|  kairo-desktop      |        |  reverse tunnel    |        |   |- Session               |
-|  (Tauri shell)      |        |  (relay fallback)  |        |   |    |- handlers        |
-+---------------------+        +-------------------+        |   |    |- KairoCore       |
-                                                             |   |         |- Bridge      |
-                                                             |   |            |- adapters |
-                                                             +---------------------------+
+┌──────────────────────────────────────────┐        ┌──────────────────────────────────────────┐
+│ Android Client (SD 662 / 4 GB RAM)       │        │ Remote Host / VPS (Native OS Preserved)  │
+│  • Kairo Mobile (Saved VPS, Android      │        │  kairo-agent                             │
+│    Keystore, verified SSH onboarding)    │◄──────►│   ├─ Session / Auth / Rate-Limiter       │
+│  • Kairo OS Shell (Kotlin + Compose +    │  TLS   │   ├─ KairoCore (ManagedUserspace,        │
+│    Material 3 + selective Lawnchair UX)  │  WS /  │   │   Host/Managed FS, Pkg, Svc, Config,  │
+│  • MediaCodec SurfaceView (codec-aware   │ Tunnel │   │   Dots, Audit)                        │
+│    GOP buffering + keyframe recovery)    │        │   ├─ Platform Adapters (kairo-bridge)    │
+│  • Shared Rust Core (kairo-client-ffi,   │        │   └─ Kairo Graphics & Adaptive Input     │
+│    UniFFI — gated on Phase 1 CI spike)   │        │       (X11/Xvfb H.264 first -> Wayland)    │
+└──────────────────────────────────────────┘        └──────────────────────────────────────────┘
+
+Frozen (Preserved on Disk, Excluded from Active Roadmap):
+  • apps/kairo-web + packages/kairo-runtime
+  • apps/kairo-desktop (excluded from root Cargo.toml workspace)
 ```
 
-The client presents a desktop-like shell for a remote machine. Computation and state live on the
-remote host; the agent exposes them over the Kairo Protocol. Kairo additionally maintains a
-*managed* environment on the host (distinct from the host's own resources) — that boundary is the
-core architectural idea: every operation carries an `ExecutionTarget` of `Host` or `Managed`.
-Under the Kairo OS direction (ADR-0012), the web client becomes the primary product surface and
-the remote side grows full desktop-environment sessions (see KAIRO_OS.md).
+Kairo operates real remote operating systems (Linux first; cross-platform adapter traits preserved) without replacing or re-imaging the host OS. Kairo also maintains an optional **managed userspace** separable from host resources via `ExecutionTarget::{Host, Managed}`.
 
-## Component map (verified)
+## Verified Component Map (Current Repository)
 
-### Crates
+### Active Rust Workspace (`Cargo.toml`)
 
-| Crate | Responsibility | Key modules |
+| Crate / App | Responsibility | Key Modules & Verified State |
 |---|---|---|
-| `crates/kairo-common` | Shared small types (ids) | `id.rs` |
-| `crates/kairo-protocol` | Wire protocol: protobuf-generated messages + envelope (20-byte header, 16 MiB cap, opcode in flags) | `message.rs`, `build.rs` (prost), `proto/kairo/v1/*.proto` |
-| `crates/kairo-transport` | Connection layer: WebSocket client (wss-capable via rustls), reverse tunnel with virtual streams, fallback | `websocket.rs`, `tunnel.rs` (largest), `fallback.rs` |
-| `crates/kairo-discovery` | Host discovery: OS/init/packages/privileges/isolation/display/hardware → `SystemProfile` | `os_info.rs`, `init.rs`, `packages.rs`, `privileges.rs`, `isolation.rs`, `display.rs`, `hardware.rs` |
-| `crates/kairo-bridge` | Platform adapter layer behind traits, selected by capabilities | `traits.rs` (`PlatformAdapter`, `ServiceOps`, `PackageOps`), `selector.rs`, `package/{apt,pacman,validation}.rs`, `service/{systemd,openrc}.rs`, `common/{runner,process,lock}.rs` |
-| `crates/kairo-core` | Platform-independent APIs with authorization + audit; managed userspace | `auth.rs`, `audit.rs`, `fs.rs` (boundary-enforced), `package*.rs` (real artifact installs + receipts), `service.rs` + `runtime.rs` (supervisor), `config.rs` (declarative engine), `dots.rs`, `userspace.rs`, `state.rs` (checksummed envelopes), `target.rs` (`ExecutionTarget`) |
+| `crates/kairo-common` | Shared IDs & common errors | `id.rs`; workspace lints (`unsafe_code = deny`, `unwrap_used = deny`). |
+| `crates/kairo-protocol` | Wire protocol: protobuf + 20-byte header (`KR`, v1, 16 MiB cap) | `message.rs`, `build.rs` (`prost`), 13 `.proto` files in `proto/kairo/v1/`. |
+| `crates/kairo-transport` | Connection & NAT traversal | `websocket.rs` (`rustls-tls-native-roots`), `tunnel.rs` (`ReverseTunnelClient`), `fallback.rs`. |
+| `crates/kairo-discovery` | Read-only host capability probe -> `SystemProfile` | `os_info.rs` (note: line 75 still hardcodes `native_adapter_available = false`), `init.rs`, `packages.rs`, `privileges.rs`, `isolation.rs`, `display.rs`, `hardware.rs`. |
+| `crates/kairo-bridge` | Platform adapter traits behind capability selection | `traits.rs`, `selector.rs`, `package/{apt,pacman,validation}.rs`, `service/{systemd,openrc}.rs`, `common/{runner,process,lock}.rs`. |
+| `crates/kairo-core` | Platform-independent core APIs + managed userspace | `auth.rs` (SEC-03 open on `Read`), `audit.rs`, `fs.rs` (canonical/symlink-safe), `package*.rs`, `service.rs` + `runtime.rs`, `config.rs`, `dots.rs`, `userspace.rs`, `state.rs`, `target.rs`. |
+| `apps/kairo-agent` | Headless remote host daemon | `server.rs` (rate limit, WS + tunnel, TLS not yet wired), `session.rs` (1,423 LOC), `pty.rs`, `fs.rs` (legacy handler still wired in `session.rs`), `process.rs`, `system.rs`, `app_manager.rs`, `gpu.rs` (detection real, stream stub), `gui/x11.rs` (Xvfb raw RGBA), `media.rs`, `notification.rs`, `logging.rs`. |
+| `apps/kairo-cli` | Headless local operator CLI | `main.rs` driving `KairoCore` (`status`, `config`, `pkg`, `svc`, `dots`, `--json`). |
 
-### Apps / packages
+### Frozen Clients (Preserved Without Deletion)
 
-| Path | Role |
-|---|---|
-| `apps/kairo-agent` | Headless agent binary + library. WebSocket server with auth token, per-IP rate limiting, reverse-tunnel client, session handling; handlers: `pty` (portable-pty), `fs`, `process`, `system`, `app_manager` (freedesktop .desktop catalog), `gpu` (detection only — streaming is a stub), `gui/x11` (X11 capture via x11rb: composite/damage/xtest, raw-RGBA frames), `media` (MPRIS via playerctl), `notification` (in-memory stub), `metrics`; `logging.rs` (M8: rotation, retention, JSON option, correlation spans). One shared `KairoCore` per process. |
-| `apps/kairo-web` | React 19 + Vite web client: end-4-derived desktop shell (dock, top-bar islands, spotlight, workspaces, window manager, boot flow) with `RemoteSurfaceViewer` rendering raw-RGBA surface frames on canvas and feeding input events back. Talks to the agent via `packages/kairo-runtime`. |
-| `apps/kairo-desktop` | Tauri desktop shell wrapping the web client + agent sidecar on localhost (optional distribution channel). |
-| `packages/kairo-runtime` | TypeScript client library: byte-exact envelope mirror, hand-written protobuf codec, resilient transport (backoff/failover), typed API incl. surface streaming. |
-| `apps/kairo-cli` | Headless operator CLI (status, config, packages, services, dots). |
+| Path | Role | Phase 0 Status |
+|---|---|---|
+| `apps/kairo-web` | React 19 + Tailwind 4 browser desktop shell | Frozen (`pnpm typecheck` passes; contains fake boot/local IndexedDB fallbacks; not target client). |
+| `packages/kairo-runtime` | Hand-written TS protobuf + WebSocket client | Frozen (opcode enum drifted vs `.proto` — missing `62..64`). |
+| `apps/kairo-desktop` | Tauri v2 desktop wrapper + sidecar config | Frozen; excluded from root `Cargo.toml` workspace (keeps standalone `[workspace]` + lints in `src-tauri/Cargo.toml`). |
 
-### Workspace layout
+### Planned Mobile & FFI Additions (Phase 1 / Phase 3+)
 
-- Cargo workspace members: agent, cli, desktop (src-tauri), protocol, transport, common, discovery, bridge, core.
-- pnpm workspace: `apps/*`, `packages/*`.
-- Lints: workspace-wide `unsafe_code = deny`, `unwrap_used = deny`, `expect_used = warn`.
+| Path | Role | Phase |
+|---|---|---|
+| `crates/kairo-client-ffi` | Rust UniFFI wrapper over `kairo-protocol` + `kairo-transport` + verified SSH bootstrap | Phase 1 CI spike first; full implementation Phase 3. |
+| `apps/kairo-android` | Kotlin + Jetpack Compose + Material 3 app (Kairo Mobile + Kairo OS) | Phase 3–4 (`engineering/ANDROID_BUILD_STRATEGY.md`). |
 
-## Data flows
+## Verified Architectural Debts & Phase 1 Blockers
 
-1. **Session establishment**: client connects (direct WebSocket to agent, or via relay tunnel).
-   Handshake exchanges `SystemProfile` (discovered on the agent) and capabilities; auth token
-   required unless `no_auth` (dev only). Failed auths feed the per-IP rate limiter.
-2. **Interactive use**: terminal (PTY with backlog replay), filesystem ops (optimistic
-   revision writes + watch), process/app management, metrics, remote GUI (X11 damage → dirty
-   rectangles → raw-RGBA `SurfaceFrame` events; per-surface latest-wins relay in the session
-   writer; input via XTEST), media and notifications.
-3. **Host management**: agent handlers call `KairoCore` APIs; core checks `AuthContext` against
-   `OperationLevel` (Read < Modify < Privileged), executes through the bridge adapter
-   (host target) or the managed userspace (managed target), records audit events.
-4. **Managed lifecycle**: declarative config documents apply files → packages (checksummed,
-   transactional, receipts) → services (supervised processes with restart policies, SIGTERM→
-   SIGKILL stop, log capture, autostart at agent boot); dots apply to the host home behind the
-   authorization gate (ADR-0010).
-
-## Security boundaries
-
-- **Client ↔ agent**: WebSocket; auth token; rate limiting on handshake failures. TLS terminates
-  outside the agent process today (reverse proxy / tunnel) — `tls_cert`/`tls_key` exist in
-  `AgentConfig` but are not consumed by the listener (tracked in KAIRO_OS.md / M11 remainder).
-- **Managed ↔ host**: `ExecutionTarget` + `SystemBoundaries.managed_root`; canonicalize-based
-  containment, symlink rejection, atomic temp+rename writes (SEC-01/02 fixed).
-- **Privilege**: `OperationLevel::Privileged` requires elevated or confirmed sudo identity;
-  host package/service ops are audited.
-- **Unsafe code**: denied workspace-wide (single documented `libc::kill` allow in `runtime.rs`).
-
-## Known architectural debts (tracked, not hidden)
-
-1. GPU streaming is a stub: `gpu.rs::start_stream` records state and returns a fabricated
-   endpoint; frames are raw RGBA with no encoder (KAIRO_OS.md §6 — desktop streaming milestone).
-2. Sessions are 1:1 with WebSocket connections and managers are singletons — no desktop-session
-   registry, reattach, or multi-viewer support (KAIRO_OS.md §4).
-3. No audio, clipboard-sync, or cursor-shape channels in the protocol.
-4. SEC-07 (token expiry/revocation) and SEC-08 remainder (socket-level caps, output bounds)
-   open — M11 remainder; SEC-03 open (identity strength) — M12 close-out.
-5. The supervisor kills a single process, not a process tree — compositor sessions need
-   `setsid`/cgroup-based teardown (KAIRO_OS.md §7).
-6. `install.sh` has never been executed; CI produces no Linux agent artifact for it to
-   download (M10 + OS-era installer milestone).
-7. The web client (shell + streaming) has no automated tests.
-8. `packages/kairo-runtime` TS opcode enum has drifted from the Rust enum (missing 62–64).
+1. **Security blockers before public exposure (details in [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md)):**
+   - `server.rs:116` prints `auth_token` via `Option` `Debug`.
+   - `tls_cert`/`tls_key` in `AgentConfig` are unused by `Server::run`.
+   - Bearer tokens lack expiry/revocation (`SEC-07`); `auth.rs:48` returns `Ok(())` for `OperationLevel::Read` (`SEC-03`).
+   - `session.rs` still routes file ops to legacy `apps/kairo-agent/src/fs.rs` instead of symlink-safe `KairoCore::fs()`.
+2. **Core RPC gap:** `KairoCore` config/dots/managed-package/managed-service/audit APIs are currently accessible only via `kairo-cli`, not over `kairo-protocol`.
+3. **Graphics bottleneck (`gui/x11.rs` + `gpu.rs`):** Sends uncompressed `raw_rgba` over fixed `1920x1080` `Xvfb` without DPI/orientation resize or Android IME text injection; `gpu.rs` streaming is stubbed. Phase 2 upgrades X11/Xvfb first with H.264 encoding and codec-aware buffering + IDR keyframe recovery.
+4. **Process teardown (`runtime.rs`):** `ServiceSupervisor` kills only the root PID instead of a process group/cgroup.
+5. **Singletons & stubs:** `AppManager` shares one global `RemoteGuiBackend` across sessions; `NotificationManager` is an in-memory stub (needs D-Bus bridge); `MediaManager` invokes `playerctl` only (needs audio stream); `system.rs` shells out directly to `docker`.
