@@ -85,12 +85,13 @@ iOS icons have continuous curvature, not circular arcs.
 
 Springs, in `IosMotion`:
 
-| Use | Damping | Stiffness |
-|---|---|---|
-| navigation push/pop | 0.78 | medium |
-| momentary UI, sheets | 0.86 | medium-low |
-| dismissal, toggle fill | 0.62 | medium |
-| flicked drag release | 0.80 | low |
+| Name | Damping | Stiffness | Used for |
+|---|---|---|---|
+| `offsetSpring` | 0.82 | medium | push/pop transitions (IntOffset) |
+| `snappy` | 0.78 | medium | press-in on tappables |
+| `smooth` | 0.86 | medium-low | modal present/dismiss |
+| `bouncy` | 0.62 | medium | press release |
+| `momentum` | 0.80 | low | back-gesture settle, carries release velocity |
 
 The interactive back gesture consumes nothing until the finger passes
 horizontal slop, so a vertical scroll that starts in the left 28dp reaches the
