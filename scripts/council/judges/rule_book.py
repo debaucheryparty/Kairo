@@ -18,7 +18,9 @@ from severity import Finding, Tier, Verdict
 JUDGE = "rule-book"
 
 ALLOW_RE = re.compile(r"#\[allow\(([^)]*)\)\]")
-TODO_RE = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
+# §5.5 is about a placeholder left in a comment where code should be. The marker
+# inside a string or regex is data, not debt.
+TODO_RE = re.compile(r"(?://|#|/\*|\*)\s*(?:TODO|FIXME|XXX|HACK)\b")
 UNSAFE_RE = re.compile(r"\bunsafe\s*\{")
 BANNER_RE = re.compile(r"^\s*//\s*[-=]{3,}.*[-=]{3,}\s*$")
 COMMENT_RESTATE_RE = re.compile(r"^\s*//\s*(?:Loop|Check|Set|Get|Create|Return|Call|Add|Remove|Handle)\b")
