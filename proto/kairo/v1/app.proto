@@ -12,6 +12,8 @@ message LinuxApp {
   repeated string categories = 7;
   bool is_terminal = 8;
   bytes icon_png = 9;
+  string platform = 10;
+  string app_kind = 11;
 }
 
 message ListAppsRequest {}

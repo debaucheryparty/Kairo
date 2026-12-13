@@ -1,10 +1,11 @@
+use kairo_bridge::PlatformBridge;
 use kairo_protocol::v1::{
     ContainerAction, ContainerLogsResponse, DockerContainer, ListContainersResponse,
     ListServicesResponse, ManageContainerResponse, ManageServiceResponse, ServiceAction,
-    SystemService,
 };
 use serde_json::Value;
 use std::process::Command;
+use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -13,7 +14,7 @@ pub enum SystemError {
     #[error("docker command failed: {0}")]
     Docker(String),
 
-    #[error("systemd command failed: {0}")]
+    #[error("service command failed: {0}")]
     Service(String),
 
     #[error("invalid argument: {0}")]
@@ -23,13 +24,27 @@ pub enum SystemError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Default)]
-pub struct SystemManager;
+pub struct SystemManager {
+    bridge: Arc<PlatformBridge>,
+}
+
+impl Default for SystemManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl SystemManager {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::with_bridge(Arc::new(PlatformBridge::from_profile(
+            &kairo_discovery::discover(),
+        )))
+    }
+
+    #[must_use]
+    pub fn with_bridge(bridge: Arc<PlatformBridge>) -> Self {
+        Self { bridge }
     }
 
     #[must_use]
@@ -154,58 +169,21 @@ impl SystemManager {
 
     #[must_use]
     pub fn list_services(&self) -> ListServicesResponse {
-        let output = Command::new("systemctl")
-            .args([
-                "list-units",
-                "--type=service",
-                "--no-legend",
-                "--no-pager",
-                "--plain",
-            ])
-            .output();
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let mut services = Vec::new();
-
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 4 {
-                        let name = parts[0].to_string();
-                        let load_state = parts[1].to_string();
-                        let active_state = parts[2].to_string();
-                        let sub_state = parts[3].to_string();
-                        let description = if parts.len() > 4 {
-                            parts[4..].join(" ")
-                        } else {
-                            String::new()
-                        };
-
-                        services.push(SystemService {
-                            name,
-                            description,
-                            load_state,
-                            active_state,
-                            sub_state,
-                        });
-                    }
-                }
-
-                ListServicesResponse {
-                    services,
-                    systemd_available: true,
-                    service_manager_available: true,
-                    manager_name: "systemd".to_string(),
-                }
-            }
-            _ => {
-                warn!("systemctl not available on this platform or host");
+        let manager = self.bridge.adapter().services();
+        match manager.list_services() {
+            Ok(services) => ListServicesResponse {
+                services,
+                systemd_available: manager.manager_name() == "systemd",
+                service_manager_available: true,
+                manager_name: manager.manager_name().to_string(),
+            },
+            Err(error) => {
+                warn!(%error, "service listing unavailable");
                 ListServicesResponse {
                     services: Vec::new(),
                     systemd_available: false,
                     service_manager_available: false,
-                    manager_name: String::new(),
+                    manager_name: manager.manager_name().to_string(),
                 }
             }
         }
@@ -216,30 +194,14 @@ impl SystemManager {
         service_name: &str,
         action: ServiceAction,
     ) -> Result<ManageServiceResponse, SystemError> {
-        let action_str = match action {
-            ServiceAction::Start => "start",
-            ServiceAction::Stop => "stop",
-            ServiceAction::Restart => "restart",
-            _ => return Err(SystemError::InvalidArgument("unspecified action".into())),
-        };
-
-        let output = Command::new("systemctl")
-            .arg(action_str)
-            .arg(service_name)
-            .output()?;
-
-        if output.status.success() {
-            Ok(ManageServiceResponse {
-                success: true,
-                message: format!("service {service_name} {action_str}ed successfully"),
-            })
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            Ok(ManageServiceResponse {
-                success: false,
-                message: stderr,
-            })
+        if action == ServiceAction::Unspecified {
+            return Err(SystemError::InvalidArgument("unspecified action".into()));
         }
+        self.bridge
+            .adapter()
+            .services()
+            .manage_service(service_name, action)
+            .map_err(|error| SystemError::Service(error.to_string()))
     }
 }
 
@@ -259,7 +221,7 @@ mod tests {
     fn test_list_services_graceful_when_unavailable() {
         let manager = SystemManager::new();
         let resp = manager.list_services();
-        assert!(resp.systemd_available || resp.services.is_empty());
+        assert!(resp.service_manager_available || resp.services.is_empty());
     }
 
     #[test]

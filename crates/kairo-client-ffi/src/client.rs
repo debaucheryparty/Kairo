@@ -326,6 +326,8 @@ impl KairoClient {
                 categories: a.categories,
                 is_terminal: a.is_terminal,
                 icon_png: a.icon_png,
+                platform: a.platform,
+                app_kind: a.app_kind,
             })
             .collect())
     }
@@ -1423,6 +1425,9 @@ fn map_system_profile(p: SystemProfile) -> FfiSystemProfile {
         service_manager,
         dbus_session_available: p.dbus_session_available,
         has_hardware_encoder: p.gpu.is_some_and(|g| g.has_hardware_encoder),
+        shell_program: p.shell_program,
+        app_format: p.app_format,
+        supported_os_apis: p.supported_os_apis,
     }
 }
 

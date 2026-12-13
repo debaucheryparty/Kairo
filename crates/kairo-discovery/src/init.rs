@@ -3,6 +3,9 @@ use std::path::Path;
 use tracing::debug;
 
 pub fn detect() -> InitSystem {
+    if let Some(init) = native_init(std::env::consts::OS) {
+        return init;
+    }
     // Prefer file-system probes over command execution where possible.
     // These are ordered from most-specific to least-specific.
     if systemd_present() {
@@ -30,18 +33,16 @@ pub fn detect() -> InitSystem {
         return InitSystem::Sysvinit;
     }
 
-    if cfg!(target_os = "macos") {
-        debug!("detected init: launchd");
-        return InitSystem::Launchd;
-    }
-
-    if cfg!(target_os = "windows") {
-        debug!("detected init: winsvc");
-        return InitSystem::Winsvc;
-    }
-
     debug!("init system unknown");
     InitSystem::Unknown
+}
+
+fn native_init(os: &str) -> Option<InitSystem> {
+    match os {
+        "windows" => Some(InitSystem::Winsvc),
+        "macos" => Some(InitSystem::Launchd),
+        _ => None,
+    }
 }
 
 fn systemd_present() -> bool {
@@ -78,6 +79,13 @@ fn sysvinit_present() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_init_detection() {
+        assert_eq!(native_init("windows"), Some(InitSystem::Winsvc));
+        assert_eq!(native_init("macos"), Some(InitSystem::Launchd));
+        assert_eq!(native_init("linux"), None);
+    }
 
     #[test]
     fn test_detect_does_not_panic() {

@@ -1,6 +1,5 @@
 package dev.kairo.mobile.ui.system
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,7 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,12 +33,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -59,6 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.theme.InsetGroup
+import dev.kairo.mobile.ui.theme.ShellTopBar
+import dev.kairo.mobile.ui.theme.hostPlatform
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -66,7 +68,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import uniffi.kairo_client_ffi.FfiActionResult
 import uniffi.kairo_client_ffi.FfiCoreStatus
 import uniffi.kairo_client_ffi.FfiIssuedToken
@@ -92,15 +93,9 @@ fun SystemScreen(repo: KairoRepository, onBack: () -> Unit) {
     var selectedTab by rememberSaveable { mutableStateOf(TAB_OVERVIEW) }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
-            TopAppBar(
-                title = { Text("System") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                },
-            )
+            ShellTopBar("Host Settings", onBack)
         },
     ) { padding ->
         Column(
@@ -108,22 +103,19 @@ fun SystemScreen(repo: KairoRepository, onBack: () -> Unit) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(
-                    selected = selectedTab == TAB_OVERVIEW,
-                    onClick = { selectedTab = TAB_OVERVIEW },
-                    text = { Text("Overview") },
-                )
-                Tab(
-                    selected = selectedTab == TAB_SERVICES,
-                    onClick = { selectedTab = TAB_SERVICES },
-                    text = { Text("Services") },
-                )
-                Tab(
-                    selected = selectedTab == TAB_PACKAGES,
-                    onClick = { selectedTab = TAB_PACKAGES },
-                    text = { Text("Packages") },
-                )
+            val tabs = listOf("Overview", "Services", "Packages")
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                tabs.forEachIndexed { index, label ->
+                    SegmentedButton(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        shape = SegmentedButtonDefaults.itemShape(index, tabs.size),
+                    ) {
+                        Text(label)
+                    }
+                }
             }
 
             Box(
@@ -501,9 +493,18 @@ private fun OverviewTab(repo: KairoRepository) {
 
 @Composable
 private fun ProfileContent(profile: FfiSystemProfile) {
+    val platform = hostPlatform(profile)
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        KeyValue("OS", "${profile.osName} (${profile.osFamily})")
-        KeyValue("Distro", profile.distro)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 5.dp),
+        ) {
+            Icon(platform.icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(platform.label, style = MaterialTheme.typography.titleMedium)
+        }
+        KeyValue("OS", profile.osName.ifBlank { platform.label })
+        if (profile.distro.isNotBlank()) KeyValue("Distribution", profile.distro)
         KeyValue("Architecture", profile.architecture)
         KeyValue("CPU cores", profile.cpuCores.toString())
         KeyValue("Memory", formatBytes(profile.memoryTotalBytes))
@@ -513,6 +514,12 @@ private fun ProfileContent(profile: FfiSystemProfile) {
         KeyValue("Audio", profile.audioBackends.joinToString().ifBlank { "—" })
         KeyValue("Packages", profile.packageManager.ifBlank { "—" })
         KeyValue("Services", profile.serviceManager.ifBlank { "—" })
+        KeyValue("Shell", profile.shellProgram.ifBlank { "—" })
+        KeyValue("App format", profile.appFormat.ifBlank { "—" })
+        KeyValue(
+            "OS APIs",
+            profile.supportedOsApis.joinToString().ifBlank { "—" },
+        )
         KeyValue("Hardware encode", if (profile.hasHardwareEncoder) "Yes" else "No")
     }
 }
@@ -1080,17 +1087,11 @@ private fun InstallPackageDialog(
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 2.dp,
-    ) {
+    InsetGroup(Modifier.fillMaxWidth(), title = title) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(2.dp))
             content()
         }
     }
@@ -1098,19 +1099,24 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
 
 @Composable
 private fun KeyValue(label: String, value: String) {
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(120.dp),
-        )
-        Text(
-            value.ifBlank { "—" },
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.weight(1f),
-        )
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(0.4f),
+            )
+            Text(
+                value.ifBlank { "—" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(0.6f),
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
     }
 }
 

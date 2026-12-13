@@ -11,17 +11,18 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
@@ -47,7 +48,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,11 +67,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.theme.FrostedPanel
+import dev.kairo.mobile.ui.theme.ShellTopBar
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.launch
 import uniffi.kairo_client_ffi.FfiFileEntry
 import uniffi.kairo_client_ffi.FfiFsScope
-import java.text.DateFormat
-import java.util.Date
 
 /**
  * Remote file browser for the session sandbox, managed userspace and host
@@ -117,14 +120,11 @@ fun FilesScreen(repo: KairoRepository, onBack: () -> Unit) {
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
-            TopAppBar(
-                title = { Text("Files") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                },
+            ShellTopBar(
+                title = "Files",
+                onBack = onBack,
                 actions = {
                     IconButton(
                         onClick = { path = parentPath(path) },
@@ -184,11 +184,12 @@ fun FilesScreen(repo: KairoRepository, onBack: () -> Unit) {
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        items(entries, key = { entry -> "${entry.fileType}:${entry.name}" }) { entry ->
+                        itemsIndexed(entries, key = { _, entry -> "${entry.fileType}:${entry.name}" }) { index, entry ->
                             FileRow(
                                 entry = entry,
+                                first = index == 0,
+                                last = index == entries.lastIndex,
                                 onClick = {
                                     if (entry.fileType == "directory") {
                                         path = joinPath(path, entry.name)
@@ -295,6 +296,7 @@ private fun ScopeRow(selected: FfiFsScope, onSelect: (FfiFsScope) -> Unit) {
         FfiFsScope.entries.forEach { scope ->
             FilterChip(
                 selected = scope == selected,
+                shape = CircleShape,
                 onClick = { onSelect(scope) },
                 label = { Text(scope.displayName()) },
             )
@@ -309,11 +311,7 @@ private fun BreadcrumbBar(
     onNavigate: (String) -> Unit,
 ) {
     val crumbs = breadcrumbs(path)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.small,
-        tonalElevation = 1.dp,
-    ) {
+    FrostedPanel(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .horizontalScroll(rememberScrollState())
@@ -325,10 +323,7 @@ private fun BreadcrumbBar(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
             )
-            Text(
-                text = "  ",
-                style = MaterialTheme.typography.labelSmall,
-            )
+            Spacer(Modifier.width(6.dp))
             crumbs.forEachIndexed { index, crumb ->
                 if (index > 0) {
                     Text(
@@ -337,13 +332,9 @@ private fun BreadcrumbBar(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Text(
-                    text = crumb.second.ifBlank { "/" },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    modifier = Modifier.clickable { onNavigate(crumb.first) },
-                )
+                TextButton(onClick = { onNavigate(crumb.first) }) {
+                    Text(crumb.second.ifBlank { "/" }, maxLines = 1)
+                }
             }
         }
     }
@@ -352,60 +343,73 @@ private fun BreadcrumbBar(
 @Composable
 private fun FileRow(
     entry: FfiFileEntry,
+    first: Boolean,
+    last: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val top = if (first) 22.dp else 0.dp
+    val bottom = if (last) 22.dp else 0.dp
     Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(top, top, bottom, bottom),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+    ) {
+        Column {
+            FileRowContent(entry, onClick, onDelete)
+            if (!last) HorizontalDivider(Modifier.padding(start = 45.dp))
+        }
+    }
+}
+
+@Composable
+private fun FileRowContent(entry: FfiFileEntry, onClick: () -> Unit, onDelete: () -> Unit) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = MaterialTheme.shapes.small,
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = when (entry.fileType) {
-                    "directory" -> Icons.Rounded.Folder
-                    "symlink" -> Icons.Rounded.Link
-                    else -> Icons.Rounded.InsertDriveFile
-                },
-                contentDescription = entry.fileType,
-                modifier = Modifier.size(20.dp),
-                tint = when (entry.fileType) {
-                    "directory" -> MaterialTheme.colorScheme.primary
-                    "symlink" -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
+        Icon(
+            imageVector = when (entry.fileType) {
+                "directory" -> Icons.Rounded.Folder
+                "symlink" -> Icons.Rounded.Link
+                else -> Icons.Rounded.InsertDriveFile
+            },
+            contentDescription = entry.fileType,
+            modifier = Modifier.size(20.dp),
+            tint = when (entry.fileType) {
+                "directory" -> MaterialTheme.colorScheme.primary
+                "symlink" -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            Text(
+                text = entryDetail(entry),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (entry.fileType != "directory") {
+            IconButton(onClick = onDelete) {
+                Icon(
+                    Icons.Rounded.Delete,
+                    contentDescription = "Delete ${entry.name}",
+                    modifier = Modifier.size(18.dp),
                 )
-                Text(
-                    text = entryDetail(entry),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (entry.fileType != "directory") {
-                IconButton(onClick = onDelete) {
-                    Icon(
-                        Icons.Rounded.Delete,
-                        contentDescription = "Delete ${entry.name}",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
             }
         }
     }

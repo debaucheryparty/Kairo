@@ -114,4 +114,8 @@ message SystemProfile {
   repeated string video_encoders = 28;
   repeated string audio_backends = 29;
   bool dbus_session_available = 30;
+
+  string shell_program = 31;
+  string app_format = 32;
+  repeated string supported_os_apis = 33;
 }

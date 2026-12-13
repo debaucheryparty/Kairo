@@ -38,6 +38,9 @@ pub struct FfiSystemProfile {
     pub service_manager: String,
     pub dbus_session_available: bool,
     pub has_hardware_encoder: bool,
+    pub shell_program: String,
+    pub app_format: String,
+    pub supported_os_apis: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -117,6 +120,8 @@ pub struct FfiLinuxApp {
     pub categories: Vec<String>,
     pub is_terminal: bool,
     pub icon_png: Vec<u8>,
+    pub platform: String,
+    pub app_kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

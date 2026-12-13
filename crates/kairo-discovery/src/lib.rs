@@ -14,6 +14,57 @@ use tracing::debug;
 
 pub use isolation::IsolationReport;
 pub use os_info::{OsRelease, classify_tier};
+
+/// Select a usable native shell, without spawning it.
+#[must_use]
+pub fn default_shell() -> String {
+    shell_for_os(std::env::consts::OS, |name| {
+        packages::find_executable_path(name).is_some()
+    })
+}
+
+fn shell_for_os(os: &str, exists: impl Fn(&str) -> bool) -> String {
+    let configured = if os == "windows" {
+        None
+    } else {
+        std::env::var("SHELL").ok()
+    };
+    if let Some(shell) = configured.filter(|s| !s.trim().is_empty() && exists(s)) {
+        return shell;
+    }
+    let candidates: &[&str] = match os {
+        "windows" => &["powershell.exe", "pwsh"],
+        "macos" => &["/bin/zsh", "/bin/bash", "/bin/sh"],
+        _ => &["/bin/bash", "/bin/sh"],
+    };
+    if let Some(shell) = candidates.iter().find(|s| exists(s)) {
+        return (*shell).to_string();
+    }
+    if os == "windows" {
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && exists(s))
+            .unwrap_or_else(|| "cmd.exe".into())
+    } else {
+        "/bin/sh".into()
+    }
+}
+
+fn host_api_metadata(os: &str) -> (&'static str, Vec<String>) {
+    let (format, apis): (_, &[&str]) = match os {
+        "windows" => (
+            "windows-start-menu",
+            &["win32", "winsvc", "powershell", "winget"],
+        ),
+        "macos" => ("macos-app-bundle", &["posix", "launchd", "brew"]),
+        "linux" => (
+            "desktop-entry",
+            &["posix", "systemd", "openrc", "apt", "dnf", "pacman"],
+        ),
+        _ => ("", &[]),
+    };
+    (format, apis.iter().map(|s| (*s).to_string()).collect())
+}
 pub use privileges::PrivilegeReport;
 
 /// Runs all discovery probes and returns a [`SystemProfile`] describing
@@ -65,6 +116,9 @@ pub fn discover() -> SystemProfile {
 
     SystemProfile {
         profile_version: 2,
+        shell_program: default_shell(),
+        app_format: host_api_metadata(std::env::consts::OS).0.to_string(),
+        supported_os_apis: host_api_metadata(std::env::consts::OS).1,
         os_family: os.family as i32,
         os_id: os.id,
         os_name: os.name,
@@ -187,6 +241,25 @@ fn detect_audio_backends() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_api_metadata_and_shells() {
+        for (os, format, shell, api) in [
+            ("windows", "windows-start-menu", "powershell.exe", "winsvc"),
+            ("macos", "macos-app-bundle", "/bin/zsh", "launchd"),
+            ("linux", "desktop-entry", "/bin/bash", "openrc"),
+        ] {
+            let (actual, apis) = super::host_api_metadata(os);
+            assert_eq!(actual, format);
+            assert!(apis.iter().any(|value| value == api));
+            assert_eq!(
+                super::shell_for_os(os, |candidate| candidate == shell),
+                shell
+            );
+        }
+        assert_eq!(super::shell_for_os("windows", |s| s == "pwsh"), "pwsh");
+        assert_eq!(super::shell_for_os("linux", |s| s == "/bin/sh"), "/bin/sh");
+    }
+
     #[test]
     fn system_profile_preserves_detected_native_adapter_availability() {
         let detected = super::os_info::detect();

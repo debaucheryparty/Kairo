@@ -1,27 +1,59 @@
 package dev.kairo.mobile
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -31,25 +63,42 @@ import androidx.navigation.navArgument
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.files.FilesScreen
+import dev.kairo.mobile.ui.home.AppSwitcherScreen
+import dev.kairo.mobile.ui.home.ControlCenterScreen
 import dev.kairo.mobile.ui.home.HomeScreen
 import dev.kairo.mobile.ui.onboarding.OnboardingScreen
 import dev.kairo.mobile.ui.surface.RemoteSurfaceScreen
 import dev.kairo.mobile.ui.system.SystemScreen
 import dev.kairo.mobile.ui.terminal.TerminalScreen
+import dev.kairo.mobile.ui.theme.FrostedPanel
 import dev.kairo.mobile.ui.theme.KairoTheme
+import dev.kairo.mobile.ui.theme.ShellWallpaper
 
 private object Routes {
     const val ONBOARDING = "onboarding"
     const val HOME = "home"
     const val TERMINAL = "terminal"
     const val FILES = "files"
+    const val CONTROL = "control"
     const val SYSTEM = "system"
+    const val SWITCHER = "switcher"
     const val SURFACE = "surface/{surfaceId}"
 
     fun surface(surfaceId: String): String = "surface/${Uri.encode(surfaceId)}"
 }
 
+private data class DockItem(val route: String, val label: String, val icon: ImageVector)
+
+private val homeItem = DockItem(Routes.HOME, "Home", Icons.Rounded.Apps)
+private val terminalItem = DockItem(Routes.TERMINAL, "Terminal", Icons.Rounded.Terminal)
+private val filesItem = DockItem(Routes.FILES, "Files", Icons.Rounded.Folder)
+private val controlItem = DockItem(Routes.CONTROL, "Control Center", Icons.Rounded.Dashboard)
+private val switcherItem = DockItem(Routes.SWITCHER, "Switcher", Icons.Rounded.ViewCarousel)
+private val hostsItem = DockItem(Routes.ONBOARDING, "Hosts", Icons.Rounded.Cloud)
+
 class MainActivity : ComponentActivity() {
+    private var homeRequests by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -57,88 +106,67 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             KairoTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    KairoRootShell(repo = repo)
+                ShellWallpaper {
+                    KairoRootShell(repo = repo, homeRequests = homeRequests)
                 }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasCategory(Intent.CATEGORY_HOME)) homeRequests++
+    }
 }
 
 @Composable
-private fun KairoRootShell(repo: KairoRepository) {
+private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
     val navController = rememberNavController()
-    val connectionState by repo.connectionState.collectAsStateWithLifecycle()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
-
-    val startDest = if (connectionState is ConnectionState.Connected) {
-        Routes.HOME
-    } else {
-        Routes.ONBOARDING
+    val startDest = remember {
+        if (repo.connectionState.value is ConnectionState.Connected) Routes.HOME else Routes.ONBOARDING
     }
 
-    val showBottomBar = currentRoute in setOf(
-        Routes.HOME,
-        Routes.TERMINAL,
-        Routes.FILES,
-        Routes.SYSTEM,
-    )
+    fun openTopLevel(route: String) {
+        if (navController.currentDestination?.route == route) return
+        navController.navigate(route) {
+            popUpTo(Routes.HOME) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    LaunchedEffect(homeRequests) {
+        if (homeRequests > 0 && repo.connectionState.value is ConnectionState.Connected) {
+            openTopLevel(Routes.HOME)
+        }
+    }
+
+    val dock = when (currentRoute) {
+        Routes.HOME -> listOf(terminalItem, filesItem, switcherItem, hostsItem)
+        Routes.TERMINAL, Routes.FILES, Routes.CONTROL, Routes.SWITCHER ->
+            listOf(homeItem, terminalItem, filesItem, controlItem)
+        else -> emptyList()
+    }
+    val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     Scaffold(
+        modifier = Modifier.fillMaxSize().imePadding(),
+        containerColor = Color.Transparent,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            if (showBottomBar) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = currentRoute == Routes.HOME,
-                        onClick = {
-                            navController.navigate(Routes.HOME) {
-                                launchSingleTop = true
-                            }
-                        },
-                        icon = { Icon(Icons.Rounded.Apps, contentDescription = "Home") },
-                        label = { Text("Home") },
-                    )
-                    NavigationBarItem(
-                        selected = currentRoute == Routes.TERMINAL,
-                        onClick = {
-                            navController.navigate(Routes.TERMINAL) {
-                                launchSingleTop = true
-                            }
-                        },
-                        icon = { Icon(Icons.Rounded.Terminal, contentDescription = "Terminal") },
-                        label = { Text("Terminal") },
-                    )
-                    NavigationBarItem(
-                        selected = currentRoute == Routes.FILES,
-                        onClick = {
-                            navController.navigate(Routes.FILES) {
-                                launchSingleTop = true
-                            }
-                        },
-                        icon = { Icon(Icons.Rounded.Folder, contentDescription = "Files") },
-                        label = { Text("Files") },
-                    )
-                    NavigationBarItem(
-                        selected = currentRoute == Routes.SYSTEM,
-                        onClick = {
-                            navController.navigate(Routes.SYSTEM) {
-                                launchSingleTop = true
-                            }
-                        },
-                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "System") },
-                        label = { Text("System") },
-                    )
-                }
+            if (dock.isNotEmpty() && !keyboardOpen) {
+                ShellDock(dock, currentRoute, ::openTopLevel)
             }
         },
     ) { innerPadding ->
         NavHost(
             navController = navController,
             startDestination = startDest,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
+            modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding),
         ) {
             composable(Routes.ONBOARDING) {
                 OnboardingScreen(
@@ -146,6 +174,10 @@ private fun KairoRootShell(repo: KairoRepository) {
                     onConnected = {
                         navController.navigate(Routes.HOME) {
                             popUpTo(Routes.ONBOARDING) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                        listOf(Routes.TERMINAL, Routes.FILES, Routes.CONTROL, Routes.SWITCHER).forEach {
+                            navController.clearBackStack(it)
                         }
                     },
                 )
@@ -153,51 +185,96 @@ private fun KairoRootShell(repo: KairoRepository) {
             composable(Routes.HOME) {
                 HomeScreen(
                     repo = repo,
-                    onOpenSurface = { surfaceId ->
-                        navController.navigate(Routes.surface(surfaceId))
-                    },
-                    onOpenOnboarding = {
-                        navController.navigate(Routes.ONBOARDING)
-                    },
-                    onOpenTerminal = {
-                        navController.navigate(Routes.TERMINAL)
-                    },
-                    onOpenFiles = {
-                        navController.navigate(Routes.FILES)
-                    },
-                    onOpenSystem = {
-                        navController.navigate(Routes.SYSTEM)
-                    },
+                    onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
+                    onOpenOnboarding = { openTopLevel(Routes.ONBOARDING) },
+                    onOpenTerminal = { openTopLevel(Routes.TERMINAL) },
+                    onOpenFiles = { openTopLevel(Routes.FILES) },
+                    onOpenControlCenter = { openTopLevel(Routes.CONTROL) },
+                    onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
+                )
+            }
+            composable(Routes.SWITCHER) {
+                AppSwitcherScreen(
+                    repo = repo,
+                    onBack = { navController.popBackStack() },
+                    onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
                 )
             }
             composable(
                 route = Routes.SURFACE,
                 arguments = listOf(navArgument("surfaceId") { type = NavType.StringType }),
             ) { entry ->
-                val surfaceId = Uri.decode(entry.arguments?.getString("surfaceId").orEmpty())
                 RemoteSurfaceScreen(
-                    surfaceId = surfaceId,
+                    surfaceId = entry.arguments?.getString("surfaceId").orEmpty(),
                     repo = repo,
                     onBack = { navController.popBackStack() },
                 )
             }
             composable(Routes.TERMINAL) {
-                TerminalScreen(
-                    repo = repo,
-                    onBack = { navController.popBackStack() },
-                )
+                TerminalScreen(repo = repo, onBack = { navController.popBackStack() })
             }
             composable(Routes.FILES) {
-                FilesScreen(
+                FilesScreen(repo = repo, onBack = { navController.popBackStack() })
+            }
+            composable(Routes.CONTROL) {
+                ControlCenterScreen(
                     repo = repo,
                     onBack = { navController.popBackStack() },
+                    onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
+                    onOpenSettings = { navController.navigate(Routes.SYSTEM) },
+                    onOpenHosts = { openTopLevel(Routes.ONBOARDING) },
+                    onDisconnected = {
+                        navController.navigate(Routes.ONBOARDING) {
+                            popUpTo(Routes.HOME) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
             composable(Routes.SYSTEM) {
-                SystemScreen(
-                    repo = repo,
-                    onBack = { navController.popBackStack() },
-                )
+                SystemScreen(repo = repo, onBack = { navController.popBackStack() })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShellDock(items: List<DockItem>, currentRoute: String?, onNavigate: (String) -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        FrostedPanel(Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
+            Row(Modifier.selectableGroup().padding(5.dp)) {
+                items.forEach { item ->
+                    val selected = currentRoute == item.route
+                    val shape = RoundedCornerShape(17.dp)
+                    val colors = MaterialTheme.colorScheme
+                    val color = if (selected) colors.onSecondaryContainer else colors.onSurface
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 54.dp)
+                            .clip(shape)
+                            .background(if (selected) colors.secondaryContainer else Color.Transparent)
+                            .selectable(selected, onClick = { onNavigate(item.route) }, role = Role.Tab)
+                            .padding(horizontal = 2.dp, vertical = 5.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(item.icon, contentDescription = null, tint = color)
+                        Text(
+                            item.label,
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = color,
+                        )
+                    }
+                }
             }
         }
     }

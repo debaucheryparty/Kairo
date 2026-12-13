@@ -5,18 +5,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -29,8 +34,12 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -40,15 +49,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +68,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -66,7 +79,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
@@ -75,16 +87,16 @@ import dev.kairo.mobile.core.probeTls
 import dev.kairo.mobile.core.provisionAgentViaSsh
 import dev.kairo.mobile.data.HostProfile
 import dev.kairo.mobile.data.normalizedTlsSha256
+import java.net.URI
+import java.text.DateFormat
+import java.util.Date
+import java.util.UUID
 import kotlinx.coroutines.launch
 import uniffi.kairo_client_ffi.FfiProvisionOptions
 import uniffi.kairo_client_ffi.FfiProvisionResult
 import uniffi.kairo_client_ffi.FfiSshHostKeyInfo
 import uniffi.kairo_client_ffi.FfiSshRequest
 import uniffi.kairo_client_ffi.FfiTlsProbeInfo
-import java.net.URI
-import java.text.DateFormat
-import java.util.Date
-import java.util.UUID
 
 private const val TAB_SAVED = 0
 private const val TAB_DIRECT = 1
@@ -99,7 +111,7 @@ private const val STEP_DONE = 4
 private const val AUTH_KEY = 0
 private const val AUTH_PASSWORD = 1
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun OnboardingScreen(
     repo: KairoRepository,
@@ -112,7 +124,10 @@ fun OnboardingScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            CenterAlignedTopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
                 title = {
                     Text(if (onEnterKairoOs != null) "Kairo Gateway" else "Connect to Kairo")
                 },
@@ -129,7 +144,9 @@ fun OnboardingScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
         ) {
             val connected = connectionState as? ConnectionState.Connected
             if (connected != null && onEnterKairoOs != null) {
@@ -139,6 +156,7 @@ fun OnboardingScreen(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
@@ -156,7 +174,7 @@ fun OnboardingScreen(
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onEnterKairoOs) {
                                 Text("Enter Kairo OS")
                             }
@@ -169,7 +187,11 @@ fun OnboardingScreen(
                     }
                 }
             }
-            TabRow(selectedTabIndex = selectedTab) {
+            PrimaryTabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                contentColor = MaterialTheme.colorScheme.primary,
+            ) {
                 Tab(
                     selected = selectedTab == TAB_SAVED,
                     onClick = { selectedTab = TAB_SAVED },
@@ -336,12 +358,12 @@ private fun SavedProfileCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = !busy, onClick = onConnect),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 2.dp,
+    ElevatedCard(
+        onClick = onConnect,
+        enabled = !busy,
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -410,12 +432,13 @@ private fun SavedProfileCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddCloud: () -> Unit, onAddSsh: () -> Unit) {
-    Surface(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 1.dp,
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -429,7 +452,7 @@ private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddCloud: () -> Unit, onA
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(onClick = onAddDirect) { Text("Direct") }
                 Button(onClick = onAddCloud) { Text("Cloud API") }
                 OutlinedButton(onClick = onAddSsh) { Text("SSH") }
@@ -789,11 +812,12 @@ private fun TrustChoiceRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onSelect)
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = onSelect)
+        RadioButton(selected = selected, onClick = null)
         Spacer(Modifier.width(4.dp))
         Column {
             Text(choice.label, style = MaterialTheme.typography.bodyMedium)
@@ -1224,7 +1248,15 @@ private fun SshProvisionTab(
 @Composable
 private fun StepIndicator(step: Int) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics {
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = step.toFloat(),
+                    range = STEP_HOST.toFloat()..STEP_DONE.toFloat(),
+                    steps = STEP_DONE - STEP_HOST - 1,
+                )
+            },
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         (STEP_HOST..STEP_DONE).forEach { index ->
@@ -1247,10 +1279,10 @@ private fun StepIndicator(step: Int) {
 
 @Composable
 private fun FingerprintBlock(key: FfiSshHostKeyInfo) {
-    Surface(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.small,
-        tonalElevation = 2.dp,
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
@@ -1289,10 +1321,10 @@ private fun FingerprintBlock(key: FfiSshHostKeyInfo) {
 
 @Composable
 private fun ProvisionResultCard(result: FfiProvisionResult) {
-    Surface(
+    ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = 2.dp,
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -1338,7 +1370,6 @@ private fun ProvisionResultCard(result: FfiProvisionResult) {
                                 .padding(8.dp),
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
                         )
                     }
                 }

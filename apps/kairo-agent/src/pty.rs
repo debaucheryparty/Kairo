@@ -149,17 +149,7 @@ impl PtyManager {
             })
             .map_err(|e| PtyError::SpawnFailed(e.to_string()))?;
 
-        let default_shell = if cfg!(windows) {
-            "cmd.exe".to_string()
-        } else {
-            std::env::var("SHELL").unwrap_or_else(|_| {
-                if Path::new("/bin/bash").exists() {
-                    "/bin/bash".to_string()
-                } else {
-                    "/bin/sh".to_string()
-                }
-            })
-        };
+        let default_shell = kairo_discovery::default_shell();
         let shell_cmd = shell.unwrap_or(&default_shell);
 
         let (program, scope_args, scope_unit) = build_pty_scope_command(shell_cmd, PTY_TASKS_MAX);

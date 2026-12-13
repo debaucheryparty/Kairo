@@ -246,10 +246,10 @@ impl Session {
         }
         let metrics = Arc::new(MetricsCollector::new());
         let process = Arc::new(ProcessManager::new());
-        let system = Arc::new(SystemManager::new());
         let bridge = Arc::new(PlatformBridge::from_profile(
             &core.system().profile().clone(),
         ));
+        let system = Arc::new(SystemManager::with_bridge(Arc::clone(&bridge)));
         let session_id = KairoId::new();
         let authenticated_actor = session_id.to_string();
         let principal = ActorPrincipal::for_session(

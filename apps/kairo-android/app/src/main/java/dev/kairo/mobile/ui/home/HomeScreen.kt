@@ -9,36 +9,47 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Pause
@@ -50,22 +61,19 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Timeline
-import androidx.compose.material.icons.rounded.Wifi
-import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,37 +92,40 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.theme.FrostedPanel
+import dev.kairo.mobile.ui.theme.ShellSquircle
+import dev.kairo.mobile.ui.theme.ShellTopBar
+import dev.kairo.mobile.ui.theme.hostPlatform
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.kairo_client_ffi.FfiLinuxApp
 import uniffi.kairo_client_ffi.FfiMediaPlayerInfo
 import uniffi.kairo_client_ffi.FfiNotificationInfo
 import uniffi.kairo_client_ffi.FfiRemoteSurface
 import uniffi.kairo_client_ffi.FfiSystemMetrics
-import uniffi.kairo_client_ffi.FfiSystemProfile
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
 
-/**
- * Kairo mobile home — a Launcher3-inspired surface for a remote Linux host.
- *
- * Everything is drawn with Jetpack Compose + Material 3 (no WebView): a live
- * connection/telemetry pill, quick workspace launchers, a media mini player, a
- * collapsible notification tray, the pinned-app dock, the running-surface
- * multitasking switcher and a searchable all-applications drawer.
- *
- * Surface thumbnails are decoded locally from cached `raw_rgba` frames; the full
- * streaming player lives in [dev.kairo.mobile.ui.surface.RemoteSurfaceScreen].
- */
+private data class HomeTool(val name: String, val icon: ImageVector, val open: () -> Unit)
+
 @Composable
 fun HomeScreen(
     repo: KairoRepository,
@@ -122,404 +133,284 @@ fun HomeScreen(
     onOpenOnboarding: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenFiles: () -> Unit,
-    onOpenSystem: () -> Unit,
+    onOpenControlCenter: () -> Unit,
+    onOpenSwitcher: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-
-    val connectionState by repo.connectionState.collectAsStateWithLifecycle()
+    val focus = LocalFocusManager.current
+    val connection by repo.connectionState.collectAsStateWithLifecycle()
     val apps by repo.apps.collectAsStateWithLifecycle()
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val metrics by repo.metrics.collectAsStateWithLifecycle()
-    val notifications by repo.notifications.collectAsStateWithLifecycle()
-    val mediaPlayers by repo.mediaPlayers.collectAsStateWithLifecycle()
-    val pinnedAppIds by repo.pinnedAppIds.collectAsStateWithLifecycle()
-    val snapshots by repo.latestSnapshotBySurface.collectAsStateWithLifecycle()
+    val pinned by repo.pinnedAppIds.collectAsStateWithLifecycle()
+    val connected = connection as? ConnectionState.Connected
 
     var query by rememberSaveable { mutableStateOf("") }
-    var trayExpanded by rememberSaveable { mutableStateOf(false) }
+    var category by rememberSaveable { mutableStateOf<String?>(null) }
     var launchingAppId by remember { mutableStateOf<String?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
 
-    val connected = connectionState as? ConnectionState.Connected
-    val handshake = connected?.handshake
-    val profile = handshake?.systemProfile
+    val tools = listOf(
+        HomeTool("Terminal", Icons.Rounded.Terminal, onOpenTerminal),
+        HomeTool("Files", Icons.Rounded.Folder, onOpenFiles),
+        HomeTool("Control Center", Icons.Rounded.Dashboard, onOpenControlCenter),
+        HomeTool("Hosts", Icons.Rounded.Cloud, onOpenOnboarding),
+    )
 
-    val orderedApps = remember(apps) { apps.sortedBy { it.name.lowercase(Locale.US) } }
-    val pinnedApps = remember(orderedApps, pinnedAppIds) { orderedApps.filter { it.appId in pinnedAppIds } }
-    val filteredApps = remember(orderedApps, query) {
-        val needle = query.trim()
-        if (needle.isEmpty()) {
-            orderedApps
-        } else {
-            orderedApps.filter { app ->
-                app.name.contains(needle, ignoreCase = true) ||
-                    app.genericName.contains(needle, ignoreCase = true) ||
-                    app.comment.contains(needle, ignoreCase = true) ||
-                    app.appId.contains(needle, ignoreCase = true) ||
-                    app.exec.contains(needle, ignoreCase = true) ||
-                    app.categories.any { it.contains(needle, ignoreCase = true) }
-            }
+    val orderedApps = remember(apps, pinned) {
+        apps.sortedWith(compareByDescending<FfiLinuxApp> { it.appId in pinned }.thenBy { it.name.lowercase() })
+    }
+    val library = remember(orderedApps) { orderedApps.groupBy(::appCategory).toSortedMap() }
+    val selectedCategory = category?.takeIf { it in library }
+    val needle = query.trim()
+    val visibleTools = tools.filter { selectedCategory == null && it.name.contains(needle, ignoreCase = true) }
+    val visibleApps = remember(orderedApps, library, selectedCategory, needle) {
+        (selectedCategory?.let(library::get) ?: orderedApps).filter { app ->
+            listOf(app.name, app.genericName, app.comment, app.appId, app.exec).any {
+                it.contains(needle, ignoreCase = true)
+            } || app.categories.any { it.contains(needle, ignoreCase = true) }
         }
     }
 
-    fun report(error: Throwable) {
-        errorMessage = error.shortMessage()
+    LaunchedEffect(connected) {
+        if (connected != null) repo.refreshHomeData()
     }
 
-    LaunchedEffect(connected != null) {
-        if (connected == null) return@LaunchedEffect
-        runCatching { repo.refreshHomeData() }.onFailure(::report)
-    }
-
-    val refresh: () -> Unit = {
-        scope.launch { runCatching { repo.refreshHomeData() }.onFailure(::report) }
-    }
-
-    val disconnect: () -> Unit = {
+    fun openApp(app: FfiLinuxApp) {
+        focus.clearFocus()
+        if (app.isTerminal) {
+            onOpenTerminal()
+            return
+        }
+        if (launchingAppId != null || connected == null) return
+        launchingAppId = app.appId
+        error = null
         scope.launch {
-            runCatching { repo.disconnect() }.onFailure(::report)
-            onOpenOnboarding()
-        }
-    }
-
-    val launchApp: (FfiLinuxApp) -> Unit = { app ->
-        if (launchingAppId == null) {
-            scope.launch {
-                launchingAppId = app.appId
-                runCatching { repo.launchApp(app.appId, app.exec) }
-                    .onSuccess { result ->
-                        val surfaceId = result.surfaceId.takeIf { it.isNotBlank() }
-                            ?: runCatching {
-                                repo.listSurfaces().firstOrNull { it.appId == app.appId }?.surfaceId
-                            }.getOrNull()
-                        if (surfaceId != null) {
-                            onOpenSurface(surfaceId)
-                        } else {
-                            errorMessage = "${app.name} started, but the host reported no surface."
-                        }
-                    }
-                    .onFailure(::report)
+            try {
+                val existingIds = repo.surfaces.value.mapTo(mutableSetOf()) { it.surfaceId }
+                val result = repo.launchApp(app.appId, app.exec)
+                val surfaceId = result.surfaceId.takeIf { it.isNotBlank() }
+                    ?: scope.awaitRemoteWindow(repo, app, result.processId, result.state, existingIds)
+                if (repo.connectionState.value == connected) onOpenSurface(surfaceId)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                error = failure.shortMessage()
+            } finally {
                 launchingAppId = null
             }
         }
     }
 
-    val togglePin: (String) -> Unit = { appId ->
-        scope.launch { runCatching { repo.togglePinnedApp(appId) }.onFailure(::report) }
-    }
-
-    val openSurface: (FfiRemoteSurface) -> Unit = { surface ->
-        scope.launch {
-            runCatching { repo.focusSurface(surface.surfaceId) }.onFailure(::report)
-            onOpenSurface(surface.surfaceId)
-        }
-    }
-
-    val closeSurface: (String) -> Unit = { surfaceId ->
-        scope.launch { runCatching { repo.closeSurface(surfaceId) }.onFailure(::report) }
-    }
-
-    val dismissNotification: (String) -> Unit = { id ->
-        scope.launch { runCatching { repo.closeNotification(id) }.onFailure(::report) }
-    }
-
-    val mediaControl: (String, String) -> Unit = { playerId, action ->
-        scope.launch { runCatching { repo.mediaControl(playerId, action) }.onFailure(::report) }
-    }
-
-    // Decode the newest cached RGBA frame for each surface into a thumbnail.
-    // The snapshot record type belongs to the repository, so it is only ever
-    // accessed here where its type is inferred from the StateFlow.
-    val previewFor: @Composable (String) -> ImageBitmap? = { surfaceId ->
-        val frame = snapshots[surfaceId]
-        val preview by produceState<ImageBitmap?>(initialValue = null, frame) {
-            value = withContext(Dispatchers.Default) {
-                frame?.let {
-                    decodeRgbaPreview(
-                        codec = it.codec,
-                        width = it.width.toLong(),
-                        height = it.height.toLong(),
-                        bytes = it.data,
-                    )
-                }
-            }
-        }
-        preview
-    }
-
-    val frameLabelFor: (String) -> String? = { surfaceId ->
-        snapshots[surfaceId]?.let { "${it.width}×${it.height} · ${it.codec}" }
-    }
-
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 88.dp),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    Box(
+        Modifier.fillMaxSize().windowInsetsPadding(
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+        ),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            BrandHeader(connected = connected != null, appCount = orderedApps.size)
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            ConnectionTelemetryCard(
-                connected = connected != null,
-                hostName = connected?.profile?.name,
-                endpoint = connected?.profile?.endpoint,
-                profile = profile,
-                agentId = handshake?.agentId,
-                metrics = metrics,
-                onRefresh = refresh,
-                onDisconnect = disconnect,
-                onConnect = onOpenOnboarding,
-            )
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            QuickWorkspaceRow(
-                onOpenTerminal = onOpenTerminal,
-                onOpenFiles = onOpenFiles,
-                onOpenSystem = onOpenSystem,
-                onOpenOnboarding = onOpenOnboarding,
-            )
-        }
-
-        errorMessage?.let { message ->
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                ErrorBanner(message = message, onDismiss = { errorMessage = null })
-            }
-        }
-
-        if (mediaPlayers.isNotEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                MediaSection(players = mediaPlayers, onControl = mediaControl)
-            }
-        }
-
-        if (notifications.isNotEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                NotificationTray(
-                    notifications = notifications,
-                    expanded = trayExpanded,
-                    onToggle = { trayExpanded = !trayExpanded },
-                    onDismiss = dismissNotification,
-                )
-            }
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            PinnedDock(
-                apps = pinnedApps,
-                launchingAppId = launchingAppId,
-                onLaunch = launchApp,
-                onTogglePin = togglePin,
-            )
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            SurfaceSwitcher(
-                surfaces = surfaces,
-                previewFor = previewFor,
-                frameLabelFor = frameLabelFor,
-                onOpen = openSurface,
-                onClose = closeSurface,
-            )
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            DrawerHeader(
-                query = query,
-                onQueryChange = { query = it },
-                totalApps = orderedApps.size,
-                shownApps = filteredApps.size,
-            )
-        }
-
-        if (filteredApps.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                EmptyApps(query = query, hasApps = orderedApps.isNotEmpty())
-            }
-        } else {
-            items(items = filteredApps, span = { GridItemSpan(1) }) { app ->
-                AppGridCell(
-                    app = app,
-                    pinned = app.appId in pinnedAppIds,
-                    launching = launchingAppId == app.appId,
-                    onLaunch = { launchApp(app) },
-                    onTogglePin = { togglePin(app.appId) },
-                )
-            }
-        }
-
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Text(
-                text = "Long-press an app to pin it · tap to launch on the host",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp, bottom = 8.dp),
-            )
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Header & connection telemetry
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun BrandHeader(connected: Boolean, appCount: Int) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "Kairo",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = if (appCount > 0) "$appCount host applications" else "Mobile Linux workspace",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Icon(
-            imageVector = if (connected) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
-            contentDescription = if (connected) "Connected" else "Disconnected",
-            tint = if (connected) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
-    }
-}
-
-@Composable
-private fun ConnectionTelemetryCard(
-    connected: Boolean,
-    hostName: String?,
-    endpoint: String?,
-    profile: FfiSystemProfile?,
-    agentId: String?,
-    metrics: FfiSystemMetrics?,
-    onRefresh: () -> Unit,
-    onDisconnect: () -> Unit,
-    onConnect: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(4),
+            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .background(
-                            brush = Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    MaterialTheme.colorScheme.secondary,
-                                ),
-                            ),
-                            shape = RoundedCornerShape(13.dp),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Computer,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                    )
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                HostIsland(
+                    connected = connected,
+                    metrics = metrics,
+                    windows = surfaces.size,
+                    onClick = if (connected == null) onOpenOnboarding else onOpenSwitcher,
+                )
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Spotlight(query, onChange = {
+                    query = it
+                    category = null
+                })
+            }
+            error?.let { message ->
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ErrorBanner(message) { error = null }
                 }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (connected) hostLabel(hostName, profile) else "No host connected",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (connected) hostSubtitle(profile, agentId, endpoint) else "Pick a Linux host to stream from",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                ConnectionStatusDot(connected = connected)
-
-                if (connected) {
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh host telemetry")
+            }
+            items(visibleTools, key = { "tool:${it.name}" }) { tool ->
+                HomeIcon(tool.name, onOpen = tool.open, icon = { Badge(tool.name, tool.icon) })
+            }
+            if (needle.isBlank() && library.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "App Library",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (selectedCategory != null) {
+                            TextButton(onClick = { category = null }) { Text("Show all") }
+                        }
                     }
-                    IconButton(onClick = onDisconnect) {
-                        Icon(
-                            Icons.Rounded.PowerSettingsNew,
-                            contentDescription = "Disconnect from host",
-                            tint = MaterialTheme.colorScheme.error,
+                }
+                items(library.entries.toList(), key = { "category:${it.key}" }, span = { GridItemSpan(2) }) { group ->
+                    CategoryCard(group.key, group.value, selectedCategory == group.key) {
+                        focus.clearFocus()
+                        category = group.key.takeUnless { it == selectedCategory }
+                    }
+                }
+            }
+            if (visibleApps.isNotEmpty() || visibleTools.isEmpty() || needle.isBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        selectedCategory ?: if (needle.isBlank()) "Remote apps" else "Search results",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (visibleApps.isEmpty() && (visibleTools.isEmpty() || needle.isBlank())) {
+                        Text(
+                            if (needle.isNotBlank()) "No matches for “$needle”"
+                            else if (connected == null) "Connect to a host to browse its apps."
+                            else "No apps reported by this host.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 5.dp),
                         )
                     }
                 }
             }
+            items(visibleApps, key = { "app:${it.appId}" }) { app ->
+                val isPinned = app.appId in pinned
+                HomeIcon(
+                    label = app.name,
+                    onOpen = { openApp(app) },
+                    enabled = connected != null && (launchingAppId == null || app.isTerminal),
+                    launching = launchingAppId == app.appId,
+                    pinned = isPinned,
+                    onPin = {
+                        scope.launch {
+                            runCatching { repo.togglePinnedApp(app.appId) }
+                                .onFailure { error = it.shortMessage() }
+                        }
+                    },
+                    icon = { RemoteIcon(app) },
+                )
+            }
+        }
+    }
+}
 
-            if (connected && metrics != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+private suspend fun CoroutineScope.awaitRemoteWindow(
+    repo: KairoRepository,
+    app: FfiLinuxApp,
+    processId: String,
+    launchState: String,
+    previousIds: Set<String>,
+): String {
+    val exitMessage = "${app.name} exited before opening a window."
+    if (launchState.lowercase() in setOf("exited", "failed", "zombie")) error(exitMessage)
+
+    fun findWindow(windows: List<FfiRemoteSurface>): String? =
+        windows.firstOrNull {
+            it.appId == app.appId && it.surfaceId.isNotBlank() && it.surfaceId !in previousIds
+        }?.surfaceId
+
+    val outcome = CompletableDeferred<String>()
+    val events = launch {
+        val windows = repo.surfaces.first { findWindow(it) != null }
+        findWindow(windows)?.let { outcome.complete(it) }
+    }
+    val probe = launch {
+        while (!outcome.isCompleted) {
+            val windows = remoteProbe { repo.listSurfaces() }
+            findWindow(windows.orEmpty())?.let {
+                outcome.complete(it)
+                return@launch
+            }
+            if (processId.isNotBlank()) {
+                val processes = remoteProbe { repo.listProcesses() }
+                if (processes != null && processes.none {
+                        it.processId == processId && it.status !in setOf("exited", "failed", "zombie")
+                    }
                 ) {
-                    MetricPill(
-                        icon = Icons.Rounded.Speed,
-                        label = "CPU",
-                        value = formatPercent(metrics.cpuUsagePercent),
-                        progress = (metrics.cpuUsagePercent / 100f).coerceIn(0f, 1f),
-                    )
-                    MetricPill(
-                        icon = Icons.Rounded.Memory,
-                        label = "RAM",
-                        value = "${formatBytes(metrics.memoryUsedBytes)} / ${formatBytes(metrics.memoryTotalBytes)}",
-                        progress = memoryFraction(metrics),
-                    )
-                    MetricPill(
-                        icon = Icons.Rounded.Timeline,
-                        label = "Load 1m",
-                        value = formatLoad(metrics.load1m),
-                    )
-                    MetricPill(
-                        icon = Icons.Rounded.Timeline,
-                        label = "Uptime",
-                        value = formatUptime(metrics.uptimeSeconds),
-                    )
+                    // A window event can arrive while the process request is in flight.
+                    val window = findWindow(repo.surfaces.value)
+                        ?: findWindow(remoteProbe { repo.listSurfaces() }.orEmpty())
+                    if (window != null) outcome.complete(window)
+                    else outcome.completeExceptionally(IllegalStateException(exitMessage))
+                    return@launch
                 }
             }
+            delay(180)
+        }
+    }
+    // Repository RPCs are blocking native calls on IO. Cancel the probes without
+    // making navigation or the timeout wait for an in-flight request to return.
+    return try {
+        withTimeoutOrNull(3_500L) { outcome.await() }
+            ?: error("${app.name} did not open a remote window in time.")
+    } finally {
+        events.cancel()
+        probe.cancel()
+    }
+}
 
-            if (!connected) {
-                FilledTonalButton(onClick = onConnect) {
-                    Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Connect to a host")
+private suspend fun <T> remoteProbe(request: suspend () -> T): T? =
+    try {
+        request()
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (_: Exception) {
+        null
+    }
+
+@Composable
+private fun HostIsland(
+    connected: ConnectionState.Connected?,
+    metrics: FfiSystemMetrics?,
+    windows: Int,
+    onClick: () -> Unit,
+) {
+    val profile = connected?.handshake?.systemProfile
+    val platform = hostPlatform(profile)
+    val hostName = connected?.profile?.name?.takeIf { it.isNotBlank() } ?: platform.label
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+        shape = RoundedCornerShape(32.dp),
+        color = colors.inverseSurface,
+        contentColor = colors.inverseOnSurface,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(platform.icon, contentDescription = null, modifier = Modifier.size(23.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (connected == null) "Connect a host" else hostName,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val cpuRam = metrics?.let {
+                    "CPU ${formatPercent(it.cpuUsagePercent)} · RAM ${formatPercent(memoryFraction(it) * 100)}"
+                }
+                Text(
+                    if (connected == null) "Remote workspace" else listOfNotNull(platform.label, cpuRam).joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            if (connected != null) {
+                Surface(shape = CircleShape, color = colors.inverseOnSurface.copy(alpha = 0.16f)) {
+                    Row(
+                        Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.ViewCarousel, "Open App Switcher", Modifier.size(16.dp))
+                        Text(windows.toString(), style = MaterialTheme.typography.labelMedium, color = colors.inverseOnSurface)
+                    }
                 }
             }
         }
@@ -527,154 +418,384 @@ private fun ConnectionTelemetryCard(
 }
 
 @Composable
-private fun ConnectionStatusDot(connected: Boolean) {
-    Box(
-        modifier = Modifier
-            .size(9.dp)
-            .background(
-                color = if (connected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.error
-                },
-                shape = CircleShape,
-            ),
+private fun Spotlight(query: String, onChange: (String) -> Unit) {
+    val focus = LocalFocusManager.current
+    val colors = MaterialTheme.colorScheme
+    val fill = colors.surfaceContainerHigh.copy(alpha = 0.88f)
+    TextField(
+        value = query,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        shape = CircleShape,
+        label = { Text("Spotlight") },
+        placeholder = { Text("Search apps and tools") },
+        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+        trailingIcon = if (query.isEmpty()) null else {
+            { IconButton(onClick = { onChange("") }) { Icon(Icons.Rounded.Close, "Clear search") } }
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = fill,
+            unfocusedContainerColor = fill,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+        ),
     )
 }
 
+private fun appCategory(app: FfiLinuxApp): String {
+    val categories = app.categories.map { it.lowercase() }.toSet()
+    val kind = app.appKind.trim().lowercase()
+    return when {
+        app.isTerminal || kind == "terminal" || "development" in categories -> "Developer Tools"
+        "game" in categories -> "Games"
+        categories.any { it in setOf("audiovideo", "audio", "video", "graphics") } -> "Media & Design"
+        "network" in categories -> "Internet"
+        categories.any { it in setOf("office", "education", "science") } -> "Productivity"
+        else -> "Utilities"
+    }
+}
+
 @Composable
-private fun MetricPill(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    progress: Float? = null,
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
+private fun CategoryCard(name: String, apps: List<FfiLinuxApp>, selected: Boolean, onClick: () -> Unit) {
+    FrostedPanel(onClick = onClick) {
         Column(
-            modifier = Modifier
-                .width(118.dp)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            Modifier.fillMaxWidth().padding(11.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(13.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                apps.take(3).forEach { app ->
+                    Box(Modifier.size(29.dp)) { RemoteIcon(app) }
+                }
             }
             Text(
-                text = value,
+                name,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                fontWeight = FontWeight.SemiBold,
             )
-            if (progress != null) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp),
-                )
+            Text(
+                if (selected) "Selected · ${apps.size} apps" else "${apps.size} apps",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HomeIcon(
+    label: String,
+    onOpen: () -> Unit,
+    enabled: Boolean = true,
+    launching: Boolean = false,
+    pinned: Boolean = false,
+    onPin: (() -> Unit)? = null,
+    icon: @Composable () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(ShellSquircle)
+            .combinedClickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onOpen,
+                onLongClick = onPin,
+                onLongClickLabel = if (pinned) "Unpin $label" else "Pin $label",
+            )
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(Modifier.widthIn(max = 64.dp).fillMaxWidth().heightIn(min = 48.dp).aspectRatio(1f)) {
+            icon()
+            if (pinned && !launching) {
+                Surface(modifier = Modifier.align(Alignment.TopEnd), shape = CircleShape) {
+                    Icon(Icons.Rounded.PushPin, "Pinned", Modifier.padding(3.dp).size(10.dp))
+                }
+            }
+            if (launching) {
+                Box(
+                    Modifier.matchParentSize().clip(ShellSquircle).background(Color.Black.copy(alpha = 0.48f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color.White, strokeWidth = 2.dp)
+                }
+            }
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun RemoteIcon(app: FfiLinuxApp) {
+    val artwork by produceState<ImageBitmap?>(null, app.iconPng) {
+        value = withContext(Dispatchers.Default) {
+            if (app.iconPng.isEmpty()) null else runCatching {
+                BitmapFactory.decodeByteArray(app.iconPng, 0, app.iconPng.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Badge(app.name, vector = if (app.isTerminal) Icons.Rounded.Terminal else null, artwork = artwork)
+}
+
+private val badgeColors = listOf(
+    Color(0xFF197F82) to Color(0xFF10475C),
+    Color(0xFF525CCB) to Color(0xFF323784),
+    Color(0xFFAB4784) to Color(0xFF6E265C),
+    Color(0xFF2873BB) to Color(0xFF214B80),
+    Color(0xFF4D7F43) to Color(0xFF34512F),
+)
+
+@Composable
+private fun Badge(label: String, vector: ImageVector?, artwork: ImageBitmap? = null) {
+    val (top, bottom) = badgeColors[Math.floorMod(label.hashCode(), badgeColors.size)]
+    Box(
+        Modifier.fillMaxSize().clip(ShellSquircle).background(Brush.linearGradient(listOf(top, bottom))),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            artwork != null -> Image(artwork, null, Modifier.fillMaxSize(0.70f), contentScale = ContentScale.Fit)
+            vector != null -> Icon(vector, null, Modifier.fillMaxSize(0.48f), tint = Color.White)
+            else -> Text(
+                label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppSwitcherScreen(repo: KairoRepository, onBack: () -> Unit, onOpenSurface: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val surfaces by repo.surfaces.collectAsStateWithLifecycle()
+    val snapshots by repo.latestSnapshotBySurface.collectAsStateWithLifecycle()
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(repo) { remoteProbe { repo.listSurfaces() } }
+
+    Scaffold(
+        containerColor = Color.Transparent,
+        topBar = { ShellTopBar("App Switcher", onBack) },
+    ) { padding ->
+        LazyColumn(
+            Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            error?.let { message -> item { ErrorBanner(message) { error = null } } }
+            if (surfaces.isEmpty()) {
+                item { EmptyPanel("No open windows", "Launch a remote app from Home to see it here.") }
+            } else {
+                item {
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val cardWidth = (maxWidth * 0.88f).coerceAtMost(520.dp)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(surfaces, key = { it.surfaceId }) { surface ->
+                                val frame = snapshots[surface.surfaceId]
+                                val preview by produceState<ImageBitmap?>(null, frame) {
+                                    value = withContext(Dispatchers.Default) {
+                                        frame?.let { decodeRgbaPreview(it.codec, it.width.toLong(), it.height.toLong(), it.data) }
+                                    }
+                                }
+                                WindowCard(
+                                    surface = surface,
+                                    preview = preview,
+                                    modifier = Modifier.width(cardWidth),
+                                    onOpen = { onOpenSurface(surface.surfaceId) },
+                                    onClose = {
+                                        scope.launch {
+                                            runCatching {
+                                                check(repo.closeSurface(surface.surfaceId)) {
+                                                    "The host could not close this window."
+                                                }
+                                            }.onFailure { error = it.shortMessage() }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Quick workspace launch
-// ---------------------------------------------------------------------------
-
 @Composable
-private fun QuickWorkspaceRow(
-    onOpenTerminal: () -> Unit,
-    onOpenFiles: () -> Unit,
-    onOpenSystem: () -> Unit,
-    onOpenOnboarding: () -> Unit,
+private fun WindowCard(
+    surface: FfiRemoteSurface,
+    preview: ImageBitmap?,
+    modifier: Modifier,
+    onOpen: () -> Unit,
+    onClose: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        QuickLaunchTile(
-            icon = Icons.Rounded.Terminal,
-            label = "Terminal",
-            onClick = onOpenTerminal,
-            modifier = Modifier.weight(1f),
-        )
-        QuickLaunchTile(
-            icon = Icons.Rounded.Folder,
-            label = "Files",
-            onClick = onOpenFiles,
-            modifier = Modifier.weight(1f),
-        )
-        QuickLaunchTile(
-            icon = Icons.Rounded.Settings,
-            label = "System",
-            onClick = onOpenSystem,
-            modifier = Modifier.weight(1f),
-        )
-        QuickLaunchTile(
-            icon = Icons.Rounded.SwapHoriz,
-            label = "Host",
-            onClick = onOpenOnboarding,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun QuickLaunchTile(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 1.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(vertical = 12.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+    val label = surface.title.ifBlank { surface.appId.ifBlank { "Remote window" } }
+    FrostedPanel(modifier) {
+        Column {
+            Surface(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier.fillMaxWidth().aspectRatio(1.9f)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (preview != null) {
+                        Image(preview, "Open $label", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    } else {
+                        Icon(Icons.Rounded.Computer, "Open $label", Modifier.size(42.dp))
+                    }
+                }
+            }
+            Row(
+                Modifier.padding(start = 14.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    label,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Rounded.Close, "Close $label")
+                }
+            }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Media mini player
-// ---------------------------------------------------------------------------
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ControlCenterScreen(
+    repo: KairoRepository,
+    onBack: () -> Unit,
+    onOpenSwitcher: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenHosts: () -> Unit,
+    onDisconnected: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val connection by repo.connectionState.collectAsStateWithLifecycle()
+    val surfaces by repo.surfaces.collectAsStateWithLifecycle()
+    val metrics by repo.metrics.collectAsStateWithLifecycle()
+    val players by repo.mediaPlayers.collectAsStateWithLifecycle()
+    val notifications by repo.notifications.collectAsStateWithLifecycle()
+    val connected = connection as? ConnectionState.Connected
+    val profile = connected?.handshake?.systemProfile
+    val platform = hostPlatform(profile)
+    var expanded by rememberSaveable { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    Scaffold(
+        containerColor = Color.Transparent,
+        topBar = {
+            ShellTopBar("Control Center", onBack) {
+                IconButton(onClick = { scope.launch { repo.refreshHomeData() } }, enabled = connected != null) {
+                    Icon(Icons.Rounded.Refresh, "Refresh host status")
+                }
+                IconButton(
+                    onClick = {
+                        scope.launch {
+                            runCatching { repo.disconnect() }
+                                .onSuccess { onDisconnected() }
+                                .onFailure { error = it.shortMessage() }
+                        }
+                    },
+                    enabled = connected != null,
+                ) {
+                    Icon(Icons.Rounded.PowerSettingsNew, "Disconnect from host")
+                }
+            }
+        },
+    ) { padding ->
+        LazyColumn(
+            Modifier.fillMaxSize().padding(padding),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            item {
+                Column(
+                    Modifier.widthIn(max = 660.dp).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    error?.let { ErrorBanner(it) { error = null } }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ControlTile(
+                            Modifier.weight(1f), platform.icon, "Hosts",
+                            if (connected == null) "Disconnected" else connected.profile.name.ifBlank { platform.label },
+                            onOpenHosts,
+                        )
+                        ControlTile(
+                            Modifier.weight(1f), Icons.Rounded.ViewCarousel, "App Switcher",
+                            "${surfaces.size} open", onOpenSwitcher,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ControlTile(
+                            Modifier.weight(1f), Icons.Rounded.Settings, "Host Settings",
+                            profile?.osName?.ifBlank { platform.label } ?: platform.label,
+                            onOpenSettings,
+                        )
+                        ControlTile(
+                            Modifier.weight(1f), Icons.Rounded.Dashboard, "Performance",
+                            metrics?.let { "CPU ${formatPercent(it.cpuUsagePercent)}" } ?: "Metrics unavailable",
+                            onOpenSettings,
+                        )
+                    }
+                    if (players.isEmpty()) EmptyPanel("Now Playing", "No active remote media.")
+                    else MediaSection(players) { playerId, action ->
+                        scope.launch {
+                            runCatching { repo.mediaControl(playerId, action) }.onFailure { error = it.shortMessage() }
+                        }
+                    }
+                    if (notifications.isEmpty()) EmptyPanel("Notifications", "No remote notifications.")
+                    else NotificationTray(notifications, expanded, { expanded = !expanded }) { id ->
+                        scope.launch {
+                            runCatching { repo.closeNotification(id) }.onFailure { error = it.shortMessage() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlTile(modifier: Modifier, icon: ImageVector, title: String, detail: String, onClick: () -> Unit) {
+    FrostedPanel(modifier.heightIn(min = 104.dp), onClick = onClick) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun EmptyPanel(title: String, detail: String) {
+    FrostedPanel(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
 
 @Composable
 private fun MediaSection(
@@ -684,7 +805,7 @@ private fun MediaSection(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionHeader(
             icon = Icons.Rounded.MusicNote,
-            title = "Now playing",
+            title = "Now Playing",
             trailing = if (players.size > 1) "${players.size} players" else null,
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -702,12 +823,7 @@ private fun MediaPlayerCard(
 ) {
     val playing = player.status.equals("playing", ignoreCase = true)
 
-    Surface(
-        modifier = Modifier.width(292.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
-    ) {
+    FrostedPanel(Modifier.width(280.dp)) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -819,17 +935,13 @@ private fun NotificationTray(
     onToggle: () -> Unit,
     onDismiss: (String) -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 1.dp,
-    ) {
+    FrostedPanel(Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.animateContentSize()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggle)
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Button, onClick = onToggle)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -954,264 +1066,11 @@ private fun NotificationCard(
                     )
                 }
             }
-            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = onDismiss) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Dismiss ${notification.appName} notification",
                     modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pinned dock
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun PinnedDock(
-    apps: List<FfiLinuxApp>,
-    launchingAppId: String?,
-    onLaunch: (FfiLinuxApp) -> Unit,
-    onTogglePin: (String) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionHeader(
-            icon = Icons.Rounded.PushPin,
-            title = "Pinned",
-            trailing = if (apps.isEmpty()) null else "${apps.size}",
-        )
-        if (apps.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Text(
-                    text = "Pin your most used host apps and they stay on this dock.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                )
-            }
-        } else {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                tonalElevation = 2.dp,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    apps.forEach { app ->
-                        PinnedAppButton(
-                            app = app,
-                            launching = launchingAppId == app.appId,
-                            onLaunch = { onLaunch(app) },
-                            onUnpin = { onTogglePin(app.appId) },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun PinnedAppButton(
-    app: FfiLinuxApp,
-    launching: Boolean,
-    onLaunch: () -> Unit,
-    onUnpin: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .width(64.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(onClick = onLaunch, onLongClick = onUnpin)
-            .padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Box(modifier = Modifier.size(44.dp)) {
-            AppIcon(app = app, modifier = Modifier.fillMaxSize())
-            if (launching) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black.copy(alpha = 0.45f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = Color.White,
-                    )
-                }
-            }
-        }
-        Text(
-            text = app.name,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Running surfaces / multitasking switcher
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun SurfaceSwitcher(
-    surfaces: List<FfiRemoteSurface>,
-    previewFor: @Composable (String) -> ImageBitmap?,
-    frameLabelFor: (String) -> String?,
-    onOpen: (FfiRemoteSurface) -> Unit,
-    onClose: (String) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionHeader(
-            icon = Icons.Rounded.Computer,
-            title = "Running surfaces",
-            trailing = if (surfaces.isEmpty()) null else "${surfaces.size}",
-        )
-        if (surfaces.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Text(
-                    text = "No remote windows are running. Launch an app to stream a Linux surface here.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                )
-            }
-        } else {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(items = surfaces) { surface ->
-                    SurfacePreviewCard(
-                        surface = surface,
-                        preview = previewFor(surface.surfaceId),
-                        frameLabel = frameLabelFor(surface.surfaceId),
-                        onOpen = { onOpen(surface) },
-                        onClose = { onClose(surface.surfaceId) },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SurfacePreviewCard(
-    surface: FfiRemoteSurface,
-    preview: ImageBitmap?,
-    frameLabel: String?,
-    onOpen: () -> Unit,
-    onClose: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier.width(204.dp),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(126.dp)
-                    .background(
-                        brush = Brush.linearGradient(
-                            listOf(
-                                MaterialTheme.colorScheme.surfaceContainerHighest,
-                                MaterialTheme.colorScheme.surfaceContainerLow,
-                            ),
-                        ),
-                    )
-                    .clickable(onClick = onOpen),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (preview != null) {
-                    Image(
-                        bitmap = preview,
-                        contentDescription = "Preview of ${surface.title}",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else {
-                    InitialBadge(
-                        seed = surface.appId,
-                        label = surface.title,
-                        modifier = Modifier.size(40.dp),
-                        icon = Icons.Rounded.Computer,
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.45f),
-                    ) {
-                        Text(
-                            text = surface.state.ifBlank { "live" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .size(28.dp)
-                        .background(Color.Black.copy(alpha = 0.4f), CircleShape),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close ${surface.title}",
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = surface.title.ifBlank { surface.appId },
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = frameLabel ?: "${surface.width}×${surface.height} · ${surface.backend}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1258,200 +1117,6 @@ private fun decodeRgbaPreview(
         Bitmap.createBitmap(pixels, outWidth, outHeight, Bitmap.Config.ARGB_8888)
     }.getOrNull()?.asImageBitmap()
 }
-
-// ---------------------------------------------------------------------------
-// All applications drawer
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun DrawerHeader(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    totalApps: Int,
-    shownApps: Int,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "Applications",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = if (query.isBlank()) "$totalApps" else "$shownApps / $totalApps",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        OutlinedTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            shape = CircleShape,
-            placeholder = { Text("Search applications") },
-            leadingIcon = {
-                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-            },
-            trailingIcon = {
-                if (query.isNotBlank()) {
-                    IconButton(onClick = { onQueryChange("") }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear search",
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun EmptyApps(query: String, hasApps: Boolean) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp),
-            )
-            Text(
-                text = when {
-                    query.isNotBlank() -> "No applications match \"$query\""
-                    hasApps -> "Applications are still loading"
-                    else -> "No applications reported by the host yet"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = "Refresh host telemetry to re-read the .desktop registry.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun AppGridCell(
-    app: FfiLinuxApp,
-    pinned: Boolean,
-    launching: Boolean,
-    onLaunch: () -> Unit,
-    onTogglePin: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(18.dp))
-            .combinedClickable(onClick = onLaunch, onLongClick = onTogglePin)
-            .padding(vertical = 8.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(modifier = Modifier.size(52.dp)) {
-            AppIcon(app = app, modifier = Modifier.fillMaxSize())
-
-            if (launching) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black.copy(alpha = 0.45f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = Color.White,
-                    )
-                }
-            }
-
-            if (pinned) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(16.dp)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape)
-                        .clickable(onClick = onTogglePin),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PushPin,
-                        contentDescription = "Unpin ${app.name}",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(10.dp),
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Text(
-            text = app.name,
-            style = MaterialTheme.typography.labelMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-    }
-}
-
-/** Host application icon, decoded from the `.desktop` icon PNG on the agent. */
-@Composable
-private fun AppIcon(app: FfiLinuxApp, modifier: Modifier = Modifier) {
-    val icon by produceState<ImageBitmap?>(initialValue = null, app.appId, app.iconPng.size) {
-        value = if (app.iconPng.isEmpty()) {
-            null
-        } else {
-            withContext(Dispatchers.Default) {
-                runCatching {
-                    BitmapFactory.decodeByteArray(app.iconPng, 0, app.iconPng.size)?.asImageBitmap()
-                }.getOrNull()
-            }
-        }
-    }
-
-    val bitmap = icon
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap,
-            contentDescription = app.name,
-            modifier = modifier.clip(RoundedCornerShape(14.dp)),
-            contentScale = ContentScale.Fit,
-        )
-    } else {
-        InitialBadge(seed = app.appId, label = app.name, modifier = modifier)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared bits
-// ---------------------------------------------------------------------------
 
 @Composable
 private fun SectionHeader(icon: ImageVector, title: String, trailing: String? = null) {
@@ -1514,100 +1179,6 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
     }
 }
 
-/** Colourful initial badge used when the host ships no icon for an app. */
-@Composable
-private fun InitialBadge(
-    seed: String,
-    label: String,
-    modifier: Modifier = Modifier,
-    icon: ImageVector? = null,
-) {
-    val gradient = remember(seed) { accentGradient(seed) }
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(brush = Brush.linearGradient(gradient)),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.fillMaxSize(0.5f),
-            )
-        } else {
-            Text(
-                text = label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                color = Color.White,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-    }
-}
-
-private val AccentPalette = listOf(
-    Color(0xFF2DD4BF) to Color(0xFF0F766E),
-    Color(0xFF818CF8) to Color(0xFF4338CA),
-    Color(0xFFF472B6) to Color(0xFFBE185D),
-    Color(0xFFFBBF24) to Color(0xFFB45309),
-    Color(0xFF38BDF8) to Color(0xFF0369A1),
-    Color(0xFFA78BFA) to Color(0xFF6D28D9),
-)
-
-private fun accentGradient(seed: String): List<Color> {
-    val size = AccentPalette.size
-    val index = (((seed.hashCode() % size) + size) % size)
-    val pair = AccentPalette[index]
-    return listOf(pair.first, pair.second)
-}
-
-// ---------------------------------------------------------------------------
-// Formatting helpers
-// ---------------------------------------------------------------------------
-
-private fun hostLabel(hostName: String?, profile: FfiSystemProfile?): String =
-    hostName?.takeIf { it.isNotBlank() }
-        ?: profile?.distro?.takeIf { it.isNotBlank() }
-        ?: profile?.osName?.takeIf { it.isNotBlank() }
-        ?: "Kairo host"
-
-private fun hostSubtitle(profile: FfiSystemProfile?, agentId: String?, endpoint: String?): String {
-    val parts = buildList {
-        endpoint?.takeIf { it.isNotBlank() }?.let { add(it) }
-        profile?.architecture?.takeIf { it.isNotBlank() }?.let { add(it) }
-        profile?.cpuCores?.let { add("$it cores") }
-        profile?.distro?.takeIf { it.isNotBlank() }?.let { add(it) }
-        agentId?.takeIf { it.isNotBlank() }?.let { add("agent ${it.take(8)}") }
-    }
-    return if (parts.isEmpty()) "Connected" else parts.joinToString(" · ")
-}
-
-private fun formatPercent(value: Float): String = String.format(Locale.US, "%.0f%%", value)
-
-private fun formatLoad(value: Float): String = String.format(Locale.US, "%.2f", value)
-
-private fun formatBytes(bytes: ULong): String {
-    val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
-    return if (gb >= 1.0) {
-        String.format(Locale.US, "%.1f GB", gb)
-    } else {
-        String.format(Locale.US, "%.0f MB", bytes.toDouble() / (1024.0 * 1024.0))
-    }
-}
-
-private fun formatUptime(seconds: ULong): String {
-    val totalMinutes = seconds.toLong() / 60
-    val hours = totalMinutes / 60
-    val days = hours / 24
-    return when {
-        days > 0 -> "${days}d ${hours % 24}h"
-        hours > 0 -> "${hours}h ${totalMinutes % 60}m"
-        else -> "${totalMinutes}m"
-    }
-}
-
 private fun memoryFraction(metrics: FfiSystemMetrics): Float {
     if (metrics.memoryTotalBytes == 0UL) return 0f
     return (metrics.memoryUsedBytes.toDouble() / metrics.memoryTotalBytes.toDouble())
@@ -1617,3 +1188,5 @@ private fun memoryFraction(metrics: FfiSystemMetrics): Float {
 
 private fun Throwable.shortMessage(): String =
     message?.takeIf { it.isNotBlank() } ?: (this::class.simpleName ?: "Unexpected error")
+
+private fun formatPercent(value: Float): String = String.format(Locale.getDefault(), "%.0f%%", value)

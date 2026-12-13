@@ -1,7 +1,6 @@
 package dev.kairo.mobile.ui.terminal
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,13 +14,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Send
@@ -42,7 +41,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,13 +53,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.theme.FrostedPanel
+import dev.kairo.mobile.ui.theme.InsetGroup
+import dev.kairo.mobile.ui.theme.ShellSquircle
+import dev.kairo.mobile.ui.theme.ShellTopBar
 import kotlinx.coroutines.launch
 import uniffi.kairo_client_ffi.FfiPtyInfo
 
@@ -136,14 +137,11 @@ fun TerminalScreen(repo: KairoRepository, onBack: () -> Unit) {
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
-            TopAppBar(
-                title = { Text("Terminal") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                },
+            ShellTopBar(
+                title = "Terminal",
+                onBack = onBack,
                 actions = {
                     IconButton(onClick = { refreshSessions() }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh sessions")
@@ -162,12 +160,16 @@ fun TerminalScreen(repo: KairoRepository, onBack: () -> Unit) {
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SessionChipRow(
-                sessions = sessions,
-                activePtyId = activePtyId,
-                onSelect = { activePtyId = it },
-                busy = busy,
-            )
+            if (sessions.isNotEmpty() || busy) {
+                InsetGroup(Modifier.fillMaxWidth(), title = "Sessions") {
+                    SessionChipRow(
+                        sessions = sessions,
+                        activePtyId = activePtyId,
+                        onSelect = { activePtyId = it },
+                        busy = busy,
+                    )
+                }
+            }
 
             if (activeSession == null) {
                 EmptyTerminal(
@@ -259,7 +261,8 @@ private fun SessionChipRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -269,6 +272,7 @@ private fun SessionChipRow(
         sessions.forEach { session ->
             FilterChip(
                 selected = session.ptyId == activePtyId,
+                shape = CircleShape,
                 onClick = { onSelect(session.ptyId) },
                 label = { Text(session.shell.ifBlank { session.ptyId }) },
                 leadingIcon = {
@@ -331,7 +335,7 @@ private fun TerminalPanel(
         modifier = Modifier
             .fillMaxWidth()
             .then(scrollModifier),
-        shape = MaterialTheme.shapes.medium,
+        shape = ShellSquircle,
         color = TerminalBackground,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -369,24 +373,28 @@ private fun QuickKeyBar(
     onClear: () -> Unit,
     enabled: Boolean,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        QuickKey("Ctrl+C", "\u0003", enabled, onKey)
-        QuickKey("Ctrl+D", "\u0004", enabled, onKey)
-        QuickKey("Tab", "\t", enabled, onKey)
-        QuickKey("Esc", "\u001B", enabled, onKey)
-        QuickKey("Up", "\u001B[A", enabled, onKey)
-        QuickKey("Down", "\u001B[B", enabled, onKey)
-        AssistChip(
-            onClick = onClear,
-            enabled = enabled,
-            label = { Text("Clear") },
-        )
+    FrostedPanel(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            QuickKey("Ctrl+C", "\u0003", enabled, onKey)
+            QuickKey("Ctrl+D", "\u0004", enabled, onKey)
+            QuickKey("Tab", "\t", enabled, onKey)
+            QuickKey("Esc", "\u001B", enabled, onKey)
+            QuickKey("Up", "\u001B[A", enabled, onKey)
+            QuickKey("Down", "\u001B[B", enabled, onKey)
+            AssistChip(
+                onClick = onClear,
+                shape = CircleShape,
+                enabled = enabled,
+                label = { Text("Clear") },
+            )
+        }
     }
 }
 
@@ -399,6 +407,7 @@ private fun QuickKey(
 ) {
     AssistChip(
         onClick = { onKey(sequence) },
+        shape = CircleShape,
         enabled = enabled,
         label = { Text(label) },
     )
@@ -422,7 +431,8 @@ private fun CommandInputRow(
             modifier = Modifier.weight(1f),
             enabled = enabled,
             singleLine = true,
-            placeholder = { Text("Type a command…") },
+            shape = CircleShape,
+            label = { Text("Command") },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
             keyboardOptions = KeyboardOptions(
                 autoCorrectEnabled = false,
@@ -469,7 +479,7 @@ private fun CreateTerminalDialog(
     onDismiss: () -> Unit,
     onCreate: (shell: String, cols: Int, rows: Int, workingDirectory: String) -> Unit,
 ) {
-    var shell by remember { mutableStateOf("/bin/bash") }
+    var shell by remember { mutableStateOf("") }
     var cols by remember { mutableStateOf(DEFAULT_COLS.toString()) }
     var rows by remember { mutableStateOf(DEFAULT_ROWS.toString()) }
     var workingDirectory by remember { mutableStateOf("") }
@@ -483,8 +493,8 @@ private fun CreateTerminalDialog(
                 OutlinedTextField(
                     value = shell,
                     onValueChange = { shell = it },
-                    label = { Text("Shell") },
-                    placeholder = { Text("/bin/bash") },
+                    label = { Text("Shell (optional)") },
+                    placeholder = { Text("Host default") },
                     singleLine = true,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

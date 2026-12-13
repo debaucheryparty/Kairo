@@ -5,16 +5,24 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+fun signingValue(name: String): String? =
+    providers.gradleProperty(name).orNull?.takeIf { it.isNotBlank() }
+        ?: providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
+
+fun requiredSigningValue(name: String): String =
+    requireNotNull(signingValue(name)) { "Set $name when using KAIRO_KEYSTORE_PATH." }
+
 android {
     namespace = "dev.kairo.mobile"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.kairo.mobile"
+        applicationId = "dev.kairo.os"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // Keep upgrades monotonic for installations of the previous launcher.
+        versionCode = 16_00_02_01_01
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -23,8 +31,26 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val privateKeystore = signingValue("KAIRO_KEYSTORE_PATH")
+            if (privateKeystore != null) {
+                storeFile = rootProject.file(privateKeystore)
+                storePassword = requiredSigningValue("KAIRO_KEYSTORE_PASSWORD")
+                keyAlias = requiredSigningValue("KAIRO_KEY_ALIAS")
+                keyPassword = requiredSigningValue("KAIRO_KEY_PASSWORD")
+            } else {
+                storeFile = file("../signing/kairo-community-release.jks")
+                storePassword = "kairo-community-release"
+                keyAlias = "kairo-community"
+                keyPassword = "kairo-community-release"
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

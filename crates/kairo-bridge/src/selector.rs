@@ -21,6 +21,25 @@ pub fn select_adapter(
         return Box::new(WindowsPlatformAdapter::with_runner(runner, is_elevated));
     }
 
+    // Foreign profiles must not accidentally select Linux tooling merely because
+    // an init enum or distribution ID happens to be populated.
+    if profile.os_family != OsFamily::Linux as i32 {
+        return Box::new(GenericLinuxAdapter::new(
+            "unsupported-platform",
+            Box::new(UnsupportedServiceManager::new(
+                "no native service adapter for this OS",
+            )),
+            Box::new(UnsupportedPackageManager::new(
+                "no native package adapter for this OS",
+            )),
+            Box::new(CommonProcessManager::new()),
+            PlatformCapabilities {
+                is_elevated,
+                ..Default::default()
+            },
+        ));
+    }
+
     let has_sudo = profile.sudo_passwordless || profile.has_sudo;
     let can_modify = is_elevated || has_sudo;
     let sudo_prefix = !is_elevated && has_sudo;
@@ -136,6 +155,18 @@ mod tests {
             is_elevated: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn foreign_profiles_do_not_select_linux_apis() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.set_response("systemctl", "--version", 0, b"systemd 255", b"");
+        mock.set_response("apt-get", "--version", 0, b"apt 2", b"");
+        let profile = base_profile(OsFamily::Macos, "ubuntu");
+        let adapter = select_adapter(&profile, mock);
+        assert_eq!(adapter.name(), "unsupported-platform");
+        assert!(!adapter.capabilities().can_manage_services);
+        assert!(!adapter.capabilities().can_query_packages);
     }
 
     #[test]

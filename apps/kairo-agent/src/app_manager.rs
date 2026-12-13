@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use kairo_protocol::v1::{
@@ -325,7 +325,14 @@ impl AppManager {
     }
 
     pub async fn list_applications(&self) -> Vec<LinuxApp> {
+        if cfg!(target_os = "windows") {
+            return Self::list_windows_applications().await;
+        }
+        if cfg!(target_os = "macos") {
+            return Self::list_macos_applications().await;
+        }
         let mut apps = Vec::new();
+        let mut seen = HashSet::new();
         let mut app_dirs = vec![
             PathBuf::from("/usr/share/applications"),
             PathBuf::from("/usr/local/share/applications"),
@@ -334,7 +341,7 @@ impl AppManager {
         ];
 
         if let Ok(home) = std::env::var("HOME") {
-            app_dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            app_dirs.insert(0, PathBuf::from(home).join(".local/share/applications"));
         }
 
         for dir in &app_dirs {
@@ -342,6 +349,10 @@ impl AppManager {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let path = entry.path();
                     if path.extension().is_none_or(|ext| ext != "desktop") {
+                        continue;
+                    }
+                    // User entries (including Hidden tombstones) override system entries.
+                    if !seen.insert(entry.file_name()) {
                         continue;
                     }
                     if let Some(app) = Self::parse_desktop_file(&path).await {
@@ -421,82 +432,79 @@ impl AppManager {
 
     async fn parse_desktop_file(path: &Path) -> Option<LinuxApp> {
         let content = tokio::fs::read_to_string(path).await.ok()?;
-        let mut name = None;
-        let mut generic_name = None;
-        let mut comment = None;
-        let mut icon = None;
-        let mut exec = None;
-        let mut categories = Vec::new();
-        let mut is_terminal = false;
-        let mut no_display = false;
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let mut app = parse_desktop_entry(&content, path, &desktop, executable_exists)?;
+        app.icon_png = Self::resolve_icon_png(&app.icon).await;
+        Some(app)
+    }
 
-        let mut in_entry_section = false;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                in_entry_section = trimmed == "[Desktop Entry]";
-                continue;
+    async fn list_windows_applications() -> Vec<LinuxApp> {
+        // WScript resolves .lnk targets without executing shortcuts. JSON preserves
+        // spaces, quotes, and non-ASCII paths, unlike delimiter-based listings.
+        const SCRIPT: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); $w=New-Object -ComObject WScript.Shell; $roots=@([Environment]::GetFolderPath('CommonPrograms'),[Environment]::GetFolderPath('Programs')); $apps=@(foreach($root in $roots) { if(Test-Path -LiteralPath $root) { Get-ChildItem -LiteralPath $root -Filter *.lnk -Recurse | ForEach-Object { $s=$w.CreateShortcut($_.FullName); if($s.TargetPath -and (Test-Path -LiteralPath $s.TargetPath -PathType Leaf)) { [pscustomobject]@{id=$_.FullName;name=$_.BaseName;target=$s.TargetPath;arguments=$s.Arguments} } } } }); ConvertTo-Json -InputObject $apps -Compress"#;
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match output {
+            Ok(Ok(output)) if output.status.success() => {
+                parse_windows_apps(&String::from_utf8_lossy(&output.stdout))
             }
+            _ => Vec::new(),
+        }
+    }
 
-            if !in_entry_section || trimmed.starts_with('#') {
+    async fn list_macos_applications() -> Vec<LinuxApp> {
+        let mut roots = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+        let mut apps = Vec::new();
+        while let Some(root) = roots.pop() {
+            let Ok(mut entries) = tokio::fs::read_dir(root).await else {
                 continue;
-            }
-
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim();
-                let val = v.trim();
-                match key {
-                    "Name" if name.is_none() => name = Some(val.to_string()),
-                    "GenericName" => generic_name = Some(val.to_string()),
-                    "Comment" => comment = Some(val.to_string()),
-                    "Icon" => icon = Some(val.to_string()),
-                    "Exec" => {
-                        let cleaned = val
-                            .split_whitespace()
-                            .filter(|part| !part.starts_with('%'))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        exec = Some(cleaned);
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                if path.extension().is_some_and(|ext| ext == "app") {
+                    if !path.join("Contents/Info.plist").is_file()
+                        || !path.join("Contents/MacOS").is_dir()
+                    {
+                        continue;
                     }
-                    "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
-                    "Terminal" => is_terminal = val.eq_ignore_ascii_case("true"),
-                    "Categories" => {
-                        categories = val
-                            .split(';')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                    }
-                    _ => {}
+                    let name = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    apps.push(LinuxApp {
+                        app_id: path.to_string_lossy().into_owned(),
+                        name,
+                        exec: format!(
+                            "/usr/bin/open -a {}",
+                            quote_exec_arg(&path.to_string_lossy())
+                        ),
+                        platform: "macos".into(),
+                        app_kind: "gui".into(),
+                        ..Default::default()
+                    });
+                } else {
+                    roots.push(path);
                 }
             }
         }
-
-        if no_display || name.is_none() || exec.is_none() {
-            return None;
-        }
-
-        let app_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app")
-            .to_string();
-        let icon_str = icon.unwrap_or_default();
-        let icon_png = Self::resolve_icon_png(&icon_str).await;
-
-        Some(LinuxApp {
-            app_id,
-            name: name.unwrap_or_default(),
-            generic_name: generic_name.unwrap_or_default(),
-            comment: comment.unwrap_or_default(),
-            icon: icon_str,
-            exec: exec.unwrap_or_default(),
-            categories,
-            is_terminal,
-            icon_png,
-        })
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+        apps
     }
 
     pub fn attach_session(
@@ -753,13 +761,35 @@ impl AppManager {
             req.exec.clone()
         };
 
+        let words = exec_words(&exec_cmd)
+            .filter(|words| !words.is_empty())
+            .ok_or_else(|| {
+                AppError::SpawnFailed("empty or malformed application command".into())
+            })?;
+        let mut program = words[0].clone();
+        let mut arguments = words[1..].to_vec();
+        arguments.extend(req.args.iter().cloned());
+        // Existing GUI backends split exec on whitespace. Pass parsed arguments
+        // separately, using env to execute Unix paths containing spaces intact.
+        if cfg!(unix) && program.chars().any(char::is_whitespace) {
+            arguments.insert(0, program);
+            program = "/usr/bin/env".into();
+        }
+
+        let existing_surfaces: HashSet<String> = self
+            .gui_backend
+            .list_surfaces()
+            .await
+            .into_iter()
+            .map(|s| s.surface_id)
+            .collect();
         let t1 = std::time::Instant::now();
         let pid = self
             .gui_backend
             .spawn_app_owned(
                 &req.app_id,
-                &exec_cmd,
-                &req.args,
+                &program,
+                &arguments,
                 &req.working_directory,
                 Some(principal.resource_owner()),
             )
@@ -772,6 +802,49 @@ impl AppManager {
             principal.token_id,
             t1.elapsed()
         );
+
+        // Bound the readiness probe so slow-starting apps still return promptly.
+        let probe = async {
+            loop {
+                let surfaces = self.gui_backend.list_surfaces().await;
+                let processes = self.gui_backend.list_processes().await;
+                for surface in &surfaces {
+                    if existing_surfaces.contains(&surface.surface_id) {
+                        continue;
+                    }
+                    let owned = surface.pid == Some(pid)
+                        || processes.iter().any(|process| {
+                            process.owner_id.as_deref() == Some(principal.resource_owner())
+                                && process.app_id == req.app_id
+                                && (surface.pid == Some(process.pid)
+                                    || process.surface_ids.contains(&surface.surface_id))
+                        });
+                    if owned {
+                        self.surface_owners.write().await.insert(
+                            surface.surface_id.clone(),
+                            principal.resource_owner().to_string(),
+                        );
+                        return Ok(LaunchAppResponse {
+                            surface_id: surface.surface_id.clone(),
+                            process_id: pid.to_string(),
+                            state: "ready".into(),
+                        });
+                    }
+                }
+                if !processes
+                    .iter()
+                    .any(|process| process.pid == pid && process.state == "running")
+                {
+                    return Err(AppError::SpawnFailed(format!(
+                        "process {pid} exited before creating a surface"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(400), probe).await {
+            return result;
+        }
 
         Ok(LaunchAppResponse {
             surface_id: String::new(),
@@ -965,6 +1038,297 @@ impl AppManager {
         }
         out
     }
+}
+
+// Tokenize desktop Exec syntax without evaluating shell substitutions. Keep
+// argument boundaries for quoted paths and reject incomplete quoting.
+fn exec_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in command.chars() {
+        if escaped {
+            word.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if character == delimiter {
+                quote = None;
+            } else {
+                word.push(character);
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+        } else {
+            word.push(character);
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    Some(words)
+}
+
+fn quote_exec_arg(arg: &str) -> String {
+    format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn executable_exists(program: &str) -> bool {
+    let executable = |path: &Path| {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if program.contains('/') || program.contains('\\') {
+        return executable(Path::new(program));
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
+}
+
+fn primary_binary(words: &[String]) -> Option<&str> {
+    let first = words.first()?;
+    if Path::new(first).file_name()?.to_str()? != "env" {
+        return Some(first);
+    }
+    let mut index = 1;
+    while let Some(word) = words.get(index) {
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word == "-u" || word == "--unset" {
+            index += 2;
+            continue;
+        }
+        if word == "-i"
+            || word == "--ignore-environment"
+            || word.starts_with("--unset=")
+            || word.contains('=')
+        {
+            index += 1;
+            continue;
+        }
+        if word.starts_with('-') {
+            return None;
+        }
+        break;
+    }
+    words.get(index).map(String::as_str)
+}
+
+fn gui_terminal(binary: &str) -> bool {
+    matches!(
+        binary,
+        "xfce4-terminal"
+            | "kitty"
+            | "alacritty"
+            | "konsole"
+            | "gnome-terminal"
+            | "gnome-terminal.wrapper"
+            | "mate-terminal"
+            | "lxterminal"
+            | "tilix"
+            | "wezterm"
+            | "foot"
+            | "xterm"
+    )
+}
+
+fn helper_binary(binary: &str) -> bool {
+    ["fcitx", "ibus", "avahi-", "xdg-"]
+        .iter()
+        .any(|prefix| binary.starts_with(prefix))
+        || matches!(binary, "im-config" | "yelp" | "policytool")
+        || (binary.contains("openjdk") && binary.contains("policytool"))
+}
+
+fn parse_desktop_entry(
+    content: &str,
+    path: &Path,
+    desktop: &str,
+    exists: impl Fn(&str) -> bool,
+) -> Option<LinuxApp> {
+    let mut fields = HashMap::new();
+    let mut in_entry = false;
+    for line in content.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            fields.insert(key.trim(), value.trim());
+        }
+    }
+    let value = |key| fields.get(key).copied().unwrap_or_default();
+    if value("Type") != "Application"
+        || ["NoDisplay", "Hidden"]
+            .iter()
+            .any(|key| value(key).eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let current: Vec<_> = desktop
+        .split([':', ';'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let matches_desktop = |list: &str| {
+        list.split(';').filter(|s| !s.is_empty()).any(|entry| {
+            current
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(entry))
+        })
+    };
+    if (!value("OnlyShowIn").is_empty() && !matches_desktop(value("OnlyShowIn")))
+        || matches_desktop(value("NotShowIn"))
+    {
+        return None;
+    }
+    if !value("TryExec").is_empty() {
+        let tried = exec_words(value("TryExec"))?;
+        if tried.len() != 1 || !exists(tried.first()?) {
+            return None;
+        }
+    }
+    let exec = value("Exec");
+    let words = exec_words(exec)?;
+    let binary = primary_binary(&words)?;
+    // Validate both env and its command, without relying on a shell to fail later.
+    if !exists(words.first()?) || !exists(binary) {
+        return None;
+    }
+    let basename = Path::new(binary).file_name()?.to_str()?;
+    let terminal = gui_terminal(basename);
+    if helper_binary(basename) || (value("Terminal").eq_ignore_ascii_case("true") && !terminal) {
+        return None;
+    }
+    let name = value("Name");
+    if name.is_empty() {
+        return None;
+    }
+    // Drop desktop field-code arguments; preserve quoting in all other arguments.
+    let exec = words
+        .iter()
+        .filter(|word| {
+            !matches!(
+                word.as_str(),
+                "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k"
+            )
+        })
+        .map(|word| {
+            if word.chars().any(char::is_whitespace) || word.contains(['"', '\\']) {
+                quote_exec_arg(word)
+            } else {
+                word.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(LinuxApp {
+        app_id: path.file_stem()?.to_str()?.to_string(),
+        name: name.to_string(),
+        generic_name: value("GenericName").to_string(),
+        comment: value("Comment").to_string(),
+        icon: value("Icon").to_string(),
+        exec,
+        categories: value("Categories")
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        is_terminal: terminal,
+        platform: "linux".into(),
+        app_kind: if terminal { "terminal" } else { "gui" }.into(),
+        icon_png: Vec::new(),
+    })
+}
+
+fn parse_windows_apps(json: &str) -> Vec<LinuxApp> {
+    let Ok(records) =
+        serde_json::from_str::<serde_json::Value>(json.trim_start_matches('\u{feff}'))
+    else {
+        return Vec::new();
+    };
+    let records = match records {
+        serde_json::Value::Array(records) => records,
+        serde_json::Value::Object(_) => vec![records],
+        _ => return Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for record in records {
+        let field = |key: &str| {
+            record
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        };
+        let (id, name, target) = (field("id"), field("name"), field("target"));
+        if id.is_empty()
+            || name.is_empty()
+            || target.is_empty()
+            || !target.to_ascii_lowercase().ends_with(".exe")
+        {
+            continue;
+        }
+        let binary = target
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if helper_binary(&binary)
+            || binary.starts_with("unins")
+            || name.to_ascii_lowercase().contains("uninstall")
+        {
+            continue;
+        }
+        if !seen.insert((target.to_ascii_lowercase(), field("arguments").to_string())) {
+            continue;
+        }
+        let terminal = matches!(
+            binary.as_str(),
+            "wt.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe" | "alacritty.exe" | "wezterm.exe"
+        );
+        apps.push(LinuxApp {
+            app_id: id.into(),
+            name: name.into(),
+            exec: format!("{} {}", quote_exec_arg(target), field("arguments"))
+                .trim_end()
+                .to_string(),
+            platform: "windows".into(),
+            app_kind: if terminal { "terminal" } else { "gui" }.into(),
+            is_terminal: terminal,
+            ..Default::default()
+        });
+    }
+    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    apps
 }
 
 async fn resolve_owner_for_surface_parts(
@@ -1178,6 +1542,180 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_filters_invalid_hidden_and_missing_executables() {
+        let path = Path::new("sample.desktop");
+        let parse = |body: &str| {
+            parse_desktop_entry(body, path, "GNOME", |binary| {
+                matches!(binary, "gui" | "env" | "/opt/My App/gui")
+            })
+        };
+        let base = "[Desktop Entry]\nType=Application\nName=Sample\nExec=gui %U\n";
+        assert_eq!(parse(base).unwrap().exec, "gui");
+        for field in [
+            "NoDisplay=true",
+            "Hidden=true",
+            "Type=Link",
+            "Type=",
+            "Exec=missing",
+            "TryExec=missing",
+            "Exec=env X=1 missing",
+            "Exec=\"unterminated",
+        ] {
+            assert!(parse(&format!("{base}{field}\n")).is_none(), "{field}");
+        }
+        assert!(parse("[Desktop Entry]\nName=Sample\nExec=gui\n").is_none());
+        assert!(parse(&format!("{base}TryExec=gui\n")).is_some());
+        let wrapped = parse(&format!(
+            "{base}Exec=env X=1 \"/opt/My App/gui\" --title \"My Window\" %u\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            wrapped.exec,
+            "env X=1 \"/opt/My App/gui\" --title \"My Window\""
+        );
+        assert_eq!(wrapped.platform, "linux");
+        assert_eq!(wrapped.app_kind, "gui");
+    }
+
+    #[test]
+    fn desktop_respects_active_desktop_lists_and_entry_sections() {
+        let base = "[Desktop Entry]\nType=Application\nName=Sample\nExec=gui\n";
+        let parse = |extra: &str, desktop: &str| {
+            parse_desktop_entry(
+                &format!("{base}{extra}"),
+                Path::new("app.desktop"),
+                desktop,
+                |_| true,
+            )
+        };
+        for desktop in ["GNOME", "KDE", "XFCE", "Unity", "Cinnamon", "MATE", "LXQt"] {
+            assert!(parse(&format!("OnlyShowIn={desktop};\n"), "").is_none());
+            assert!(parse(&format!("OnlyShowIn={desktop};\n"), desktop).is_some());
+            assert!(parse(&format!("NotShowIn={desktop};\n"), desktop).is_none());
+        }
+        assert!(parse("OnlyShowIn=GNOME;KDE;\n", "ubuntu:GNOME").is_some());
+        assert!(parse("NotShowIn=GNOME;\n", "XFCE").is_some());
+        assert!(parse("[Desktop Action Hidden]\nHidden=true\nExec=missing\n", "").is_some());
+    }
+
+    #[test]
+    fn desktop_hides_cli_and_helpers_but_keeps_gui_terminals() {
+        let parse = |binary: &str, terminal: bool| {
+            parse_desktop_entry(
+                &format!(
+                    "[Desktop Entry]\nType=Application\nName=Sample\nExec={binary}\nTerminal={terminal}\n"
+                ),
+                Path::new("app.desktop"),
+                "",
+                |_| true,
+            )
+        };
+        for binary in ["vim", "nano", "python3", "htop", "btop", "uxterm"] {
+            assert!(parse(binary, true).is_none(), "{binary}");
+        }
+        for binary in [
+            "fcitx",
+            "fcitx5-configtool",
+            "ibus-setup",
+            "im-config",
+            "openjdk-17-policytool",
+            "avahi-discover",
+            "xdg-open",
+            "yelp",
+        ] {
+            assert!(parse(binary, false).is_none(), "{binary}");
+        }
+        for binary in [
+            "xfce4-terminal",
+            "kitty",
+            "alacritty",
+            "konsole",
+            "gnome-terminal",
+        ] {
+            for flag in [false, true] {
+                let app = parse(binary, flag).unwrap();
+                assert!(app.is_terminal);
+                assert_eq!(app.app_kind, "terminal");
+            }
+        }
+        assert!(parse("firefox", false).is_some());
+    }
+
+    #[test]
+    fn windows_shortcut_json_preserves_paths_and_filters_noise() {
+        let apps = parse_windows_apps(
+            r#"[
+            {"id":"editor.lnk","name":"Editor","target":"C:\\Program Files\\Editor\\editor.exe","arguments":"--new-window"},
+            {"id":"duplicate.lnk","name":"Editor copy","target":"C:\\Program Files\\Editor\\editor.exe","arguments":"--new-window"},
+            {"id":"shell.lnk","name":"Terminal","target":"C:\\Windows\\powershell.exe","arguments":""},
+            {"id":"remove.lnk","name":"Uninstall Editor","target":"C:\\uninstall.exe"},
+            {"id":"doc.lnk","name":"Readme","target":"C:\\readme.txt"},
+            {"id":"broken.lnk","name":"Broken","target":""}
+        ]"#,
+        );
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "Editor");
+        assert_eq!(
+            exec_words(&apps[0].exec).unwrap()[0],
+            "C:\\Program Files\\Editor\\editor.exe"
+        );
+        assert_eq!(apps[0].platform, "windows");
+        assert_eq!(apps[1].app_kind, "terminal");
+        assert!(parse_windows_apps("not json").is_empty());
+        assert_eq!(
+            parse_windows_apps(r#"{"id":"x.lnk","name":"X","target":"C:\\x.exe"}"#).len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_returns_ready_surface_without_waiting_for_timeout() {
+        let backend = Arc::new(MockGuiBackend::new());
+        let manager = AppManager::with_backend(backend.clone());
+        let update_backend = backend.clone();
+        let update = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            update_backend
+                .emit_surface("ready", 1000, SurfaceLifecycleState::Created, None)
+                .await;
+        });
+        let response = manager
+            .launch_app(
+                &ActorPrincipal::new("alice", false),
+                LaunchAppRequest {
+                    app_id: "gui".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.state, "ready");
+        assert_eq!(response.surface_id, "ready");
+        update.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_reports_early_process_exit() {
+        let backend = Arc::new(MockGuiBackend::new());
+        let manager = AppManager::with_backend(backend.clone());
+        let update = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            backend.processes.write().await.clear();
+        });
+        let response = manager
+            .launch_app(
+                &ActorPrincipal::new("alice", false),
+                LaunchAppRequest {
+                    app_id: "broken".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(response, Err(AppError::SpawnFailed(_))));
+        update.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_parse_desktop_file_with_icon_png() {
         let temp = tempfile::tempdir().unwrap();
@@ -1190,7 +1728,7 @@ mod tests {
         tokio::fs::write(
             &desktop_path,
             format!(
-                "[Desktop Entry]\nType=Application\nName=Test GUI App\nExec=test-gui %u\nIcon={}\nCategories=Development;IDE;\n",
+                "[Desktop Entry]\nType=Application\nName=Test GUI App\nExec=/bin/sh %u\nIcon={}\nCategories=Development;IDE;\n",
                 icon_path.display()
             ),
         )
@@ -1201,7 +1739,7 @@ mod tests {
         assert!(parsed.is_some());
         let app = parsed.unwrap();
         assert_eq!(app.name, "Test GUI App");
-        assert_eq!(app.exec, "test-gui");
+        assert_eq!(app.exec, "/bin/sh");
         assert_eq!(app.categories, vec!["Development", "IDE"]);
         assert_eq!(app.icon_png, fake_png);
     }

@@ -29,12 +29,16 @@ const CANDIDATES: &[(&str, &str)] = &[
     ("yum", "--version"),
     ("brew", "--version"),
     ("winget", "--version"),
+    ("choco", "--version"),
     ("nix", "--version"),
     ("flatpak", "--version"),
     ("snap", "--version"),
 ];
 
-fn find_executable_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_path(name: &str) -> Option<PathBuf> {
+    if Path::new(name).is_absolute() {
+        return is_executable_file(Path::new(name)).then(|| PathBuf::from(name));
+    }
     let path_var = std::env::var("PATH").ok()?;
     for dir in std::env::split_paths(&path_var) {
         let full = dir.join(name);
