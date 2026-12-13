@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -102,7 +103,9 @@ internal fun SwipeBackContainer(
     var dragX by remember { mutableFloatStateOf(0f) }
     var settleTarget by remember { mutableFloatStateOf(0f) }
     var releaseStart by remember { mutableFloatStateOf(0f) }
+    var releaseVelocity by remember { mutableFloatStateOf(0f) }
     var settling by remember { mutableStateOf(false) }
+    var gestureEpoch by remember { mutableIntStateOf(0) }
     val settle = remember { Animatable(0f) }
 
     val current = if (settling) settle.value else dragX
@@ -133,14 +136,43 @@ internal fun SwipeBackContainer(
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         if (down.position.x > edgePx) return@awaitEachGesture
 
+                        // Hand-off: grabbing the screen mid-settle continues from where the
+                        // card is. Without this the card jumps back to the finger's own
+                        // travel, because dragX is measured from the new down point.
+                        if (settling) {
+                            dragX = settle.value
+                            // Bumping the epoch restarts the settle effect, which cancels the
+                            // running spring. A restricted pointer scope may not suspend, so
+                            // this is the only way to interrupt it from here.
+                            gestureEpoch += 1
+                            settling = false
+                        }
+
                         val tracker = VelocityTracker()
                         tracker.addPosition(down.uptimeMillis, down.position)
                         var total = 0f
                         var committed = false
+                        // The edge strip sits on top of real content, so it must not steal
+                        // gestures that belong to that content. Nothing is consumed until the
+                        // finger has moved horizontally past slop; a vertical scroll from the
+                        // left edge therefore reaches the list underneath untouched.
+                        var horizontal: Boolean? = null
 
                         drag(down.id) { change ->
+                            val dx = change.position.x - down.position.x
+                            val dy = change.position.y - down.position.y
+                            if (horizontal == null) {
+                                val slop = viewConfiguration.touchSlop
+                                if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                                    horizontal = true
+                                } else if (kotlin.math.abs(dy) > slop) {
+                                    horizontal = false
+                                }
+                            }
+                            if (horizontal != true) return@drag
+
                             tracker.addPosition(change.uptimeMillis, change.position)
-                            total = change.position.x - down.position.x
+                            total = dx
                             if (total <= 0f) return@drag
                             change.consume()
                             settling = false
@@ -156,12 +188,16 @@ internal fun SwipeBackContainer(
                             }
                         }
 
+                        // A gesture that never turned horizontal is the content's, not ours.
+                        if (horizontal != true) return@awaitEachGesture
+
                         val velocity = tracker.calculateVelocity().x
                         val shouldPop = committed || velocity > 900f ||
                             (total > widthPx * 0.28f && velocity > 300f)
 
                         // Restricted scope: only write state here. The spring runs below.
                         releaseStart = dragX
+                        releaseVelocity = velocity
                         settleTarget = if (shouldPop) widthPx else 0f
                         settling = true
                     }
@@ -171,11 +207,11 @@ internal fun SwipeBackContainer(
 
     // Snap to where the finger let go, then spring to the release target carrying its
     // momentum. Both happen in an unrestricted scope, so the settle is real physics.
-    LaunchedEffect(settling, settleTarget) {
+    LaunchedEffect(settling, settleTarget, gestureEpoch) {
         if (!settling) return@LaunchedEffect
         val destination = settleTarget
         settle.snapTo(releaseStart)
-        settle.animateTo(destination, IosMotion.momentum)
+        settle.animateTo(destination, IosMotion.momentum, initialVelocity = releaseVelocity)
         dragX = 0f
         settling = false
         if (destination > 0f) onBack()

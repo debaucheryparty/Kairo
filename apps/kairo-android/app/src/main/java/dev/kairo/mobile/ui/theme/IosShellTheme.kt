@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.DesktopWindows
@@ -50,7 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.kairo_client_ffi.FfiSystemProfile
 
-internal val ShellSquircle = RoundedCornerShape(22.dp)
+/** Icon mask: continuous corners, defined in SquircleShape.kt. */
 
 @Composable
 internal fun ShellWallpaper(content: @Composable () -> Unit) {

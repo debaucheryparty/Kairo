@@ -104,6 +104,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.theme.KairoTheme
+import dev.kairo.mobile.ui.theme.Wire
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -846,7 +847,7 @@ private fun DisconnectedTerminalState(
         Surface(
             shape = MaterialTheme.shapes.large,
             tonalElevation = 2.dp,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(1.dp, Wire),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(

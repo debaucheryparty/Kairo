@@ -101,8 +101,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.theme.AppIconShape
 import dev.kairo.mobile.ui.theme.FrostedPanel
 import dev.kairo.mobile.ui.theme.ShellSquircle
+import dev.kairo.mobile.ui.theme.framedShape
 import dev.kairo.mobile.ui.theme.ShellTopBar
 import dev.kairo.mobile.ui.theme.hostPlatform
 import kotlinx.coroutines.CancellationException
@@ -375,7 +377,7 @@ private fun HostIsland(
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
-        shape = RoundedCornerShape(32.dp),
+        shape = framedShape(64.dp),
         color = colors.inverseSurface,
         contentColor = colors.inverseOnSurface,
     ) {
@@ -519,7 +521,7 @@ private fun HomeIcon(
             }
             if (launching) {
                 Box(
-                    Modifier.matchParentSize().clip(ShellSquircle).background(Color.Black.copy(alpha = 0.48f)),
+                    Modifier.matchParentSize().clip(AppIconShape).background(Color.Black.copy(alpha = 0.48f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color.White, strokeWidth = 2.dp)
@@ -560,7 +562,7 @@ private val badgeColors = listOf(
 private fun Badge(label: String, vector: ImageVector?, artwork: ImageBitmap? = null) {
     val (top, bottom) = badgeColors[Math.floorMod(label.hashCode(), badgeColors.size)]
     Box(
-        Modifier.fillMaxSize().clip(ShellSquircle).background(Brush.linearGradient(listOf(top, bottom))),
+        Modifier.fillMaxSize().clip(AppIconShape).background(Brush.linearGradient(listOf(top, bottom))),
         contentAlignment = Alignment.Center,
     ) {
         when {
