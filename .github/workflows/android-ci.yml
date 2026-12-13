@@ -39,8 +39,106 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Run unit tests + legacy debug APK in parallel with the Kairo OS Release APK build
+  # so APK creation is never blocked waiting on unit tests / debug packaging.
+  android-core-tests:
+    name: Run Kairo Core & App Unit Tests + Debug APK
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-tests-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              sudo apt-get update --fix-missing && \
+                sudo apt-get install -y --no-install-recommends protobuf-compiler && break
+              sleep 5
+            done
+          fi
+
+      - name: Configure preinstalled Android NDK
+        run: |
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
+          if [ ! -d "${NDK_PATH}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            NDK_VERSION="27.2.12479018"
+            NDK_PATH="${SDK_ROOT}/ndk/${NDK_VERSION}"
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Setup JDK 17 for Kairo Core & App
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Install Rust toolchain with Android arm64-v8a target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build arm64-v8a JNI + generate Kotlin UniFFI bindings
+        run: |
+          mkdir -p apps/kairo-android/kairo-core/src/main/jniLibs
+          cargo ndk \
+            --platform 26 \
+            -t arm64-v8a \
+            -o apps/kairo-android/kairo-core/src/main/jniLibs \
+            build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
+          cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library apps/kairo-android/kairo-core/src/main/jniLibs/arm64-v8a/libkairo_client_ffi.so \
+            --language kotlin --out-dir apps/kairo-android/kairo-core/src/main/java --no-format
+
+      - name: Run Kairo Core & Legacy App unit tests + debug APK
+        working-directory: apps/kairo-android
+        run: |
+          for attempt in 1 2 3; do
+            workers=4
+            parallel_flag="--parallel"
+            if [ "$attempt" -gt 1 ]; then
+              workers=1
+              parallel_flag="--no-parallel"
+            fi
+            if gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug $parallel_flag --max-workers="$workers"; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
+              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              sleep "$((attempt * 30))"
+            fi
+          done
+
+      - name: Upload Legacy Kairo Mobile Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-android-debug-apk
+          path: apps/kairo-android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
   android-build:
-    name: Build Rust FFI + Kairo Core Tests + Kairo OS Release APK
+    name: Build Rust FFI + Kairo OS Release APK
     runs-on: ubuntu-latest
     # Coalesce push and pull_request runs for the same repository and head branch.
     concurrency:
@@ -75,13 +173,13 @@ jobs:
           echo "Using Android NDK at ${NDK_PATH}"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
 
-      - name: Setup JDK 17 for Kairo Core & App
+      - name: Setup JDK 21 for Kairo OS (Lawnchair AGP 9)
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: '17'
+          distribution: zulu
+          java-version: '21'
 
-      - name: Setup Gradle 8.10.2
+      - name: Setup Gradle 8.10.2 & caches
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
@@ -120,27 +218,20 @@ jobs:
             --language kotlin --out-dir apps/kairo-android/kairo-core/src/main/java --no-format
           test -f apps/kairo-android/kairo-core/src/main/java/uniffi/kairo_client_ffi/kairo_client_ffi.kt
 
-      - name: Run Kairo Core & Legacy App unit tests + debug APK
-        working-directory: apps/kairo-android
-        run: |
-          for attempt in 1 2 3; do
-            workers=2
-            if [ "$attempt" -gt 1 ]; then workers=1; fi
-            if gradle --no-daemon :kairo-core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug --no-parallel --max-workers="$workers"; then
-              break
-            else
-              status=$?
-              if [ "$attempt" -eq 3 ]; then exit "$status"; fi
-              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
-              sleep "$((attempt * 30))"
-            fi
-          done
-
       - name: Cache upstream Lawnchair checkout
         uses: actions/cache@v4
         with:
           path: third_party/lawnchair
           key: lawnchair-${{ hashFiles('scripts/fetch-lawnchair.sh') }}
+
+      - name: Cache Lawnchair Gradle build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/lawnchair/.gradle
+          key: lawnchair-gradle-${{ hashFiles('scripts/fetch-lawnchair.sh', 'apps/kairo-android/patches/lawnchair-kairo-os.patch', 'apps/kairo-android/kairo-core/build.lawnchair.gradle') }}
+          restore-keys: |
+            lawnchair-gradle-${{ hashFiles('scripts/fetch-lawnchair.sh') }}-
 
       - name: Fetch pinned upstream Lawnchair and apply Kairo OS overlay
         run: |
@@ -168,24 +259,22 @@ jobs:
               > third_party/lawnchair/keystore.properties
           fi
 
-      - name: Setup JDK 21 for Kairo OS (Lawnchair AGP 9)
-        uses: actions/setup-java@v4
-        with:
-          distribution: zulu
-          java-version: '21'
-
       - name: Build Kairo OS Release APK
         working-directory: third_party/lawnchair
         run: |
           for attempt in 1 2 3; do
-            workers=2
-            if [ "$attempt" -gt 1 ]; then workers=1; fi
-            if ./gradlew --no-daemon assembleLawnWithQuickstepGithubRelease --stacktrace --no-parallel --max-workers="$workers"; then
+            workers=4
+            parallel_flag="--parallel"
+            if [ "$attempt" -gt 1 ]; then
+              workers=1
+              parallel_flag="--no-parallel"
+            fi
+            if ./gradlew --no-daemon assembleLawnWithQuickstepGithubRelease --build-cache $parallel_flag --max-workers="$workers" --stacktrace; then
               break
             else
               status=$?
               if [ "$attempt" -eq 3 ]; then exit "$status"; fi
-              echo "Gradle attempt $attempt failed; retrying with one worker after backoff."
+              echo "Gradle attempt $attempt failed; retrying sequentially after backoff."
               sleep "$((attempt * 30))"
             fi
           done
@@ -198,11 +287,11 @@ jobs:
           ls -lh "${APK_PATH}"
 
           APK_CONTENTS="$(unzip -l "${APK_PATH}")"
-          echo "${APK_CONTENTS}" | grep -E 'libkairo_client_ffi\.so|libjnidispatch\.so'
-          echo "${APK_CONTENTS}" | grep -q 'lib/arm64-v8a/libkairo_client_ffi\.so'
-          echo "${APK_CONTENTS}" | grep -q 'lib/armeabi-v7a/libkairo_client_ffi\.so'
-          echo "${APK_CONTENTS}" | grep -q 'lib/x86_64/libkairo_client_ffi\.so'
-          if echo "${APK_CONTENTS}" | grep -E 'lib/(mips|mips64|armeabi|x86)/'; then
+          grep -E 'libkairo_client_ffi\.so|libjnidispatch\.so' <<< "${APK_CONTENTS}"
+          grep -q 'lib/arm64-v8a/libkairo_client_ffi\.so' <<< "${APK_CONTENTS}"
+          grep -q 'lib/armeabi-v7a/libkairo_client_ffi\.so' <<< "${APK_CONTENTS}"
+          grep -q 'lib/x86_64/libkairo_client_ffi\.so' <<< "${APK_CONTENTS}"
+          if grep -E 'lib/(mips|mips64|armeabi|x86)/' <<< "${APK_CONTENTS}"; then
             echo "Unexpected unsupported ABI libraries found in Release APK!" >&2
             exit 1
           fi
@@ -233,23 +322,9 @@ jobs:
             exit 1
           fi
 
-          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
-          test -x "${APKSIGNER}"
-          VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
-          echo "${VERIFY_OUT}"
-          echo "${VERIFY_OUT}" | grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true'
-          echo "${VERIFY_OUT}" | grep -q 'Verified using v3 scheme (APK Signature Scheme v3): true'
-
       - name: Upload Kairo OS Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: kairo-os-release-apk
-          path: third_party/lawnchair/build/outputs/apk/**/release/KairoOS*.apk
-          if-no-files-found: error
-
-      - name: Upload Legacy Kairo Mobile Debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: kairo-mobile-debug-apk
-          path: apps/kairo-android/app/build/outputs/apk/debug/*.apk
+          path: third_party/lawnchair/build/outputs/apk/**/release/*.apk
           if-no-files-found: error

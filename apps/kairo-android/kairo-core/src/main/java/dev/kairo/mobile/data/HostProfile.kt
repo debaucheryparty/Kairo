@@ -20,6 +20,9 @@ data class HostProfile(
     val pinnedApps: List<String> = emptyList(),
     val preferH264: Boolean = true,
     val lastConnectedEpochMs: Long = 0L,
+    val providerKind: String = "",
+    val providerMachineId: String = "",
+    val providerBaseUrl: String = "",
 ) {
     companion object {
         const val TRUST_PINNED_SHA256 = "pinned_sha256"

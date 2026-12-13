@@ -1,5 +1,6 @@
 package dev.kairo.mobile.core
 
+import dev.kairo.mobile.data.CloudProviderAccount
 import dev.kairo.mobile.data.HostProfile
 import dev.kairo.mobile.data.toFfiTrustMode
 import dev.kairo.mobile.security.KeystoreProfileStore
@@ -79,6 +80,9 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
     private val _savedProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
     val savedProfiles: StateFlow<List<HostProfile>> = _savedProfiles.asStateFlow()
 
+    private val _cloudAccounts = MutableStateFlow<List<CloudProviderAccount>>(emptyList())
+    val cloudAccounts: StateFlow<List<CloudProviderAccount>> = _cloudAccounts.asStateFlow()
+
     private val _handshakeInfo = MutableStateFlow<FfiHandshakeInfo?>(null)
     val handshakeInfo: StateFlow<FfiHandshakeInfo?> = _handshakeInfo.asStateFlow()
 
@@ -143,7 +147,10 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                 handleEvent(event)
             }
         }
-        scope.launch { reloadSavedProfiles() }
+        scope.launch {
+            reloadSavedProfiles()
+            reloadCloudAccounts()
+        }
     }
 
     suspend fun connect(profile: HostProfile): FfiHandshakeInfo {
@@ -183,17 +190,37 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         }
     }
 
-    suspend fun saveAndConnect(profile: HostProfile): FfiHandshakeInfo {
+    suspend fun saveProfile(profile: HostProfile) {
         withContext(Dispatchers.IO) {
             profileStore.upsertProfile(profile)
             _savedProfiles.value = profileStore.loadProfiles()
         }
+    }
+
+    suspend fun saveAndConnect(profile: HostProfile): FfiHandshakeInfo {
+        saveProfile(profile)
         return connect(profile)
     }
 
     suspend fun deleteProfile(id: String) = withContext(Dispatchers.IO) {
         profileStore.deleteProfile(id)
         _savedProfiles.value = profileStore.loadProfiles()
+    }
+
+    suspend fun upsertCloudAccount(account: CloudProviderAccount) = withContext(Dispatchers.IO) {
+        profileStore.upsertCloudAccount(account)
+        _cloudAccounts.value = profileStore.loadCloudAccounts()
+    }
+
+    suspend fun deleteCloudAccount(id: String) = withContext(Dispatchers.IO) {
+        profileStore.deleteCloudAccount(id)
+        _cloudAccounts.value = profileStore.loadCloudAccounts()
+    }
+
+    private suspend fun reloadCloudAccounts() {
+        withContext(Dispatchers.IO) {
+            _cloudAccounts.value = profileStore.loadCloudAccounts()
+        }
     }
 
     suspend fun disconnect() {

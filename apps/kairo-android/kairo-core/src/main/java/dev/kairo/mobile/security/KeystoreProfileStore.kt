@@ -3,8 +3,11 @@ package dev.kairo.mobile.security
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import dev.kairo.mobile.data.CloudAccountListWrapper
+import dev.kairo.mobile.data.CloudProviderAccount
 import dev.kairo.mobile.data.HostProfile
 import dev.kairo.mobile.data.HostProfileListWrapper
+import dev.kairo.mobile.data.cloudAccountJson
 import dev.kairo.mobile.data.hostProfileJson
 import java.io.File
 import java.nio.file.Files
@@ -17,18 +20,13 @@ import javax.crypto.spec.GCMParameterSpec
 
 class KeystoreProfileStore(context: Context) {
     private val storeFile = File(context.filesDir, PROFILE_FILE_NAME)
+    private val cloudStoreFile = File(context.filesDir, CLOUD_ACCOUNTS_FILE_NAME)
     private val writeLock = Any()
 
     fun loadProfiles(): List<HostProfile> = synchronized(writeLock) {
-        val stored = storeFile.takeIf { it.exists() }?.readBytes()
-            ?: return@synchronized emptyList<HostProfile>()
-        // A cleared or invalidated Keystore key makes the stored bytes unrecoverable; report no profiles.
-        val plaintext = runCatching { decrypt(stored) }.getOrNull()
-            ?: return@synchronized emptyList<HostProfile>()
-        runCatching {
-            hostProfileJson.decodeFromString(HostProfileListWrapper.serializer(), plaintext.decodeToString())
-                .profiles
-        }.getOrDefault(emptyList())
+        loadEncrypted(storeFile) { plaintext ->
+            hostProfileJson.decodeFromString(HostProfileListWrapper.serializer(), plaintext).profiles
+        } ?: emptyList()
     }
 
     fun saveProfiles(profiles: List<HostProfile>) {
@@ -36,7 +34,7 @@ class KeystoreProfileStore(context: Context) {
             val payload = hostProfileJson
                 .encodeToString(HostProfileListWrapper.serializer(), HostProfileListWrapper(profiles))
                 .encodeToByteArray()
-            writeAtomic(encrypt(payload))
+            writeAtomic(storeFile, encrypt(payload))
         }
     }
 
@@ -75,6 +73,51 @@ class KeystoreProfileStore(context: Context) {
         }
     }
 
+    fun loadCloudAccounts(): List<CloudProviderAccount> = synchronized(writeLock) {
+        loadEncrypted(cloudStoreFile) { plaintext ->
+            cloudAccountJson.decodeFromString(CloudAccountListWrapper.serializer(), plaintext).accounts
+        } ?: emptyList()
+    }
+
+    fun saveCloudAccounts(accounts: List<CloudProviderAccount>) {
+        synchronized(writeLock) {
+            val payload = cloudAccountJson
+                .encodeToString(CloudAccountListWrapper.serializer(), CloudAccountListWrapper(accounts))
+                .encodeToByteArray()
+            writeAtomic(cloudStoreFile, encrypt(payload))
+        }
+    }
+
+    fun upsertCloudAccount(account: CloudProviderAccount) {
+        synchronized(writeLock) {
+            val existing = loadCloudAccounts()
+            val index = existing.indexOfFirst { it.id == account.id || it.kind == account.kind && it.baseUrl == account.baseUrl }
+            val updated = if (index >= 0) {
+                existing.toMutableList().apply { this[index] = account.copy(id = existing[index].id) }
+            } else {
+                existing + account
+            }
+            saveCloudAccounts(updated)
+        }
+    }
+
+    fun deleteCloudAccount(id: String) {
+        synchronized(writeLock) {
+            val existing = loadCloudAccounts()
+            val remaining = existing.filterNot { it.id == id }
+            if (remaining.size != existing.size) {
+                saveCloudAccounts(remaining)
+            }
+        }
+    }
+
+    private inline fun <T> loadEncrypted(file: File, decode: (String) -> T): T? {
+        val stored = file.takeIf { it.exists() }?.readBytes() ?: return null
+        // A cleared or invalidated Keystore key makes the stored bytes unrecoverable.
+        val plaintext = runCatching { decrypt(stored) }.getOrNull() ?: return null
+        return runCatching { decode(plaintext.decodeToString()) }.getOrNull()
+    }
+
     private fun encrypt(plaintext: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
@@ -109,12 +152,12 @@ class KeystoreProfileStore(context: Context) {
         return generator.generateKey()
     }
 
-    private fun writeAtomic(bytes: ByteArray) {
-        val temp = File(storeFile.parentFile, "$PROFILE_FILE_NAME.tmp")
+    private fun writeAtomic(target: File, bytes: ByteArray) {
+        val temp = File(target.parentFile, "${target.name}.tmp")
         temp.writeBytes(bytes)
         Files.move(
             temp.toPath(),
-            storeFile.toPath(),
+            target.toPath(),
             StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE,
         )
@@ -124,6 +167,7 @@ class KeystoreProfileStore(context: Context) {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "kairo_profiles_aes_v1"
         const val PROFILE_FILE_NAME = "kairo_profiles.enc"
+        const val CLOUD_ACCOUNTS_FILE_NAME = "kairo_cloud_accounts.enc"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val GCM_IV_BYTES = 12
         const val GCM_TAG_BITS = 128

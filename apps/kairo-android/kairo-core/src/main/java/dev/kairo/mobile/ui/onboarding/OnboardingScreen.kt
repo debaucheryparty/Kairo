@@ -88,7 +88,8 @@ import java.util.UUID
 
 private const val TAB_SAVED = 0
 private const val TAB_DIRECT = 1
-private const val TAB_SSH = 2
+private const val TAB_CLOUD = 2
+private const val TAB_SSH = 3
 
 private const val STEP_HOST = 1
 private const val STEP_VERIFY = 2
@@ -180,9 +181,14 @@ fun OnboardingScreen(
                     text = { Text("Direct") },
                 )
                 Tab(
+                    selected = selectedTab == TAB_CLOUD,
+                    onClick = { selectedTab = TAB_CLOUD },
+                    text = { Text("Cloud API") },
+                )
+                Tab(
                     selected = selectedTab == TAB_SSH,
                     onClick = { selectedTab = TAB_SSH },
-                    text = { Text("Provision via SSH") },
+                    text = { Text("SSH") },
                 )
             }
 
@@ -196,9 +202,11 @@ fun OnboardingScreen(
                         repo = repo,
                         onConnected = onConnected,
                         onAddDirect = { selectedTab = TAB_DIRECT },
+                        onAddCloud = { selectedTab = TAB_CLOUD },
                         onAddSsh = { selectedTab = TAB_SSH },
                     )
                     TAB_DIRECT -> DirectConnectTab(repo = repo, onConnected = onConnected)
+                    TAB_CLOUD -> CloudProvidersTab(repo = repo, onConnected = onConnected)
                     TAB_SSH -> SshProvisionTab(repo = repo, onConnected = onConnected)
                 }
             }
@@ -215,6 +223,7 @@ private fun SavedHostsTab(
     repo: KairoRepository,
     onConnected: () -> Unit,
     onAddDirect: () -> Unit,
+    onAddCloud: () -> Unit,
     onAddSsh: () -> Unit,
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -247,7 +256,7 @@ private fun SavedHostsTab(
 
         if (profiles.isEmpty()) {
             item {
-                EmptySavedHosts(onAddDirect = onAddDirect, onAddSsh = onAddSsh)
+                EmptySavedHosts(onAddDirect = onAddDirect, onAddCloud = onAddCloud, onAddSsh = onAddSsh)
             }
         } else {
             items(profiles, key = { it.id }) { profile ->
@@ -263,8 +272,9 @@ private fun SavedHostsTab(
 
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onAddDirect) { Text("Direct connect") }
-                OutlinedButton(onClick = onAddSsh) { Text("Provision via SSH") }
+                OutlinedButton(onClick = onAddDirect) { Text("Direct") }
+                OutlinedButton(onClick = onAddCloud) { Text("Cloud API") }
+                OutlinedButton(onClick = onAddSsh) { Text("SSH") }
             }
         }
     }
@@ -401,7 +411,7 @@ private fun SavedProfileCard(
 }
 
 @Composable
-private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddSsh: () -> Unit) {
+private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddCloud: () -> Unit, onAddSsh: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -414,14 +424,15 @@ private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddSsh: () -> Unit) {
         ) {
             Text("No saved hosts", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Add a host with a token and pinned TLS fingerprint, or provision a new " +
-                    "kairo-agent over a verified SSH connection.",
+                "Add a host with a token and pinned TLS fingerprint, provision a cloud sandbox " +
+                    "(InstaBox, Daytona, E2B, Hetzner, DigitalOcean), or bootstrap via SSH.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = onAddDirect) { Text("Direct connect") }
-                Button(onClick = onAddSsh) { Text("Provision via SSH") }
+                FilledTonalButton(onClick = onAddDirect) { Text("Direct") }
+                Button(onClick = onAddCloud) { Text("Cloud API") }
+                OutlinedButton(onClick = onAddSsh) { Text("SSH") }
             }
         }
     }

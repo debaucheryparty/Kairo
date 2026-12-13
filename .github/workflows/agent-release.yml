@@ -1,0 +1,99 @@
+name: Linux Kairo Agent Release Tarballs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/kairo-agent/**'
+      - 'crates/kairo-bridge/**'
+      - 'crates/kairo-common/**'
+      - 'crates/kairo-core/**'
+      - 'crates/kairo-discovery/**'
+      - 'crates/kairo-protocol/**'
+      - 'crates/kairo-transport/**'
+      - 'proto/**'
+      - '.github/workflows/agent-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-agent:
+    name: Build kairo-agent (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            sudo apt-get update --fix-missing
+            sudo apt-get install -y --no-install-recommends protobuf-compiler
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release kairo-agent binary
+        run: cargo build --locked --release -p kairo-agent
+
+      - name: Package kairo-agent tarball
+        run: |
+          TARBALL="kairo-agent-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/${TARBALL}" -C target/release kairo-agent
+          ls -lh "dist/${TARBALL}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kairo-agent-${{ matrix.target }}
+          path: dist/kairo-agent-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish-latest-agent:
+    name: Publish latest kairo-agent release assets
+    needs: build-agent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: kairo-agent-*
+          merge-multiple: true
+
+      - name: Publish kairo-agent-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh artifacts/
+          TAG="kairo-agent-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/kairo-agent-*.tar.gz --clobber
+            gh release edit "$TAG" --target main --latest --notes "Latest Linux kairo-agent release tarballs built from main (${{ github.sha }})."
+          else
+            gh release create "$TAG" artifacts/kairo-agent-*.tar.gz \
+              --target main \
+              --latest \
+              --title "Kairo Agent Linux Binaries" \
+              --notes "Latest Linux kairo-agent release tarballs built from main (${{ github.sha }})."
+          fi
