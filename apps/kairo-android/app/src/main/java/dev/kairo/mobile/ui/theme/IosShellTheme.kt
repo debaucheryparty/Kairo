@@ -120,7 +120,7 @@ internal fun InsetGroup(
                 title,
                 modifier = Modifier.padding(horizontal = 12.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelSmall,
             )
         }
         FrostedPanel(Modifier.fillMaxWidth()) {

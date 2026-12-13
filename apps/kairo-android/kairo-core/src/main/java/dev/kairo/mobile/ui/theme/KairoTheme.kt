@@ -81,98 +81,72 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private val KairoTypography = Typography(
-    displayLarge = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 57.sp,
-        lineHeight = 64.sp,
-        letterSpacing = (-0.25).sp,
-    ),
-    displayMedium = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 45.sp,
-        lineHeight = 52.sp,
-        letterSpacing = 0.sp,
-    ),
-    displaySmall = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 36.sp,
-        lineHeight = 44.sp,
-        letterSpacing = 0.sp,
-    ),
-    headlineLarge = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 32.sp,
-        lineHeight = 40.sp,
-        letterSpacing = 0.sp,
-    ),
-    headlineMedium = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 28.sp,
-        lineHeight = 36.sp,
-        letterSpacing = 0.sp,
-    ),
-    headlineSmall = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 24.sp,
-        lineHeight = 32.sp,
-        letterSpacing = 0.sp,
-    ),
-    titleLarge = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = 0.sp,
-    ),
-    titleMedium = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.15.sp,
-    ),
-    titleSmall = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.1.sp,
-    ),
-    bodyLarge = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.5.sp,
-    ),
-    bodyMedium = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.25.sp,
-    ),
-    bodySmall = TextStyle(
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.4.sp,
-    ),
-    labelLarge = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.1.sp,
-    ),
-    labelMedium = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.5.sp,
-    ),
-    labelSmall = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.5.sp,
-    ),
+// Seven steps, iOS sizes. Material's default ramp is fifteen steps of Google's
+// scale; a phone UI built on it reads like a web dashboard. Every role below is
+// an alias onto one of these seven so no component can invent a seventh size.
+private val DisplayText = TextStyle(
+    fontSize = 34.sp,
+    lineHeight = 41.sp,
+    fontWeight = FontWeight.Bold,
+    letterSpacing = (-0.4).sp,
 )
+private val TitleText = TextStyle(
+    fontSize = 28.sp,
+    lineHeight = 34.sp,
+    fontWeight = FontWeight.SemiBold,
+    letterSpacing = (-0.2).sp,
+)
+private val HeadlineText = TextStyle(
+    fontSize = 22.sp,
+    lineHeight = 28.sp,
+    fontWeight = FontWeight.SemiBold,
+    letterSpacing = (-0.1).sp,
+)
+private val BodyText = TextStyle(
+    fontSize = 17.sp,
+    lineHeight = 22.sp,
+    fontWeight = FontWeight.Normal,
+    letterSpacing = (-0.2).sp,
+)
+private val SubheadText = TextStyle(
+    fontSize = 15.sp,
+    lineHeight = 20.sp,
+    fontWeight = FontWeight.Normal,
+    letterSpacing = 0.sp,
+)
+private val FootnoteText = TextStyle(
+    fontSize = 13.sp,
+    lineHeight = 18.sp,
+    fontWeight = FontWeight.Normal,
+    letterSpacing = 0.sp,
+)
+private val CaptionText = TextStyle(
+    fontSize = 11.sp,
+    lineHeight = 13.sp,
+    fontWeight = FontWeight.Medium,
+    letterSpacing = 0.3.sp,
+)
+
+private fun TextStyle.medium() = copy(fontWeight = FontWeight.Medium)
+
+private val KairoTypography = Typography(
+    displayLarge = DisplayText,
+    displayMedium = DisplayText,
+    displaySmall = TitleText,
+    headlineLarge = TitleText,
+    headlineMedium = HeadlineText,
+    headlineSmall = HeadlineText,
+    titleLarge = HeadlineText,
+    titleMedium = BodyText.medium(),
+    titleSmall = SubheadText.medium(),
+    bodyLarge = BodyText,
+    bodyMedium = SubheadText,
+    bodySmall = FootnoteText,
+    labelLarge = BodyText.medium(),
+    labelMedium = FootnoteText.medium(),
+    labelSmall = CaptionText,
+)
+
 private val KairoShapes = Shapes(
     extraSmall = RoundedCornerShape(4.dp),
     small = RoundedCornerShape(8.dp),

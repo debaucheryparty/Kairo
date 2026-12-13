@@ -770,7 +770,7 @@ private fun DocumentsHeaderStrip(
                         ) {
                             Text(
                                 text = label,
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelMedium,
                                 fontFamily = if (index == 0) FontFamily.Default else FontFamily.Monospace,
                                 fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isLast) {
