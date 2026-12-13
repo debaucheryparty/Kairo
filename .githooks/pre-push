@@ -1,0 +1,32 @@
+#!/usr/bin/env sh
+# Pre-push gate: the council must pass before a commit leaves this machine.
+# Bypass needs both COUNCIL_OVERRIDE=1 and an entry in Docs/council/overrides.md.
+set -e
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+
+if [ "${COUNCIL_OVERRIDE:-0}" = "1" ]; then
+  echo "council: override requested; record it in Docs/council/overrides.md"
+  exit 0
+fi
+
+STATUS=0
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    refs/heads/*) ;;
+    *) continue ;;
+  esac
+  if [ "$_local_sha" = "0000000000000000000000000000000000000000" ]; then
+    continue
+  fi
+  if git -C "$ROOT" cat-file -e "$_remote_sha^{commit}" 2>/dev/null; then
+    base="$_remote_sha"
+  else
+    base=$(git -C "$ROOT" rev-list --max-parents=0 "$_local_sha" | tail -n 1)
+  fi
+  echo "council: reviewing $remote_ref against $base"
+  if ! "$ROOT/scripts/council.sh" --diff "$base"; then
+    STATUS=1
+  fi
+done
+
+exit "$STATUS"

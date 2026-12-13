@@ -49,3 +49,6 @@ third_party/
 
 # Local working files
 scratch/
+
+# Council
+Docs/council/ledger.json

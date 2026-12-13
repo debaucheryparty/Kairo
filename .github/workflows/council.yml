@@ -1,0 +1,52 @@
+name: Kairo Council
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'feat/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  council:
+    name: Council review (new violations only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select the diff base
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "ref=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${{ github.event.before }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Convene the council
+        run: |
+          BASE="${{ steps.base.outputs.ref }}"
+          if ! git rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
+            BASE="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+          fi
+          echo "Reviewing changes since $BASE"
+          ./scripts/council.sh --diff "$BASE"
+
+      - name: Publish the ledger
+        if: always()
+        run: ./scripts/council.sh --ledger
+
+      - name: Upload ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: council-ledger
+          path: Docs/council/ledger.json
+          if-no-files-found: ignore
