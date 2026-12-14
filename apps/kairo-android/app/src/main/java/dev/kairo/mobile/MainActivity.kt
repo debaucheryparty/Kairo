@@ -6,6 +6,12 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -87,6 +93,8 @@ import dev.kairo.mobile.ui.theme.SwipeBackContainer
 import dev.kairo.mobile.ui.theme.Wire
 import dev.kairo.mobile.ui.theme.iosPopEnter
 import dev.kairo.mobile.ui.theme.iosPopExit
+import dev.kairo.mobile.ui.theme.iosPresentEnter
+import dev.kairo.mobile.ui.theme.iosPresentExit
 import dev.kairo.mobile.ui.theme.iosPressScale
 import dev.kairo.mobile.ui.theme.iosPushEnter
 import dev.kairo.mobile.ui.theme.iosPushExit
@@ -212,14 +220,25 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            when {
-                showHomeDock -> {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                AnimatedVisibility(
+                    visible = showHomeDock,
+                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(180)),
+                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(140)),
+                ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IosFloatingDock(homeDock)
                         HomeIndicator(Modifier.padding(bottom = 6.dp))
                     }
                 }
-                showUtilityDock -> {
+                AnimatedVisibility(
+                    visible = showUtilityDock,
+                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(180)),
+                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(140)),
+                ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         UtilityDock(utilityTabs, currentRoute)
                         HomeIndicator(Modifier.padding(bottom = 4.dp))
@@ -261,7 +280,13 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
                 )
             }
-            composable(Routes.SWITCHER) {
+            composable(
+                route = Routes.SWITCHER,
+                enterTransition = { iosPresentEnter },
+                exitTransition = { iosPresentExit },
+                popEnterTransition = { iosPresentEnter },
+                popExitTransition = { iosPresentExit },
+            ) {
                 SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
                     AppSwitcherScreen(
                         repo = repo,
@@ -298,7 +323,13 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     )
                 }
             }
-            composable(Routes.CONTROL) {
+            composable(
+                route = Routes.CONTROL,
+                enterTransition = { iosPresentEnter },
+                exitTransition = { iosPresentExit },
+                popEnterTransition = { iosPresentEnter },
+                popExitTransition = { iosPresentExit },
+            ) {
                 ControlCenterScreen(
                     repo = repo,
                     onBack = { navController.popBackStack() },

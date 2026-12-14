@@ -8,7 +8,16 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -50,13 +59,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Pause
@@ -102,6 +109,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -121,6 +129,7 @@ import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.theme.AppIconShape
 import dev.kairo.mobile.ui.theme.CoreSystemIcon
 import dev.kairo.mobile.ui.theme.FrostedPanel
+import dev.kairo.mobile.ui.theme.IosMotion
 import dev.kairo.mobile.ui.theme.ShellSquircle
 import dev.kairo.mobile.ui.theme.ShellTopBar
 import dev.kairo.mobile.ui.theme.Wire
@@ -146,6 +155,7 @@ import uniffi.kairo_client_ffi.FfiNotificationInfo
 import uniffi.kairo_client_ffi.FfiRemoteSurface
 import uniffi.kairo_client_ffi.FfiSystemMetrics
 import java.util.Locale
+import kotlin.math.absoluteValue
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -350,30 +360,53 @@ fun HomeScreen(
             state = pagerState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) { page ->
+            val pageModifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 720.dp)
+                .graphicsLayer {
+                    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                        .absoluteValue
+                        .coerceIn(0f, 1f)
+                    val s = 1f - 0.05f * pageOffset
+                    scaleX = s
+                    scaleY = s
+                    alpha = 1f - 0.22f * pageOffset
+                }
             if (page == 0) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+                    modifier = pageModifier,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        HostIsland(
-                            connected = connected,
-                            metrics = metrics,
-                            windows = surfaces.size,
-                            onClick = if (connected == null) onOpenOnboarding else onOpenSwitcher,
-                        )
-                    }
-                    error?.let { message ->
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            ErrorBanner(message) { error = null }
-                        }
-                    }
-                    if (provisioning.running || provisioning.message.isNotBlank()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
+                        Column(
+                            modifier = Modifier.fillMaxWidth().animateContentSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            HostIsland(
+                                connected = connected,
+                                metrics = metrics,
+                                windows = surfaces.size,
+                                onClick = if (connected == null) onOpenOnboarding else onOpenSwitcher,
+                            )
+                            AnimatedVisibility(
+                                visible = error != null,
+                                enter = expandVertically(spring(dampingRatio = IosMotion.smooth.dampingRatio, stiffness = IosMotion.smooth.stiffness)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(spring(dampingRatio = IosMotion.smooth.dampingRatio, stiffness = IosMotion.smooth.stiffness)) + fadeOut(tween(140)),
+                            ) {
+                                error?.let { message ->
+                                    ErrorBanner(message) { error = null }
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = provisioning.running || provisioning.message.isNotBlank(),
+                                enter = expandVertically(spring(dampingRatio = IosMotion.smooth.dampingRatio, stiffness = IosMotion.smooth.stiffness)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(spring(dampingRatio = IosMotion.smooth.dampingRatio, stiffness = IosMotion.smooth.stiffness)) + fadeOut(tween(140)),
+                            ) {
+                                AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
+                            }
                         }
                     }
                     items(homeApps, key = { "home:${it.appId}" }) { app ->
@@ -399,7 +432,7 @@ fun HomeScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+                    modifier = pageModifier,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -508,14 +541,30 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.width(2.dp))
                     repeat(2) { idx ->
+                        val selected = pagerState.currentPage == idx
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (selected) 18.dp else 6.dp,
+                            animationSpec = spring(
+                                dampingRatio = IosMotion.snappy.dampingRatio,
+                                stiffness = IosMotion.snappy.stiffness,
+                            ),
+                            label = "pageDotWidth",
+                        )
+                        val dotColor by animateColorAsState(
+                            targetValue = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            },
+                            animationSpec = tween(180),
+                            label = "pageDotColor",
+                        )
                         Box(
                             Modifier
-                                .size(6.dp)
+                                .width(dotWidth)
+                                .height(6.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (pagerState.currentPage == idx) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                ),
+                                .background(dotColor),
                         )
                     }
                 }

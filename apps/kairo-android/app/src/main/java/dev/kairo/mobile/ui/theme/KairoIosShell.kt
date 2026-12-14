@@ -3,9 +3,9 @@ package dev.kairo.mobile.ui.theme
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -31,7 +31,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +45,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 
 /** Springs are Float-typed; navigation transitions animate IntOffset. */
 private val offsetSpring: FiniteAnimationSpec<IntOffset> = spring(
@@ -63,6 +61,11 @@ internal fun HomeIndicator(
     modifier: Modifier = Modifier,
     dimmed: Boolean = false,
 ) {
+    val indicatorAlpha by animateFloatAsState(
+        targetValue = if (dimmed) 0.38f else 0.92f,
+        animationSpec = tween(180),
+        label = "homeIndicatorAlpha",
+    )
     Box(
         modifier = modifier.fillMaxWidth(),
         contentAlignment = Alignment.Center,
@@ -71,7 +74,7 @@ internal fun HomeIndicator(
             Modifier
                 .width(134.dp)
                 .height(5.dp)
-                .graphicsLayer { alpha = if (dimmed) 0.38f else 0.92f }
+                .graphicsLayer { alpha = indicatorAlpha }
                 .background(Color.White, RoundedCornerShape(3.dp)),
         )
     }
@@ -96,7 +99,6 @@ internal fun SwipeBackContainer(
     val heightPx = with(density) { config.screenHeightDp.dp.toPx() }
     val edgePx = with(density) { 28.dp.toPx() }
     val haptics = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
 
     // Live drag position and the release spring are separate: the gesture writes drag
     // state directly, the spring owns the settle. That keeps it interruptible mid-flight.
