@@ -339,6 +339,17 @@ pub struct FfiGetOsImageResult {
     pub snapshot: Option<FfiOsImageSnapshot>,
 }
 
+/// One still of a window, for switcher/recents cards.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSurfaceSnapshot {
+    pub success: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Raw RGBA8, row-major, top-down; empty when `success` is false.
+    pub rgba: Vec<u8>,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiConfigureSurfaceResponse {
     pub success: bool,

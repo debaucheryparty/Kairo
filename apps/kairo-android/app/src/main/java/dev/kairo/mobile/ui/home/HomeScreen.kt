@@ -633,14 +633,42 @@ fun AppSwitcherScreen(repo: KairoRepository, onBack: () -> Unit, onOpenSurface: 
             } else {
                 items(surfaces, key = { it.surfaceId }) { surface ->
                     val frame = snapshots[surface.surfaceId]
-                    val preview by produceState<ImageBitmap?>(null, frame) {
-                        value = withContext(Dispatchers.Default) {
-                            frame?.let { decodeRgbaPreview(it.codec, it.width.toLong(), it.height.toLong(), it.data) }
+                    // Held in `remember`, not `produceState`: a delta frame or an
+                    // H.264 frame decodes to null, and resetting the state on every
+                    // frame would flash the icon back on each one.
+                    val previewHolder = remember(surface.surfaceId) { mutableStateOf<ImageBitmap?>(null) }
+                    val stillRequested = remember(surface.surfaceId) { mutableStateOf(false) }
+                    LaunchedEffect(surface.surfaceId, frame) {
+                        val live = frame?.let {
+                            withContext(Dispatchers.Default) {
+                                decodeRgbaPreview(it.codec, it.width.toLong(), it.height.toLong(), it.data)
+                            }
+                        }
+                        if (live != null) {
+                            previewHolder.value = live
+                            return@LaunchedEffect
+                        }
+                        if (stillRequested.value) return@LaunchedEffect
+                        // Only the focused surface streams and H.264 frames are not
+                        // decodable here yet, so ask the host for one still instead of
+                        // showing an icon and calling it a preview. Once per window.
+                        stillRequested.value = true
+                        val still = repo.snapshotSurface(surface.surfaceId)
+                        if (still != null && still.success && still.rgba.isNotEmpty()) {
+                            val decoded = withContext(Dispatchers.Default) {
+                                decodeRgbaPreview(
+                                    "raw_rgba",
+                                    still.width.toLong(),
+                                    still.height.toLong(),
+                                    still.rgba,
+                                )
+                            }
+                            if (decoded != null) previewHolder.value = decoded
                         }
                     }
                     WindowCard(
                         surface = surface,
-                        preview = preview,
+                        preview = previewHolder.value,
                         focusing = focusingId == surface.surfaceId,
                         onOpen = { focusAndOpen(surface) },
                         onClose = {

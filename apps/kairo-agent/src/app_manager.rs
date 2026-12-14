@@ -934,6 +934,23 @@ impl AppManager {
         Ok(())
     }
 
+    /// One still of a window the caller owns, for switcher/recents cards.
+    pub async fn snapshot_surface(
+        &self,
+        principal: &ActorPrincipal,
+        surface_id: &str,
+        max_dimension: u32,
+    ) -> Result<crate::gui::SurfaceSnapshot, AppError> {
+        self.authorize_surface(principal, surface_id).await?;
+        // A preview is a convenience, not a stream: cap the work a client can ask
+        // for, so a 4K host window cannot turn one card into a 30 MB response.
+        let requested = max_dimension.clamp(16, 1024);
+        self.gui_backend
+            .snapshot_surface(surface_id, requested)
+            .await
+            .map_err(AppError::from)
+    }
+
     pub async fn handle_surface_input(
         &self,
         principal: &ActorPrincipal,

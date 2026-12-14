@@ -34,6 +34,7 @@ import uniffi.kairo_client_ffi.FfiConnectionConfig
 import uniffi.kairo_client_ffi.FfiCoreStatus
 import uniffi.kairo_client_ffi.FfiFileEntry
 import uniffi.kairo_client_ffi.FfiFsScope
+import uniffi.kairo_client_ffi.FfiSurfaceSnapshot
 import uniffi.kairo_client_ffi.FfiHandshakeInfo
 import uniffi.kairo_client_ffi.FfiIssuedToken
 import uniffi.kairo_client_ffi.FfiLaunchResult
@@ -404,6 +405,19 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
 
     suspend fun closeSurface(surfaceId: String): Boolean = withContext(Dispatchers.IO) {
         client.closeSurface(surfaceId)
+    }
+
+    /**
+     * One downscaled still of a window, for switcher/recents cards.
+     *
+     * Live frames only exist for the focused surface, so every other card needs
+     * this one-off host capture. [maxDimension] caps the longest edge.
+     */
+    suspend fun snapshotSurface(
+        surfaceId: String,
+        maxDimension: UInt = 480u,
+    ): FfiSurfaceSnapshot? = withContext(Dispatchers.IO) {
+        runCatching { client.snapshotSurface(surfaceId, maxDimension) }.getOrNull()
     }
 
     suspend fun requestKeyframe(surfaceId: String) = withContext(Dispatchers.IO) {

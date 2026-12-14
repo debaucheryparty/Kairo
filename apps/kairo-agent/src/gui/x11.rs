@@ -18,7 +18,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::encoder::{H264StreamEncoder, is_ffmpeg_x264_available};
 use super::{
     ApplicationProcess, GuiError, GuiInputEvent, RemoteGuiBackend, RemoteSurface, StreamCodec,
-    SurfaceDamageFrame, SurfaceLifecycleNotification, SurfaceLifecycleState,
+    SurfaceDamageFrame, SurfaceLifecycleNotification, SurfaceLifecycleState, SurfaceSnapshot,
 };
 
 const DEFAULT_FPS_HINT: u32 = 30;
@@ -40,6 +40,11 @@ enum X11Command {
     },
     Focus {
         surface_id: String,
+    },
+    Snapshot {
+        surface_id: String,
+        max_dimension: u32,
+        reply: tokio::sync::oneshot::Sender<Result<SurfaceSnapshot, GuiError>>,
     },
     Input {
         surface_id: String,
@@ -88,6 +93,105 @@ fn bgra_to_rgba_inplace(buf: &mut [u8]) {
         chunk.swap(0, 2);
         chunk[3] = 255;
     }
+}
+
+/// Reads a whole window and returns a downscaled RGBA still.
+///
+/// The switcher needs one image per window, not a stream, so this is a plain
+/// synchronous capture on the X11 thread. [max_dimension] caps the longest edge;
+/// `0` keeps native size. Downscaling is a box average so a thumbnail does not
+/// alias the way nearest-neighbour sampling does.
+fn capture_window_snapshot(
+    conn: &impl Connection,
+    xid: u32,
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+) -> Result<SurfaceSnapshot, GuiError> {
+    if width == 0 || height == 0 {
+        return Err(GuiError::BackendError(
+            "window has no geometry to capture".to_string(),
+        ));
+    }
+    let reply = get_image(
+        conn,
+        ImageFormat::Z_PIXMAP,
+        xid,
+        0,
+        0,
+        width as u16,
+        height as u16,
+        !0,
+    )
+    .map_err(|e| GuiError::ProtocolError(e.to_string()))?
+    .reply()
+    .map_err(|e| GuiError::ProtocolError(e.to_string()))?;
+
+    let expected = (width as usize) * (height as usize) * 4;
+    if reply.data.len() < expected {
+        return Err(GuiError::BackendError(format!(
+            "capture returned {} bytes for {width}x{height}",
+            reply.data.len()
+        )));
+    }
+    let mut rgba = reply.data[..expected].to_vec();
+    bgra_to_rgba_inplace(&mut rgba);
+    let (rgba, out_w, out_h) = downscale_rgba_box(&rgba, width, height, max_dimension);
+    Ok(SurfaceSnapshot {
+        rgba,
+        width: out_w,
+        height: out_h,
+    })
+}
+
+/// Box-filter downscale of an RGBA8 buffer to [max_dimension] on the long edge.
+fn downscale_rgba_box(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+) -> (Vec<u8>, u32, u32) {
+    let limit = if max_dimension == 0 {
+        u32::MAX
+    } else {
+        max_dimension.max(16)
+    };
+    let longest = width.max(height);
+    if longest <= limit {
+        return (data.to_vec(), width, height);
+    }
+    let out_w = ((width as f64) * (limit as f64) / (longest as f64))
+        .round()
+        .max(1.0) as u32;
+    let out_h = ((height as f64) * (limit as f64) / (longest as f64))
+        .round()
+        .max(1.0) as u32;
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for oy in 0..out_h {
+        let y0 = (oy as u64 * height as u64 / out_h as u64) as u32;
+        let y1 = (((oy as u64 + 1) * height as u64) / out_h as u64).max(y0 as u64 + 1) as u32;
+        for ox in 0..out_w {
+            let x0 = (ox as u64 * width as u64 / out_w as u64) as u32;
+            let x1 = (((ox as u64 + 1) * width as u64) / out_w as u64).max(x0 as u64 + 1) as u32;
+            let mut sums = [0u32; 4];
+            let mut count = 0u32;
+            for y in y0..y1.min(height) {
+                for x in x0..x1.min(width) {
+                    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                    for c in 0..4 {
+                        sums[c] += u32::from(data[idx + c]);
+                    }
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            let dst = ((oy as usize) * (out_w as usize) + (ox as usize)) * 4;
+            for c in 0..4 {
+                out[dst + c] = (sums[c] / count) as u8;
+            }
+        }
+    }
+    (out, out_w, out_h)
 }
 
 fn codec_to_u8(codec: StreamCodec) -> u8 {
@@ -1097,6 +1201,28 @@ impl RemoteGuiBackend for X11Backend {
                                 }
                             }
                         }
+                        X11Command::Snapshot {
+                            surface_id,
+                            max_dimension,
+                            reply,
+                        } => {
+                            // Snapshotting must not depend on the surface being
+                            // active: that is the whole point of the request.
+                            let result = match surface_id_to_xid.get(&surface_id) {
+                                Some(&xid) => match tracked_windows.get(&xid) {
+                                    Some(win) => capture_window_snapshot(
+                                        &conn,
+                                        win.xid,
+                                        win.width,
+                                        win.height,
+                                        max_dimension,
+                                    ),
+                                    None => Err(GuiError::SurfaceNotFound(surface_id.clone())),
+                                },
+                                None => Err(GuiError::SurfaceNotFound(surface_id.clone())),
+                            };
+                            let _ = reply.send(result);
+                        }
                         X11Command::Close { surface_id } => {
                             if let Some(&xid) = surface_id_to_xid.get(&surface_id) {
                                 Self::close_window(&conn, xid);
@@ -1762,6 +1888,33 @@ impl RemoteGuiBackend for X11Backend {
             .map_err(|e| GuiError::BackendError(e.to_string()))
     }
 
+    async fn snapshot_surface(
+        &self,
+        surface_id: &str,
+        max_dimension: u32,
+    ) -> Result<SurfaceSnapshot, GuiError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(X11Command::Snapshot {
+                surface_id: surface_id.to_string(),
+                max_dimension,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|e| GuiError::BackendError(e.to_string()))?;
+        // A capture is one XGetImage; if the X11 thread cannot answer shortly the
+        // caller gets an error instead of a hung switcher.
+        match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(GuiError::BackendError(format!(
+                "snapshot worker dropped the reply: {e}"
+            ))),
+            Err(_) => Err(GuiError::BackendError(
+                "snapshot timed out after 5s".to_string(),
+            )),
+        }
+    }
+
     async fn send_input(&self, surface_id: &str, event: GuiInputEvent) -> Result<(), GuiError> {
         self.cmd_tx
             .send(X11Command::Input {
@@ -2278,5 +2431,53 @@ impl Drop for X11Backend {
                 let _ = child.start_kill();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::downscale_rgba_box;
+
+    /// Builds a `w × h` RGBA image whose red channel is `x * step`.
+    fn ramp(width: u32, height: u32, step: u8) -> Vec<u8> {
+        let mut data = vec![255u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                data[idx] = x as u8 * step;
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn downscale_averages_each_block() {
+        // 32 wide, cap 16 → 16 columns, each the mean of its 2x2 block.
+        let data = ramp(32, 32, 8);
+        let (out, width, height) = downscale_rgba_box(&data, 32, 32, 16);
+        assert_eq!((width, height), (16, 16));
+        assert_eq!(out.len(), 16 * 16 * 4);
+        // Columns 0/1 average to (0+8)/2 = 4, columns 2/3 to (16+24)/2 = 20.
+        assert_eq!(out[0], 4);
+        assert_eq!(out[4], 20);
+        // Alpha stays fully opaque through the average.
+        assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn images_under_the_cap_keep_their_size() {
+        let data = ramp(3, 2, 20);
+        let (out, width, height) = downscale_rgba_box(&data, 3, 2, 200);
+        assert_eq!((width, height), (3, 2));
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn tall_images_are_capped_by_the_long_edge() {
+        let data = ramp(10, 400, 1);
+        let (_, width, height) = downscale_rgba_box(&data, 10, 400, 100);
+        assert!(height <= 100, "height {height} exceeded the cap");
+        assert!(width >= 2, "width collapsed to {width}");
+        assert_eq!(height, 100);
     }
 }

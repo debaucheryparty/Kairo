@@ -32,9 +32,9 @@ use kairo_protocol::v1::{
     ListSurfacesRequest, ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest,
     ManageServiceResponse, MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput,
     ReadFileRequest, ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse,
-    RequestKeyframeRequest, ResizePtyRequest, ServiceAction, StartGpuStreamRequest,
-    StopGpuStreamRequest, StopGpuStreamResponse, SurfaceInputEvent, WatchRequest, WatchResponse,
-    WriteFileRequest, WriteFileResponse,
+    RequestKeyframeRequest, ResizePtyRequest, ServiceAction, SnapshotSurfaceRequest,
+    SnapshotSurfaceResponse, StartGpuStreamRequest, StopGpuStreamRequest, StopGpuStreamResponse,
+    SurfaceInputEvent, WatchRequest, WatchResponse, WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode, ProtocolError};
 use prost::Message as ProstMessage;
@@ -1805,6 +1805,56 @@ impl Session {
                         );
                         self.send_frame(out_tx, msg).await?;
                     }
+                }
+            }
+            Opcode::SurfaceSnapshot => {
+                let req = SnapshotSurfaceRequest::decode(message.payload)?;
+                let (resp, deny) = match self
+                    .app
+                    .snapshot_surface(&self.principal, &req.surface_id, req.max_dimension)
+                    .await
+                {
+                    Ok(still) => (
+                        SnapshotSurfaceResponse {
+                            success: true,
+                            rgba: still.rgba,
+                            width: still.width,
+                            height: still.height,
+                            error: String::new(),
+                        },
+                        None,
+                    ),
+                    Err(AppError::PermissionDenied(msg)) => {
+                        (SnapshotSurfaceResponse::default(), Some(msg))
+                    }
+                    Err(error) => (
+                        SnapshotSurfaceResponse {
+                            success: false,
+                            error: error.to_string(),
+                            ..Default::default()
+                        },
+                        None,
+                    ),
+                };
+                if let Some(msg) = deny {
+                    self.send_permission_denied(
+                        out_tx,
+                        opcode,
+                        request_id,
+                        "surface.snapshot",
+                        msg,
+                    )
+                    .await?;
+                } else {
+                    let mut buf = Vec::new();
+                    resp.encode(&mut buf)?;
+                    let msg = KairoMessage::with_opcode(
+                        MessageKind::Response,
+                        Opcode::SurfaceSnapshot,
+                        request_id,
+                        Bytes::from(buf),
+                    );
+                    self.send_frame(out_tx, msg).await?;
                 }
             }
             Opcode::SurfaceList => {

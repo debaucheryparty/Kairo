@@ -131,6 +131,17 @@ pub struct SurfaceLifecycleNotification {
     pub state: SurfaceLifecycleState,
 }
 
+/// One captured still of a window, already downscaled on the host.
+///
+/// The client uses this for switcher/recents cards: live frames only exist for
+/// the focused surface, so every other card needs a one-off image.
+#[derive(Debug, Clone)]
+pub struct SurfaceSnapshot {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SurfaceDamageFrame {
     pub surface_id: String,
@@ -403,6 +414,22 @@ pub trait RemoteGuiBackend: Send + Sync {
     /// Request immediate IDR keyframe recovery for a specific surface or all surfaces
     async fn request_keyframe(&self, surface_id: Option<&str>) -> Result<(), GuiError> {
         self.refresh_surface(surface_id).await
+    }
+
+    /// Capture a single still of `surface_id`, with the longest edge at most
+    /// `max_dimension` pixels (`0` means native size).
+    ///
+    /// Backends that cannot read back a window say so; returning a blank image
+    /// would make the client claim a preview it does not have.
+    async fn snapshot_surface(
+        &self,
+        _surface_id: &str,
+        _max_dimension: u32,
+    ) -> Result<SurfaceSnapshot, GuiError> {
+        Err(GuiError::CapabilityUnavailable(
+            "surface snapshot",
+            "this GUI backend cannot read back window pixels".to_string(),
+        ))
     }
 
     /// Subscribe to damage frame updates

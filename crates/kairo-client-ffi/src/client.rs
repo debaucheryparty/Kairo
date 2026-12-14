@@ -28,8 +28,9 @@ use kairo_protocol::v1::{
     MediaControlAction, MediaControlRequest, MediaControlResponse, MediaStateChangeEvent,
     NotificationEvent, NotificationUrgency, OsFamily, OsImageChangedEvent, PlaybackState,
     ProcessState, PtyInput, PtyOutput, ReadFileRequest, ReadFileResponse, RemovePackagesRequest,
-    RemovePackagesResponse, RequestKeyframeRequest, ResizePtyRequest, ServiceAction, SurfaceFrame,
-    SurfaceInputEvent, SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
+    RemovePackagesResponse, RequestKeyframeRequest, ResizePtyRequest, ServiceAction,
+    SnapshotSurfaceRequest, SnapshotSurfaceResponse, SurfaceFrame, SurfaceInputEvent,
+    SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode};
 use prost::Message as ProstMessage;
@@ -48,8 +49,8 @@ use crate::types::{
     FfiMediaPlayerInfo, FfiMobileViewport, FfiNotificationInfo, FfiOsImageApplyResult,
     FfiOsImageUpdateCheck, FfiPackageAppResult, FfiPackageInfo, FfiPackageListResult,
     FfiProcessInfo, FfiPtyInfo, FfiReadFileResult, FfiRemoteSurface, FfiServiceAction,
-    FfiServiceInfo, FfiServiceListResult, FfiSurfaceInput, FfiSystemMetrics, FfiSystemProfile,
-    FfiWriteFileResult, KairoEventListener,
+    FfiServiceInfo, FfiServiceListResult, FfiSurfaceInput, FfiSurfaceSnapshot, FfiSystemMetrics,
+    FfiSystemProfile, FfiWriteFileResult, KairoEventListener,
 };
 use crate::video::{FrameAcceptDecision, SurfaceJitterTracker};
 
@@ -507,6 +508,29 @@ impl KairoClient {
         let resp: CloseSurfaceResponse =
             self.rpc(Opcode::SurfaceClose, &CloseSurfaceRequest { surface_id })?;
         Ok(resp.success)
+    }
+
+    /// Capture one still of `surface_id` for a switcher card.
+    ///
+    /// Live frames only exist for the focused surface, so a card for any other
+    /// window asks the host for a single downscaled image instead.
+    pub fn snapshot_surface(
+        &self,
+        surface_id: String,
+        max_dimension: u32,
+    ) -> Result<FfiSurfaceSnapshot, FfiError> {
+        let req = SnapshotSurfaceRequest {
+            surface_id,
+            max_dimension,
+        };
+        let resp: SnapshotSurfaceResponse = self.rpc(Opcode::SurfaceSnapshot, &req)?;
+        Ok(FfiSurfaceSnapshot {
+            success: resp.success,
+            width: resp.width,
+            height: resp.height,
+            rgba: resp.rgba,
+            error: resp.error,
+        })
     }
 
     pub fn request_keyframe(&self, surface_id: String) -> Result<(), FfiError> {

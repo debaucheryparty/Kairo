@@ -619,3 +619,86 @@ async fn test_x11_h264_streaming_unicode_touch_and_keyframe_recovery() {
 
     let _ = backend.close_surface(&surface_id).await;
 }
+
+/// A switcher card for a window that is *not* streaming needs one still from the
+/// host. This is the only path that can produce it, so it gets its own test:
+/// a snapshot must be the right size, capped by the request, and contain actual
+/// pixels from the window rather than an empty buffer.
+#[tokio::test]
+async fn test_x11_snapshot_surface_returns_downscaled_window() {
+    let _serial = x11_test_lock().lock().await;
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    let backend = X11Backend::new(None);
+    if let Err(e) = backend.start().await {
+        eprintln!("Skipping X11 snapshot test (Xvfb unavailable: {e:?})");
+        return;
+    }
+
+    let pid = backend
+        .spawn_app(
+            "xterm",
+            "xterm",
+            &["-geometry".to_string(), "80x24".to_string()],
+            "",
+        )
+        .await
+        .expect("Failed to spawn xterm");
+    assert!(pid > 0);
+
+    // Wait until the window is registered with real geometry, not the default.
+    let surface = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let surfaces = backend.list_surfaces().await;
+            if let Some(s) = surfaces.into_iter().find(|s| s.width > 16 && s.height > 16) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!("Timed out waiting for a mapped window: {error:?}");
+    });
+
+    let still = backend
+        .snapshot_surface(&surface.surface_id, 200)
+        .await
+        .expect("snapshot failed");
+
+    assert!(still.width > 0 && still.height > 0);
+    assert!(
+        still.width.max(still.height) <= 200,
+        "requested a 200px cap, got {}x{}",
+        still.width,
+        still.height
+    );
+    assert_eq!(
+        still.rgba.len(),
+        (still.width as usize) * (still.height as usize) * 4,
+        "buffer is not width*height*4 RGBA"
+    );
+    // A blank capture would pass the size checks, so require non-zero pixels.
+    assert!(
+        still
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+        "snapshot is entirely black"
+    );
+
+    // Native size must be at least as large as the capped still.
+    let native = backend
+        .snapshot_surface(&surface.surface_id, 0)
+        .await
+        .expect("native snapshot failed");
+    assert!(native.width >= still.width && native.height >= still.height);
+
+    // An unknown surface is an error, never a blank image.
+    let missing = backend.snapshot_surface("x11-win-0xdead", 200).await;
+    assert!(missing.is_err(), "unknown surface produced a snapshot");
+
+    let _ = backend.close_surface(&surface.surface_id).await;
+}

@@ -189,3 +189,24 @@ message ListSurfacesRequest {}
 message ListSurfacesResponse {
   repeated RemoteSurface surfaces = 1;
 }
+
+/// One still of a window that is not currently streaming.
+///
+/// The switcher only ever holds live frames for the focused surface, so a card
+/// for any other window has nothing to show. This request asks the host for a
+/// single downscaled still instead of a stream.
+message SnapshotSurfaceRequest {
+  string surface_id = 1;
+  /// Longest edge of the returned still in pixels. 0 asks for native size.
+  uint32 max_dimension = 2;
+}
+
+message SnapshotSurfaceResponse {
+  bool success = 1;
+  /// Raw RGBA8, row-major, top-down, `width * height * 4` bytes.
+  bytes rgba = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  /// Populated when `success` is false so the client can say why.
+  string error = 5;
+}

@@ -271,12 +271,13 @@ private fun ActiveSurfacesOverviewScreen(
                     key = { it.surfaceId },
                 ) { surface ->
                     val frame = snapshots[surface.surfaceId]
-                    val preview = rememberSurfacePreview(surface.surfaceId, frame)
+                    val preview = rememberSurfacePreview(repo, surface.surfaceId, frame)
                     SurfaceOverviewCard(
                         surface = surface,
-                        preview = preview,
+                        preview = preview.bitmap,
                         frameCodec = frame?.codec,
                         hasFrame = frame != null,
+                        fromSnapshot = preview.fromSnapshot,
                         onOpen = {
                             scope.launch {
                                 runCatching { repo.focusSurface(surface.surfaceId) }
@@ -336,20 +337,41 @@ private fun ActiveSurfacesOverviewScreen(
  * decoded bitmap visible while the next one is produced, so cards never flicker back
  * to the placeholder between frames (M7).
  */
+/** A card preview plus where it came from, so the label can stay honest. */
+private data class SurfacePreview(val bitmap: ImageBitmap?, val fromSnapshot: Boolean)
+
 @Composable
 private fun rememberSurfacePreview(
+    repo: KairoRepository,
     surfaceId: String,
     frame: FfiClientEvent.SurfaceFrame?,
-): ImageBitmap? {
-    val preview = remember(surfaceId) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(frame) {
-        val latest = frame ?: return@LaunchedEffect
-        val decoded = withContext(Dispatchers.Default) { decodeRgbaSnapshot(latest) }
-        if (decoded != null) {
-            preview.value = decoded
+): SurfacePreview {
+    val preview = remember(surfaceId) { mutableStateOf<SurfacePreview?>(null) }
+    val stillRequested = remember(surfaceId) { mutableStateOf(false) }
+    LaunchedEffect(surfaceId, frame) {
+        val latest = frame
+        if (latest != null) {
+            val decoded = withContext(Dispatchers.Default) { decodeRgbaSnapshot(latest) }
+            if (decoded != null) {
+                preview.value = SurfacePreview(decoded, fromSnapshot = false)
+                return@LaunchedEffect
+            }
+        }
+        // Only the focused surface streams, and H.264 frames cannot be decoded
+        // here, so the host is asked for a single still instead of the card
+        // pretending there is nothing to show. Once per surface: H.264 frames
+        // arrive continuously and must not re-trigger a capture each time.
+        if (stillRequested.value) return@LaunchedEffect
+        stillRequested.value = true
+        val still = repo.snapshotSurface(surfaceId)
+        if (still != null && still.success && still.rgba.isNotEmpty()) {
+            val decoded = withContext(Dispatchers.Default) {
+                decodeRgbaBitmap(still.width.toInt(), still.height.toInt(), still.rgba)
+            }
+            if (decoded != null) preview.value = SurfacePreview(decoded, fromSnapshot = true)
         }
     }
-    return preview.value
+    return preview.value ?: SurfacePreview(null, fromSnapshot = false)
 }
 
 @Composable
@@ -414,6 +436,7 @@ private fun SurfaceOverviewCard(
     preview: ImageBitmap?,
     frameCodec: String?,
     hasFrame: Boolean,
+    fromSnapshot: Boolean,
     onOpen: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -469,10 +492,13 @@ private fun SurfaceOverviewCard(
                         Text(
                             // Honest label: report the real codec when a frame exists,
                             // otherwise say there is no frame instead of claiming "live".
-                            text = if (hasFrame && !frameCodec.isNullOrBlank()) {
-                                frameCodec.uppercase()
-                            } else {
-                                "NO FRAME"
+                            text = when {
+                                // A still wins the label even when an undecodable
+                                // H.264 frame also exists, because the picture the
+                                // user is looking at came from the snapshot.
+                                fromSnapshot -> "SNAPSHOT"
+                                hasFrame && !frameCodec.isNullOrBlank() -> frameCodec.uppercase()
+                                else -> "NO FRAME"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -637,6 +663,33 @@ private fun isH264Codec(codec: String): Boolean {
         normalized == "avc1" ||
         normalized.contains("h264") ||
         normalized.contains("avc")
+}
+
+/** Decodes a host snapshot (raw RGBA from `SurfaceSnapshot`) into a bitmap. */
+private suspend fun decodeRgbaBitmap(
+    width: Int,
+    height: Int,
+    rgba: ByteArray,
+): ImageBitmap? {
+    if (width <= 0 || height <= 0) return null
+    return decodeRawRgbaSnapshot(
+        FfiClientEvent.SurfaceFrame(
+            surfaceId = "",
+            sequence = 0uL,
+            width = width.toUInt(),
+            height = height.toUInt(),
+            codec = "raw_rgba",
+            data = rgba,
+            x = 0,
+            y = 0,
+            timestampUs = 0uL,
+            isFullFrame = true,
+            isKeyframe = true,
+            fpsHint = 0u,
+            geometryRevision = 0uL,
+        ),
+        maxDimension = 512,
+    )
 }
 
 /** Decodes an encoded H.264 keyframe into a bitmap; null when the codec or decode fails. */

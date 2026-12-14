@@ -81,6 +81,8 @@ pub enum Opcode {
     GpuStartStream = 81,
     GpuStopStream = 82,
     GpuStreamStats = 83,
+    // One-off window still for switcher cards; see engineering/SURFACE_PREVIEWS.md.
+    SurfaceSnapshot = 84,
     TunnelRegister = 90,
     TunnelFrame = 91,
     TunnelHeartbeat = 92,
@@ -150,6 +152,7 @@ impl Opcode {
             81 => Some(Self::GpuStartStream),
             82 => Some(Self::GpuStopStream),
             83 => Some(Self::GpuStreamStats),
+            84 => Some(Self::SurfaceSnapshot),
             90 => Some(Self::TunnelRegister),
             91 => Some(Self::TunnelFrame),
             92 => Some(Self::TunnelHeartbeat),
@@ -314,6 +317,27 @@ mod tests {
             (Opcode::CheckOsImageUpdate, 151),
             (Opcode::ApplyOsImageUpdate, 152),
             (Opcode::OsImageChanged, 153),
+        ] {
+            assert_eq!(opcode.as_u16(), value);
+            assert_eq!(Opcode::from_u16(value), Some(opcode));
+        }
+    }
+
+    #[test]
+    fn surface_opcodes_roundtrip() {
+        // 84 sits in the gap between the GPU block (80..=83) and tunnels (90).
+        // A silent collision here would route someone's frames to the snapshot
+        // handler, so every surface opcode is pinned.
+        for (opcode, value) in [
+            (Opcode::SurfaceInput, 72),
+            (Opcode::SurfaceClose, 73),
+            (Opcode::SurfaceFrame, 74),
+            (Opcode::SurfaceConfigure, 75),
+            (Opcode::SurfaceFocus, 76),
+            (Opcode::SurfaceLifecycle, 77),
+            (Opcode::SurfaceList, 78),
+            (Opcode::SurfaceRequestKeyframe, 79),
+            (Opcode::SurfaceSnapshot, 84),
         ] {
             assert_eq!(opcode.as_u16(), value);
             assert_eq!(Opcode::from_u16(value), Some(opcode));
