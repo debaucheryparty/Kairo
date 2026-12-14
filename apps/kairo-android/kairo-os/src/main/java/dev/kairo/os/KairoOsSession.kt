@@ -3,6 +3,7 @@ package dev.kairo.os
 import android.content.Context
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.core.WallpaperStore
 import dev.kairo.mobile.security.KeystoreProfileStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,9 @@ object KairoOsSession {
 
     @Volatile
     private var repository: KairoRepository? = null
+
+    @Volatile
+    private var wallpaperStore: WallpaperStore? = null
 
     @Volatile
     private var initialized = false
@@ -61,6 +65,15 @@ object KairoOsSession {
                     profileStore = it
                 }
                 KairoRepository(store).also { repository = it }
+            }
+        }
+    }
+
+    fun wallpaperStore(context: Context): WallpaperStore {
+        wallpaperStore?.let { return it }
+        return synchronized(lock) {
+            wallpaperStore ?: WallpaperStore(context.applicationContext).also {
+                wallpaperStore = it
             }
         }
     }

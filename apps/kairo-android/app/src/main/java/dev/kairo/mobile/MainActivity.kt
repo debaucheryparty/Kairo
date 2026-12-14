@@ -44,8 +44,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.core.WallpaperMode
+import dev.kairo.mobile.core.WallpaperStore
+import dev.kairo.mobile.ui.wallpaper.WallpaperScreen
 import dev.kairo.mobile.ui.browser.KairoBrowserScreen
 import dev.kairo.mobile.ui.home.AppSwitcherScreen
 import dev.kairo.mobile.ui.home.ControlCenterScreen
@@ -61,6 +69,7 @@ private object Routes {
     const val SWITCHER = "switcher"
     const val BROWSER = "browser?url={url}"
     const val SURFACE = "surface/{surfaceId}"
+    const val WALLPAPER = "wallpaper"
 
     fun browser(url: String? = null): String =
         if (url.isNullOrBlank()) "browser?url=" else "browser?url=${Uri.encode(url)}"
@@ -82,17 +91,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val repo = (application as KairoApp).repository
+        val app = application as KairoApp
+        val repo = app.repository
+        val wallpaperStore = app.wallpaperStore
 
         setContent {
             KairoTheme(dynamicColor = true) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background,
-                ) {
-                    PreviousCrashDialog()
-                    KairoRootShell(repo = repo, homeRequests = homeRequests)
-                }
+                KairoShell(repo = repo, wallpaperStore = wallpaperStore, homeRequests = homeRequests)
             }
         }
     }
@@ -104,7 +109,40 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
+private fun KairoShell(repo: KairoRepository, wallpaperStore: WallpaperStore, homeRequests: Int) {
+    val wallpaper by wallpaperStore.mode.collectAsStateWithLifecycle()
+    val backdrop = when (wallpaper) {
+        // The phone's own wallpaper shows through; the shell itself adds nothing.
+        WallpaperMode.PHONE -> Modifier.background(Color.Transparent)
+        else -> Modifier.background(
+            Brush.verticalGradient(listOf(wallpaper.topColor(), wallpaper.bottomColor())),
+        )
+    }
+    Box(modifier = Modifier.fillMaxSize().then(backdrop)) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = if (wallpaper == WallpaperMode.PHONE) {
+                MaterialTheme.colorScheme.background
+            } else {
+                Color.Transparent
+            },
+        ) {
+            PreviousCrashDialog()
+            KairoRootShell(
+                repo = repo,
+                wallpaperStore = wallpaperStore,
+                homeRequests = homeRequests,
+            )
+        }
+    }
+}
+
+@Composable
+private fun KairoRootShell(
+    repo: KairoRepository,
+    wallpaperStore: WallpaperStore,
+    homeRequests: Int,
+) {
     val navController = rememberNavController()
     val hostContext = LocalContext.current
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -247,6 +285,13 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     onOpenFiles = { openFilesActivity() },
                     onOpenSystem = { section -> openSystemActivity(section) },
                     onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
+                    onOpenWallpaper = { navController.navigate(Routes.WALLPAPER) { launchSingleTop = true } },
+                )
+            }
+            composable(Routes.WALLPAPER) {
+                WallpaperScreen(
+                    store = wallpaperStore,
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable(Routes.SWITCHER) {

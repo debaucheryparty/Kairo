@@ -32,8 +32,8 @@ android {
         minSdk = 29
         targetSdk = 35
         // Keep upgrades monotonic for installations of the previous launcher.
-        versionCode = 16_00_02_01_02
-        versionName = "0.2.1"
+        versionCode = 16_00_02_01_03
+        versionName = "0.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

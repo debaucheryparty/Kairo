@@ -6,13 +6,13 @@ use kairo_protocol::v1::{AppLaunchMode, AppListScope, AppOrigin, AppVisibility, 
 use crate::app_adapter::{AppAdapterRegistry, is_reviewed};
 use crate::app_manager::{exec_words, primary_binary};
 
-// IDs must match the image bundle's `system_apps` ids (which are
-// `OsNativeScreen::as_str()`), otherwise the fallback duplicates the real entry.
-const CORE_APPS: [(&str, &str, OsNativeScreen); 4] = [
+// The native screens that are real over a host connection. Everything else on
+// Home must be an app the host actually reported: no placeholder tiles for
+// programs the host does not have.
+const CORE_APPS: [(&str, &str, OsNativeScreen); 3] = [
     ("terminal", "Terminal", OsNativeScreen::Terminal),
     ("files", "Files", OsNativeScreen::Files),
-    ("safari", "Browser", OsNativeScreen::Safari),
-    ("activity", "Activity", OsNativeScreen::Activity),
+    ("settings", "Settings", OsNativeScreen::Settings),
 ];
 
 pub(crate) struct AppCatalog {
@@ -42,14 +42,15 @@ impl AppCatalog {
             classify(&registry, &reviewed, &mut app, package);
 
             if !app.native_screen_id.is_empty() && !app.exec.is_empty() {
+                // A reviewed browser/editor still routes to its native screen; a
+                // core tile that exists is filled in from the host entry. Without
+                // a core tile the host app itself stays on Home, so the browser
+                // the user installed is what they see.
                 if let Some(core) = apps.iter_mut().find(|existing| {
                     existing.origin() == AppOrigin::Core
                         && existing.app_id == app.native_screen_id
                         && existing.exec.is_empty()
                 }) {
-                    if core.app_id == "safari" && !app.name.trim().is_empty() {
-                        core.name.clone_from(&app.name);
-                    }
                     core.exec.clone_from(&app.exec);
                     core.platform.clone_from(&app.platform);
                     if core.icon_png.is_empty() && !app.icon_png.is_empty() {
@@ -58,12 +59,11 @@ impl AppCatalog {
                     if core.adapter_profile.is_empty() && !app.adapter_profile.is_empty() {
                         core.adapter_profile.clone_from(&app.adapter_profile);
                     }
-                }
-                if !adopted_screens.contains(&app.native_screen_id) {
-                    adopted_screens.push(app.native_screen_id.clone());
-                    if app.visibility() == AppVisibility::Home {
-                        // Keep the primary core tile on Home instead of showing both "Safari" and "Firefox".
-                        app.visibility = AppVisibility::Library.into();
+                    if !adopted_screens.contains(&app.native_screen_id) {
+                        adopted_screens.push(app.native_screen_id.clone());
+                        if app.visibility() == AppVisibility::Home {
+                            app.visibility = AppVisibility::Library.into();
+                        }
                     }
                 }
             }
@@ -398,9 +398,14 @@ mod tests {
     fn core_apps_always_appear_on_home() {
         let apps = catalog(Vec::new()).list(AppListScope::Home);
         let ids: Vec<&str> = apps.iter().map(|app| app.app_id.as_str()).collect();
-        for expected in ["terminal", "files", "safari", "activity"] {
+        for expected in ["terminal", "files", "settings"] {
             assert!(ids.contains(&expected), "missing core app {expected}");
         }
+        assert_eq!(
+            ids.len(),
+            3,
+            "Home must show only the three real native apps, got {ids:?}"
+        );
         assert!(
             apps.iter()
                 .all(|app| app.visibility() == AppVisibility::Home)
@@ -449,34 +454,21 @@ mod tests {
     }
 
     #[test]
-    fn safari_adopts_installed_browser_exec_and_avoids_home_duplicate() {
+    fn installed_browser_appears_on_home_with_its_own_name_and_exec() {
         for (browser_id, exec) in [
             ("firefox", "/usr/bin/firefox %u"),
             ("google-chrome", "/usr/bin/google-chrome %U"),
         ] {
             let home = catalog(vec![discovered(browser_id, exec, "gui")]).list(AppListScope::Home);
-            let Some(safari) = home.iter().find(|app| app.app_id == "safari") else {
-                panic!("{browser_id}: Home must keep the safari core tile");
+            let Some(browser) = home.iter().find(|app| app.app_id == browser_id) else {
+                panic!("{browser_id}: the installed browser must be on Home");
             };
-            assert_eq!(safari.name, browser_id);
-            assert_eq!(
-                safari.exec, exec,
-                "{browser_id}: safari must adopt the installed browser's exec"
-            );
+            assert_eq!(browser.exec, exec);
+            assert_eq!(browser.launch_mode(), AppLaunchMode::NativeBrowser);
             assert_eq!(
                 home.iter().filter(|app| app.app_id == "safari").count(),
-                1,
-                "{browser_id}: Home must keep exactly one safari tile"
-            );
-            assert!(
-                !home.iter().any(|app| app.app_id == browser_id),
-                "{browser_id}: Home must not duplicate the adopted browser"
-            );
-            let library =
-                catalog(vec![discovered(browser_id, exec, "gui")]).list(AppListScope::Library);
-            assert!(
-                library.iter().any(|app| app.app_id == browser_id),
-                "{browser_id}: the discovered browser must remain in the library"
+                0,
+                "{browser_id}: no Safari placeholder without an installed browser behind it"
             );
         }
     }
@@ -598,10 +590,16 @@ mod tests {
     #[test]
     fn core_apps_appear_exactly_once_in_catalog() {
         let apps = catalog(Vec::new()).list(AppListScope::Catalog);
-        for expected in ["terminal", "files", "safari", "activity"] {
+        for expected in ["terminal", "files", "settings"] {
             let count = apps.iter().filter(|app| app.app_id == expected).count();
             assert_eq!(count, 1, "core app {expected} must appear exactly once");
         }
+        assert!(
+            !apps
+                .iter()
+                .any(|app| app.app_id == "safari" || app.app_id == "activity"),
+            "no placeholder tiles for programs the host does not have"
+        );
     }
 
     #[test]

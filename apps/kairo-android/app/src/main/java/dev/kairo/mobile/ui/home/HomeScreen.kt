@@ -14,7 +14,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,7 +40,6 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -51,8 +49,6 @@ import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dashboard
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -67,13 +63,11 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewCarousel
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,15 +75,19 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -97,14 +95,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -153,13 +151,13 @@ import kotlin.math.roundToInt
 private const val T3_CODE_ANDROID_PACKAGE = "com.t3tools.t3code"
 private const val T3_CODE_DOWNLOAD_URL = "https://github.com/pingdotgg/t3code/releases"
 
-private enum class SourceFilter { ALL, HOST, ANDROID }
+private enum class SourceFilter { HOST, ANDROID }
 
 private data class LocalAndroidApp(
     val packageName: String,
     val activityName: String,
     val label: String,
-    val icon: ImageBitmap?,
+    val info: android.content.pm.ResolveInfo,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -173,6 +171,7 @@ fun HomeScreen(
     onOpenFiles: () -> Unit,
     onOpenSystem: (Int) -> Unit,
     onOpenSwitcher: () -> Unit,
+    onOpenWallpaper: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -183,20 +182,23 @@ fun HomeScreen(
     val connection by repo.connectionState.collectAsStateWithLifecycle()
     val apps by repo.apps.collectAsStateWithLifecycle()
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
-    val metrics by repo.metrics.collectAsStateWithLifecycle()
     val pinned by repo.pinnedAppIds.collectAsStateWithLifecycle()
     val provisioning by repo.appProvisioning.collectAsStateWithLifecycle()
     val mobileViewportMode by repo.mobileViewportMode.collectAsStateWithLifecycle()
     val connected = connection as? ConnectionState.Connected
 
     var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(SourceFilter.ALL) }
+    var source by rememberSaveable(connected?.profile?.id) { mutableStateOf(SourceFilter.HOST) }
+    val filter = if (connected == null) SourceFilter.ANDROID else source
+    var menuOpen by remember { mutableStateOf(false) }
     var launchingAppId by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val localAndroidApps by produceState<List<LocalAndroidApp>>(emptyList(), context) {
+    val installedApps by produceState<List<LocalAndroidApp>?>(null, context, filter) {
+        if (filter != SourceFilter.ANDROID) return@produceState
         value = withContext(Dispatchers.IO) { queryLocalAndroidApps(context.packageManager, context.packageName) }
     }
+    val localAndroidApps = installedApps.orEmpty()
     val hasAndroidT3Code = remember(localAndroidApps) {
         localAndroidApps.any { it.packageName == T3_CODE_ANDROID_PACKAGE }
     }
@@ -299,6 +301,10 @@ fun HomeScreen(
                     onOpenFiles()
                     return
                 }
+                id == "settings" || screen == "settings" -> {
+                    onOpenSystem(1)
+                    return
+                }
                 app.launchMode == FfiAppLaunchMode.NATIVE_BROWSER && app.exec.isBlank() -> {
                     onOpenBrowser(null)
                     return
@@ -345,16 +351,55 @@ fun HomeScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Kairo") },
+                // Host actions (Terminal, Files, Packages, Windows) live in one menu;
+                // they are never repeated as rows or chips inside the grid.
+                title = {
+                    Text(connected?.profile?.name?.ifBlank { "Apps" } ?: "Apps",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 actions = {
-                    IconButton(onClick = if (connected != null) onOpenTerminal else onOpenOnboarding) {
-                        Icon(Icons.Rounded.Terminal, contentDescription = "Host Terminal")
+                    if (connected == null) {
+                        TextButton(onClick = onOpenOnboarding) { Text("Connect") }
                     }
-                    IconButton(onClick = if (connected != null) onOpenFiles else onOpenOnboarding) {
-                        Icon(Icons.Rounded.Folder, contentDescription = "Host Files")
-                    }
-                    IconButton(onClick = { if (connected != null) onOpenSystem(1) else onOpenOnboarding() }) {
-                        Icon(Icons.Rounded.Tune, contentDescription = "Host System & Packages")
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Rounded.MoreVert, "More options") }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            if (connected != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Terminal") },
+                                    leadingIcon = { Icon(Icons.Rounded.Terminal, null) },
+                                    onClick = { menuOpen = false; onOpenTerminal() },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Files") },
+                                    leadingIcon = { Icon(Icons.Rounded.Folder, null) },
+                                    onClick = { menuOpen = false; onOpenFiles() },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Packages") },
+                                    leadingIcon = { Icon(Icons.Rounded.Dashboard, null) },
+                                    onClick = { menuOpen = false; onOpenSystem(2) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Windows (${surfaces.size})") },
+                                    leadingIcon = { Icon(Icons.Rounded.ViewCarousel, null) },
+                                    onClick = { menuOpen = false; onOpenSwitcher() },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("System") },
+                                    onClick = { menuOpen = false; onOpenSystem(1) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Switch machine") },
+                                    onClick = { menuOpen = false; onOpenOnboarding() },
+                                )
+                                HorizontalDivider()
+                            }
+                            DropdownMenuItem(
+                                text = { Text(if (hasAndroidT3Code) "Open T3 Code" else "T3 Code") },
+                                onClick = { menuOpen = false; openOrDownloadT3Code() },
+                            )
+                        }
                     }
                 },
                 windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
@@ -366,38 +411,29 @@ fun HomeScreen(
             columns = GridCells.Fixed(4),
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .widthIn(max = 760.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(padding),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(
                     modifier = Modifier.fillMaxWidth().animateContentSize(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    HostStatusCard(
-                        connected = connected,
-                        metrics = metrics,
-                        windows = surfaces.size,
-                        mobileTranslate = mobileViewportMode,
-                        hasAndroidT3Code = hasAndroidT3Code,
-                        onConnect = onOpenOnboarding,
-                        onOpenSwitcher = onOpenSwitcher,
-                        onOpenTerminal = onOpenTerminal,
-                        onOpenFiles = onOpenFiles,
-                        onOpenSystem = { onOpenSystem(2) },
-                        onToggleMobileTranslate = { repo.setMobileViewportMode(!mobileViewportMode) },
-                        onOpenT3Code = ::openOrDownloadT3Code,
-                    )
-                    OutlinedTextField(
+                    TextField(
+                        colors = TextFieldDefaults.colors(
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
                         value = query,
                         onValueChange = { query = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        shape = RoundedCornerShape(28.dp),
-                        placeholder = { Text("Search Android & host apps") },
+                        shape = RoundedCornerShape(24.dp),
+                        placeholder = { Text(if (filter == SourceFilter.HOST) "Search server apps" else "Search phone apps") },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                         trailingIcon = if (query.isEmpty()) null else {
                             {
@@ -409,57 +445,90 @@ fun HomeScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                     )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = filter == SourceFilter.ALL,
-                            onClick = { filter = SourceFilter.ALL },
-                            label = { Text("All") },
-                        )
-                        if (connected != null) {
-                            FilterChip(
-                                selected = filter == SourceFilter.HOST,
-                                onClick = { filter = SourceFilter.HOST },
-                                label = { Text("Host (${hostApps.size})") },
-                            )
-                        }
-                        FilterChip(
-                            selected = filter == SourceFilter.ANDROID,
-                            onClick = { filter = SourceFilter.ANDROID },
-                            label = { Text("Android (${localAndroidApps.size})") },
-                        )
-                    }
                     AnimatedVisibility(visible = error != null) {
                         error?.let { message -> ErrorBanner(message) { error = null } }
                     }
                     AnimatedVisibility(visible = provisioning.running || provisioning.message.isNotBlank()) {
                         AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
                     }
+                    if (connected != null) {
+                        // One segmented control: Server / This phone. There is no "All"
+                        // chip, because "all" is what the two tabs add up to.
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = filter == SourceFilter.HOST,
+                                onClick = { source = SourceFilter.HOST },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                            ) { Text("Server") }
+                            SegmentedButton(
+                                selected = filter == SourceFilter.ANDROID,
+                                onClick = { source = SourceFilter.ANDROID },
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                            ) { Text("This phone") }
+                        }
+                    }
                 }
             }
 
-            if (connected != null && filter != SourceFilter.ANDROID) {
+            // A phone setting, so it is always reachable, connected or not.
+            if (needle.isEmpty() && (filter != SourceFilter.HOST || connected == null)) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    SectionHeader(
-                        icon = Icons.Rounded.DesktopWindows,
-                        title = "Host Apps",
-                        trailing = if (mobileViewportMode) "Mobile Translate ON" else "Desktop 16:9",
-                    )
+                    Surface(
+                        onClick = onOpenWallpaper,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Wallpaper,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text("Home & wallpaper", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Change the backdrop",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                 }
-                if (filteredHostApps.isEmpty()) {
+            }
+
+            val emptyMessage = when {
+                needle.isNotEmpty() -> "No apps match \"$needle\"."
+                filter == SourceFilter.ANDROID -> "No other launchable phone apps."
+                else -> "No apps found on the host."
+            }
+            when {
+                filter == SourceFilter.ANDROID && installedApps == null -> {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        EmptyPanel(
-                            title = if (needle.isEmpty()) "No remote apps found" else "No matching host apps",
-                            detail = if (needle.isEmpty()) {
-                                "Install apps on the host or use Terminal and Files from the toolbar."
-                            } else {
-                                "No host apps matched \"$needle\"."
-                            },
+                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                }
+                filter != SourceFilter.HOST -> {
+                    // Phone apps first: they need no server and stay reachable offline.
+                    items(filteredAndroidApps, key = { "android:${it.packageName}:${it.activityName}" }) { local ->
+                        AppGridTile(
+                            label = local.label,
+                            onOpen = { launchAndroidApp(local) },
+                            icon = { AndroidAppBadge(local) },
                         )
                     }
-                } else {
+                    if (filteredAndroidApps.isEmpty() && filteredHostApps.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) { EmptyPanel("Nothing here", emptyMessage) }
+                    }
+                }
+                filter != SourceFilter.ANDROID -> {
                     items(filteredHostApps, key = { "host:${it.appId}" }) { app ->
                         val isPinned = app.appId in pinned
                         AppGridTile(
@@ -480,154 +549,12 @@ fun HomeScreen(
                             icon = { HostAppBadge(app) },
                         )
                     }
-                }
-            }
-
-            if (filter != SourceFilter.HOST) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    SectionHeader(
-                        icon = Icons.Rounded.Android,
-                        title = "Android Apps",
-                        trailing = "${filteredAndroidApps.size}",
-                    )
-                }
-                if (filteredAndroidApps.isEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        EmptyPanel(
-                            title = "No matching Android apps",
-                            detail = "Installed Android launcher apps appear here automatically.",
-                        )
-                    }
-                } else {
-                    items(filteredAndroidApps, key = { "android:${it.packageName}:${it.activityName}" }) { local ->
-                        AppGridTile(
-                            label = local.label,
-                            onOpen = { launchAndroidApp(local) },
-                            icon = { AndroidAppBadge(local) },
-                        )
+                    if (filteredHostApps.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            EmptyPanel(if (needle.isEmpty()) "No server apps" else "No matches", emptyMessage)
+                        }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HostStatusCard(
-    connected: ConnectionState.Connected?,
-    metrics: FfiSystemMetrics?,
-    windows: Int,
-    mobileTranslate: Boolean,
-    hasAndroidT3Code: Boolean,
-    onConnect: () -> Unit,
-    onOpenSwitcher: () -> Unit,
-    onOpenTerminal: () -> Unit,
-    onOpenFiles: () -> Unit,
-    onOpenSystem: () -> Unit,
-    onToggleMobileTranslate: () -> Unit,
-    onOpenT3Code: () -> Unit,
-) {
-    val profile = connected?.handshake?.systemProfile
-    val platform = hostPlatform(profile)
-    val hostName = connected?.profile?.name?.takeIf { it.isNotBlank() } ?: platform.label
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                ) {
-                    Icon(
-                        imageVector = platform.icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(10.dp).size(22.dp),
-                    )
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (connected == null) "Local Android Mode" else hostName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val cpuRam = metrics?.let {
-                        "CPU ${formatPercent(it.cpuUsagePercent)} · RAM ${formatPercent(memoryFraction(it) * 100)}"
-                    }
-                    Text(
-                        text = if (connected == null) {
-                            "Connect a Linux, Windows, or macOS host to launch remote apps"
-                        } else {
-                            listOfNotNull(platform.label, cpuRam).joinToString(" · ")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (connected == null) {
-                    FilledTonalButton(onClick = onConnect) {
-                        Text("Connect")
-                    }
-                } else if (windows > 0) {
-                    AssistChip(
-                        onClick = onOpenSwitcher,
-                        label = { Text("$windows open") },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.ViewCarousel, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (connected != null) {
-                    AssistChip(
-                        onClick = onOpenTerminal,
-                        label = { Text("Terminal") },
-                        leadingIcon = { Icon(Icons.Rounded.Terminal, null, Modifier.size(16.dp)) },
-                    )
-                    AssistChip(
-                        onClick = onOpenFiles,
-                        label = { Text("Files") },
-                        leadingIcon = { Icon(Icons.Rounded.Folder, null, Modifier.size(16.dp)) },
-                    )
-                    AssistChip(
-                        onClick = onOpenSystem,
-                        label = { Text("Packages") },
-                        leadingIcon = { Icon(Icons.Rounded.Settings, null, Modifier.size(16.dp)) },
-                    )
-                }
-                FilterChip(
-                    selected = mobileTranslate,
-                    onClick = onToggleMobileTranslate,
-                    label = { Text(if (mobileTranslate) "Mobile Viewport" else "Desktop Viewport") },
-                    leadingIcon = {
-                        Icon(
-                            if (mobileTranslate) Icons.Rounded.PhoneAndroid else Icons.Rounded.DesktopWindows,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    },
-                )
-                AssistChip(
-                    onClick = onOpenT3Code,
-                    label = { Text(if (hasAndroidT3Code) "Open T3 Code" else "Download T3 Code") },
-                    leadingIcon = {
-                        Icon(
-                            if (hasAndroidT3Code) Icons.Rounded.Public else Icons.Rounded.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    },
-                )
             }
         }
     }
@@ -667,7 +594,7 @@ private fun AppGridTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(Modifier.widthIn(max = 56.dp).fillMaxWidth().heightIn(min = 48.dp).aspectRatio(1f)) {
+            Box(Modifier.widthIn(max = 52.dp).fillMaxWidth().heightIn(min = 48.dp).aspectRatio(1f)) {
                 icon()
                 if (pinned && !launching) {
                     Surface(
@@ -744,6 +671,9 @@ private fun AppGridTile(
 
 @Composable
 private fun HostAppBadge(app: FfiLinuxApp) {
+    // The host's own icon when it has one. The fallback colours are derived from
+    // the app id, so each app keeps one stable colour across launches instead of
+    // every icon sharing the same grey box.
     val artwork by produceState<ImageBitmap?>(null, app.iconPng) {
         value = withContext(Dispatchers.Default) {
             if (app.iconPng.isEmpty()) null else runCatching {
@@ -751,50 +681,89 @@ private fun HostAppBadge(app: FfiLinuxApp) {
             }.getOrNull()
         }
     }
+    val seed = Math.floorMod(app.appId.hashCode(), BADGE_HUES.size)
+    val tint = BADGE_HUES[seed]
+    val shape = RoundedCornerShape(14.dp)
+    val hasArtwork = artwork != null
     Surface(
         modifier = Modifier.fillMaxSize(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = shape,
+        color = if (hasArtwork) Color.Transparent else tint.container(),
     ) {
         Box(contentAlignment = Alignment.Center) {
             when {
-                artwork != null -> Image(artwork!!, null, Modifier.fillMaxSize(0.74f), contentScale = ContentScale.Fit)
+                artwork != null ->
+                    Image(artwork!!, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 app.isTerminal -> Icon(
                     Icons.Rounded.Terminal,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.fillMaxSize(0.50f),
+                    tint = tint.content(),
+                    modifier = Modifier.fillMaxSize(0.46f),
+                )
+                app.launchMode == FfiAppLaunchMode.NATIVE_BROWSER -> Icon(
+                    Icons.Rounded.Public,
+                    contentDescription = null,
+                    tint = tint.content(),
+                    modifier = Modifier.fillMaxSize(0.46f),
                 )
                 else -> Text(
-                    text = app.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    text = appLabel(app),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = tint.content(),
                     fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
         }
     }
 }
 
+/** Short label for apps without artwork: their first word, not one letter. */
+private fun appLabel(app: FfiLinuxApp): String =
+    app.name.trim().split(Regex("\\s+")).take(2).joinToString(" ").ifBlank { "?" }
+
+/**
+ * One visual family for fallback badges: a tinted container and its content
+ * colour, all drawn from Material's tonal palette.
+ */
+private class BadgeTint(private val role: Int) {
+    @Composable
+    fun container(): Color = when (role) {
+        0 -> MaterialTheme.colorScheme.primaryContainer
+        1 -> MaterialTheme.colorScheme.secondaryContainer
+        2 -> MaterialTheme.colorScheme.tertiaryContainer
+        3 -> MaterialTheme.colorScheme.surfaceContainerHighest
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+
+    @Composable
+    fun content(): Color = when (role) {
+        0 -> MaterialTheme.colorScheme.onPrimaryContainer
+        1 -> MaterialTheme.colorScheme.onSecondaryContainer
+        2 -> MaterialTheme.colorScheme.onTertiaryContainer
+        3 -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+}
+
+private val BADGE_HUES = List(4) { BadgeTint(it) }
+
 @Composable
 private fun AndroidAppBadge(app: LocalAndroidApp) {
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            if (app.icon != null) {
-                Image(app.icon, app.label, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            } else {
-                Icon(
-                    Icons.Rounded.Android,
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(0.55f),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
+    val pm = LocalContext.current.packageManager
+    val icon by produceState<ImageBitmap?>(null, app.info, pm) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { app.info.loadIcon(pm).toBitmapOrNull(128) }.getOrNull()
         }
+    }
+    val artwork = icon
+    if (artwork != null) {
+        Image(artwork, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+    } else {
+        Icon(Icons.Rounded.Android, null, Modifier.fillMaxSize(), tint = MaterialTheme.colorScheme.primary)
     }
 }
 
@@ -1005,7 +974,7 @@ fun ControlCenterScreen(
                         ListItem(
                             modifier = Modifier.clickable(onClick = onOpenHosts),
                             leadingContent = { Icon(platform.icon, contentDescription = null) },
-                            headlineContent = { Text("Host Connection") },
+                            headlineContent = { Text("Machine") },
                             supportingContent = {
                                 Text(
                                     if (connected == null) "Not connected"
@@ -1016,16 +985,16 @@ fun ControlCenterScreen(
                         ListItem(
                             modifier = Modifier.clickable(onClick = onOpenSwitcher),
                             leadingContent = { Icon(Icons.Rounded.ViewCarousel, contentDescription = null) },
-                            headlineContent = { Text("Remote Windows") },
+                            headlineContent = { Text("Windows") },
                             supportingContent = { Text("${surfaces.size} running") },
                         )
                         ListItem(
                             modifier = Modifier.clickable(onClick = onOpenSettings),
                             leadingContent = { Icon(Icons.Rounded.Dashboard, contentDescription = null) },
-                            headlineContent = { Text("Host Packages, Services & Metrics") },
+                            headlineContent = { Text("System") },
                             supportingContent = {
                                 Text(
-                                    metrics?.let { "CPU ${formatPercent(it.cpuUsagePercent)}" }
+                                    metrics?.let { "CPU ${formatPercent(it.cpuUsagePercent)} · RAM ${formatPercent(memoryFraction(it) * 100)}" }
                                         ?: (profile?.osName?.ifBlank { platform.label } ?: platform.label),
                                 )
                             },
@@ -1033,7 +1002,7 @@ fun ControlCenterScreen(
                         ListItem(
                             modifier = Modifier.clickable { repo.setMobileViewportMode(!mobileMode) },
                             leadingContent = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
-                            headlineContent = { Text("Mobile Portrait App Translation") },
+                            headlineContent = { Text("Fit apps to phone") },
                             supportingContent = {
                                 Text(
                                     if (mobileMode) {
@@ -1053,31 +1022,19 @@ fun ControlCenterScreen(
                     }
                 }
             }
-            item {
-                Box(Modifier.widthIn(max = 660.dp).fillMaxWidth()) {
-                    if (players.isEmpty()) {
-                        EmptyPanel("Media", "No active remote media players.")
-                    } else {
-                        MediaSection(players) { playerId, action ->
-                            scope.launch {
-                                runCatching { repo.mediaControl(playerId, action) }
-                                    .onFailure { error = it.shortMessage() }
-                            }
-                        }
+            if (players.isNotEmpty()) item {
+                MediaSection(players) { playerId, action ->
+                    scope.launch {
+                        runCatching { repo.mediaControl(playerId, action) }
+                            .onFailure { error = it.shortMessage() }
                     }
                 }
             }
-            item {
-                Box(Modifier.widthIn(max = 660.dp).fillMaxWidth()) {
-                    if (notifications.isEmpty()) {
-                        EmptyPanel("Notifications", "No remote notifications.")
-                    } else {
-                        NotificationTray(notifications, expanded, { expanded = !expanded }) { id ->
-                            scope.launch {
-                                runCatching { repo.closeNotification(id) }
-                                    .onFailure { error = it.shortMessage() }
-                            }
-                        }
+            if (notifications.isNotEmpty()) item {
+                NotificationTray(notifications, expanded, { expanded = !expanded }) { id ->
+                    scope.launch {
+                        runCatching { repo.closeNotification(id) }
+                            .onFailure { error = it.shortMessage() }
                     }
                 }
             }
@@ -1314,8 +1271,7 @@ private fun queryLocalAndroidApps(pm: PackageManager, selfPackage: String): List
             val act = info.activityInfo?.name ?: return@mapNotNull null
             if (pkg == selfPackage) return@mapNotNull null
             val label = runCatching { info.loadLabel(pm).toString() }.getOrElse { pkg }
-            val bitmap = runCatching { info.loadIcon(pm).toBitmapOrNull(128) }.getOrNull()
-            LocalAndroidApp(pkg, act, label, bitmap)
+            LocalAndroidApp(pkg, act, label, info)
         }
         .distinctBy { "${it.packageName}:${it.activityName}" }
         .sortedBy { it.label.lowercase(Locale.US) }

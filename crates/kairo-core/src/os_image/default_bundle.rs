@@ -1,9 +1,9 @@
 //! Embedded iOS 18 Liquid shell configuration.
 
 use super::schema::{
-    OsAppAdapterRule, OsAppLaunchMode, OsAppRequirement, OsAppVisibility, OsHomeLayout,
-    OsImageBundle, OsNativeScreen, OsPageBlueprint, OsPageComponent, OsPageComponentKind,
-    OsSystemAppSpec, OsThemeSpec, SCHEMA_VERSION,
+    OsAppAdapterRule, OsAppLaunchMode, OsAppVisibility, OsHomeLayout, OsImageBundle,
+    OsNativeScreen, OsPageBlueprint, OsPageComponent, OsPageComponentKind, OsSystemAppSpec,
+    OsThemeSpec, SCHEMA_VERSION,
 };
 
 pub const DEFAULT_IMAGE_ID: &str = "ios-18-liquid";
@@ -12,9 +12,7 @@ pub const DEFAULT_BUILD_NUMBER: u64 = 180400;
 
 #[must_use]
 pub fn default_bundle() -> OsImageBundle {
-    use OsNativeScreen::{
-        Activity, Appstore, Calculator, Files, Hosts, Notes, Safari, Settings, Terminal,
-    };
+    use OsNativeScreen::{Files, Settings, Terminal};
 
     OsImageBundle {
         schema_version: SCHEMA_VERSION,
@@ -32,25 +30,14 @@ pub fn default_bundle() -> OsImageBundle {
         home_layout: OsHomeLayout {
             columns: 4,
             rows: 6,
-            app_ids: strings(&[
-                "hosts",
-                "notes",
-                "calculator",
-                "activity",
-                "settings",
-                "appstore",
-            ]),
-            dock_app_ids: strings(&["safari", "files", "terminal"]),
+            // Only apps that are real native screens over a host connection.
+            // Anything else on Home is an app the host actually reported.
+            app_ids: strings(&["settings"]),
+            dock_app_ids: strings(&["files", "terminal"]),
         },
         system_apps: [
-            (Hosts, "Hosts"),
-            (Safari, "Browser"),
-            (Files, "Files"),
             (Terminal, "Terminal"),
-            (Notes, "Notes"),
-            (Calculator, "Calculator"),
-            (Appstore, "Packages"),
-            (Activity, "Activity"),
+            (Files, "Files"),
             (Settings, "Settings"),
         ]
         .into_iter()
@@ -64,7 +51,7 @@ pub fn default_bundle() -> OsImageBundle {
         })
         .collect(),
         app_adapter_rules: vec![
-            rule(
+            browser_rule(
                 "chrome",
                 &["google-chrome", "google-chrome-stable", "com.google.Chrome"],
                 &[
@@ -73,25 +60,21 @@ pub fn default_bundle() -> OsImageBundle {
                     "google-chrome-beta",
                     "google-chrome-unstable",
                 ],
-                Some(Safari),
             ),
-            rule(
+            browser_rule(
                 "chromium",
                 &["chromium", "chromium-browser", "org.chromium.Chromium"],
                 &["chromium", "chromium-browser"],
-                Some(Safari),
             ),
-            rule(
+            browser_rule(
                 "firefox",
                 &["firefox", "firefox-esr", "org.mozilla.firefox"],
                 &["firefox", "firefox-esr"],
-                Some(Safari),
             ),
-            rule(
+            browser_rule(
                 "brave",
                 &["brave-browser", "brave-browser-beta", "com.brave.Browser"],
                 &["brave", "brave-browser", "brave-bin", "brave-browser-beta"],
-                Some(Safari),
             ),
             rule(
                 "calculator",
@@ -114,7 +97,7 @@ pub fn default_bundle() -> OsImageBundle {
                     "elementary-calculator",
                     "qalculate-gtk",
                 ],
-                Some(Calculator),
+                None,
             ),
             rule(
                 "file-manager",
@@ -140,7 +123,7 @@ pub fn default_bundle() -> OsImageBundle {
                     "caja",
                     "elementary-files",
                 ],
-                Some(Files),
+                None,
             ),
             rule(
                 "text-editor",
@@ -166,7 +149,7 @@ pub fn default_bundle() -> OsImageBundle {
                     "geany",
                     "pluma",
                 ],
-                Some(Notes),
+                None,
             ),
             rule(
                 "system-monitor",
@@ -185,7 +168,7 @@ pub fn default_bundle() -> OsImageBundle {
                     "xfce4-taskmanager",
                     "mate-system-monitor",
                 ],
-                Some(Activity),
+                None,
             ),
             rule(
                 "t3code",
@@ -250,26 +233,9 @@ pub fn default_bundle() -> OsImageBundle {
                 None,
             ),
         ],
-        // The packages behind the iOS apps that are really host programs. A new
-        // image declares its own set, and the agent installs what is missing.
-        app_requirements: vec![
-            requirement(
-                "safari",
-                Some(Safari),
-                &["firefox-esr", "chromium", "firefox"],
-            ),
-            requirement(
-                "notes",
-                Some(Notes),
-                &["gnome-text-editor", "gedit", "mousepad"],
-            ),
-            requirement(
-                "calculator",
-                Some(Calculator),
-                &["gnome-calculator", "galculator", "mate-calc"],
-            ),
-            requirement("activity", Some(Activity), &["gnome-system-monitor"]),
-        ],
+        // No host programs are installed behind the user's back: the catalog
+        // only shows apps the host has, and the three native screens need none.
+        app_requirements: Vec::new(),
         pages: vec![
             page("home", "Home", OsPageComponentKind::AppGrid),
             page("library", "App Library", OsPageComponentKind::AppLibrary),
@@ -281,6 +247,21 @@ pub fn default_bundle() -> OsImageBundle {
 
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+/// A browser still routes to the browser screen; the catalog keeps the host
+/// browser itself as the Home entry, so no Safari tile is invented.
+fn browser_rule(id: &str, desktop_ids: &[&str], package_names: &[&str]) -> OsAppAdapterRule {
+    OsAppAdapterRule {
+        id: id.into(),
+        desktop_ids: strings(desktop_ids),
+        package_names: strings(package_names),
+        categories: Vec::new(),
+        is_terminal: Some(false),
+        launch_mode: OsAppLaunchMode::NativeBrowser,
+        native_screen_id: Some(OsNativeScreen::Safari),
+        adapter_profile: id.into(),
+    }
 }
 
 fn rule(
@@ -301,18 +282,6 @@ fn rule(
         ),
         native_screen_id,
         adapter_profile: id.into(),
-    }
-}
-
-fn requirement(
-    app_id: &str,
-    native_screen_id: Option<OsNativeScreen>,
-    packages: &[&str],
-) -> OsAppRequirement {
-    OsAppRequirement {
-        app_id: app_id.into(),
-        native_screen_id,
-        packages: strings(packages),
     }
 }
 

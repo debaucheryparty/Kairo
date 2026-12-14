@@ -95,13 +95,7 @@ fn reviewed_browser_id_resolves_to_native_browser() {
 #[test]
 fn known_gui_adapter_rules_never_stream() {
     let bundle = default_bundle();
-    for id in [
-        "chromium",
-        "firefox",
-        "org.kde.dolphin",
-        "org.gnome.TextEditor",
-        "gnome-system-monitor",
-    ] {
+    for id in ["chromium", "firefox"] {
         let resolved = resolve_host_app(&bundle, id, None, &[], false);
         assert_ne!(
             mode(&resolved),

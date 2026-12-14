@@ -40,9 +40,16 @@ pub fn resolve_host_app(
         });
 
     if let Some((_, rule)) = matched_rule {
+        // A browser is shown in the browser surface; without a Safari tile the
+        // host browser itself stays the entry, still routed as a browser.
+        let native_browser = rule.adapter_profile == "safari" && !is_terminal;
         return (
             origin,
-            visibility,
+            if native_browser {
+                AppVisibility::Home
+            } else {
+                visibility
+            },
             rule.launch_mode.into(),
             rule.native_screen_id
                 .map_or("", OsNativeScreen::as_str)

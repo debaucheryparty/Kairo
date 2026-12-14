@@ -2108,7 +2108,25 @@ impl X11Backend {
         } else {
             let wm_class = Self::get_window_wm_class(conn, client_win)
                 .unwrap_or_else(|| "x11-app".to_string());
-            (None, wm_class)
+            // Some toolkits (xmessage, Tk apps) never set `_NET_WM_PID`, which
+            // would leave their windows unattributed and a launch wait hanging.
+            // Fall back to a running app whose id matches the window class.
+            let matched_opt = pid_to_app.read().ok().and_then(|map| {
+                let needle = wm_class.to_ascii_lowercase();
+                map.iter()
+                    .find(|(_, app)| {
+                        let app_lower = app.to_ascii_lowercase();
+                        app_lower == needle
+                            || needle.starts_with(&app_lower)
+                            || app_lower.starts_with(&needle)
+                    })
+                    .map(|(&pid, app)| (pid, app.clone()))
+            });
+            if let Some((mpid, mapp)) = matched_opt {
+                (Some(mpid), mapp)
+            } else {
+                (None, wm_class)
+            }
         };
 
         let dmg_id = match conn.generate_id() {

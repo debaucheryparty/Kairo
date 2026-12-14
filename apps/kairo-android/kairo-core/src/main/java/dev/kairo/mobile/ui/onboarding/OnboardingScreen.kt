@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -36,7 +35,15 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -49,23 +56,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -121,15 +124,18 @@ fun OnboardingScreen(
     var selectedTab by rememberSaveable { mutableStateOf(TAB_SAVED) }
     val connectionState by repo.connectionState.collectAsStateWithLifecycle()
     val gatewayScope = rememberCoroutineScope()
+    BackHandler(enabled = selectedTab != TAB_SAVED) { selectedTab = TAB_SAVED }
 
     Scaffold(
         topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                ),
+            TopAppBar(
                 title = {
-                    Text(if (onEnterKairoOs != null) "Kairo Gateway" else "Connect to Kairo")
+                    Text(when (selectedTab) {
+                        TAB_DIRECT -> "Connect to a server"
+                        TAB_SSH -> "Set up over SSH"
+                        TAB_CLOUD -> "Cloud providers"
+                        else -> "Machines"
+                    })
                 },
                 navigationIcon = {
                     if (selectedTab != TAB_SAVED) {
@@ -149,71 +155,19 @@ fun OnboardingScreen(
                 .imePadding(),
         ) {
             val connected = connectionState as? ConnectionState.Connected
-            if (connected != null && onEnterKairoOs != null) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "Connected: ${connected.profile.name}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        Text(
-                            text = connected.profile.endpoint,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = onEnterKairoOs) {
-                                Text("Enter Kairo OS")
-                            }
-                            OutlinedButton(
-                                onClick = { gatewayScope.launch { runCatching { repo.disconnect() } } },
-                            ) {
-                                Text("Disconnect")
-                            }
+            if (selectedTab == TAB_SAVED && connected != null && onEnterKairoOs != null) {
+                ListItem(
+                    modifier = Modifier.clickable(onClick = onEnterKairoOs),
+                    headlineContent = { Text("Open ${connected.profile.name}") },
+                    supportingContent = { Text("Connected") },
+                    trailingContent = {
+                        TextButton(onClick = { gatewayScope.launch { runCatching { repo.disconnect() } } }) {
+                            Text("Disconnect")
                         }
-                    }
-                }
+                    },
+                )
+                HorizontalDivider()
             }
-            PrimaryTabRow(
-                selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                contentColor = MaterialTheme.colorScheme.primary,
-            ) {
-                Tab(
-                    selected = selectedTab == TAB_SAVED,
-                    onClick = { selectedTab = TAB_SAVED },
-                    text = { Text("Saved") },
-                )
-                Tab(
-                    selected = selectedTab == TAB_DIRECT,
-                    onClick = { selectedTab = TAB_DIRECT },
-                    text = { Text("Direct") },
-                )
-                Tab(
-                    selected = selectedTab == TAB_CLOUD,
-                    onClick = { selectedTab = TAB_CLOUD },
-                    text = { Text("Cloud API") },
-                )
-                Tab(
-                    selected = selectedTab == TAB_SSH,
-                    onClick = { selectedTab = TAB_SSH },
-                    text = { Text("SSH") },
-                )
-            }
-
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -226,6 +180,7 @@ fun OnboardingScreen(
                         onAddDirect = { selectedTab = TAB_DIRECT },
                         onAddCloud = { selectedTab = TAB_CLOUD },
                         onAddSsh = { selectedTab = TAB_SSH },
+                        onEnterPhoneOnly = onEnterKairoOs,
                     )
                     TAB_DIRECT -> DirectConnectTab(repo = repo, onConnected = onConnected)
                     TAB_CLOUD -> CloudProvidersTab(repo = repo, onConnected = onConnected)
@@ -247,6 +202,7 @@ private fun SavedHostsTab(
     onAddDirect: () -> Unit,
     onAddCloud: () -> Unit,
     onAddSsh: () -> Unit,
+    onEnterPhoneOnly: (() -> Unit)? = null,
 ) {
     val coroutineScope = rememberCoroutineScope()
     val profiles by repo.savedProfiles.collectAsStateWithLifecycle()
@@ -276,13 +232,10 @@ private fun SavedHostsTab(
     ) {
         errorMessage?.let { item { ErrorText(it) } }
 
-        if (profiles.isEmpty()) {
-            item {
-                EmptySavedHosts(onAddDirect = onAddDirect, onAddCloud = onAddCloud, onAddSsh = onAddSsh)
-            }
-        } else {
+        if (profiles.isNotEmpty()) {
+            item { MachineHeading("Saved") }
             items(profiles, key = { it.id }) { profile ->
-                SavedProfileCard(
+                SavedMachineRow(
                     profile = profile,
                     busy = busyProfileId == profile.id,
                     onConnect = { connect(profile) },
@@ -290,13 +243,45 @@ private fun SavedHostsTab(
                     onDelete = { deletingProfile = profile },
                 )
             }
+            item { HorizontalDivider(Modifier.padding(horizontal = 16.dp)) }
         }
-
+        item { MachineHeading(if (profiles.isEmpty()) "Connect a machine" else "Add a machine") }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onAddDirect) { Text("Direct") }
-                OutlinedButton(onClick = onAddCloud) { Text("Cloud API") }
-                OutlinedButton(onClick = onAddSsh) { Text("SSH") }
+            ConnectOption(
+                icon = Icons.Rounded.Computer,
+                title = "Connect directly",
+                detail = "Use a server address and Kairo token",
+                primary = true,
+                onClick = onAddDirect,
+            )
+        }
+        item {
+            ConnectOption(
+                icon = Icons.Rounded.Terminal,
+                title = "Set up over SSH",
+                detail = "Install Kairo on an existing server",
+                onClick = onAddSsh,
+            )
+        }
+        item {
+            ConnectOption(
+                icon = Icons.Rounded.Cloud,
+                title = "Cloud providers",
+                detail = "Choose a machine from your account",
+                onClick = onAddCloud,
+            )
+        }
+        if (onEnterPhoneOnly != null) {
+            item { HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+            item {
+                // No server yet must never trap the user: the phone's own apps
+                // are usable without a connection.
+                TextButton(
+                    onClick = onEnterPhoneOnly,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 7.dp),
+                ) {
+                    Text("Use this phone without a server")
+                }
             }
         }
     }
@@ -350,115 +335,82 @@ private fun SavedHostsTab(
     }
 }
 
+/** One way to connect, styled as a button when it is the default choice. */
 @Composable
-private fun SavedProfileCard(
+private fun ConnectOption(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    detail: String,
+    onClick: () -> Unit,
+    primary: Boolean = false,
+) {
+    if (primary) {
+        FilledTonalButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+            Icon(icon, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(horizontalAlignment = Alignment.Start, modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(detail, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    } else {
+        ListItem(
+            modifier = Modifier.clickable(onClick = onClick),
+            leadingContent = { Icon(icon, null) },
+            headlineContent = { Text(title) },
+            supportingContent = { Text(detail) },
+        )
+    }
+}
+
+@Composable
+private fun MachineHeading(label: String) {
+    Text(
+        label,
+        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+    )
+}
+
+@Composable
+private fun SavedMachineRow(
     profile: HostProfile,
     busy: Boolean,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    ElevatedCard(
-        onClick = onConnect,
-        enabled = !busy,
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        profile.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        profile.endpoint,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+    var expanded by remember { mutableStateOf(false) }
+    ListItem(
+        modifier = Modifier.clickable(enabled = !busy, onClickLabel = "Connect", onClick = onConnect),
+        leadingContent = {
+            if (busy) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Rounded.Computer, null)
+        },
+        headlineContent = { Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = {
+            Column {
+                Text(if (busy) "Connecting…" else profile.endpoint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(trustSummary(profile), style = MaterialTheme.typography.bodySmall)
+                if (profile.lastConnectedEpochMs > 0) {
+                    Text("Last connected " + formatTimestamp(profile.lastConnectedEpochMs),
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
-
-            Text(
-                trustSummary(profile),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (profile.lastConnectedEpochMs > 0) {
-                Text(
-                    "Last connected " + formatTimestamp(profile.lastConnectedEpochMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = onEdit, enabled = !busy) {
-                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Edit")
+        },
+        trailingContent = {
+            Box {
+                IconButton(onClick = { expanded = true }, enabled = !busy) {
+                    Icon(Icons.Rounded.MoreVert, "Options for ${profile.name}")
                 }
-                TextButton(onClick = onDelete, enabled = !busy) {
-                    Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Delete")
-                }
-                Spacer(Modifier.weight(1f))
-                FilledTonalButton(onClick = onConnect, enabled = !busy) {
-                    Text("Connect")
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    DropdownMenuItem(text = { Text("Edit") }, onClick = { expanded = false; onEdit() })
+                    DropdownMenuItem(text = { Text("Delete") }, onClick = { expanded = false; onDelete() })
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EmptySavedHosts(onAddDirect: () -> Unit, onAddCloud: () -> Unit, onAddSsh: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("No saved hosts", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Add a host with a token and pinned TLS fingerprint, provision a cloud sandbox " +
-                    "(InstaBox, Daytona, E2B, Hetzner, DigitalOcean), or bootstrap via SSH.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = onAddDirect) { Text("Direct") }
-                Button(onClick = onAddCloud) { Text("Cloud API") }
-                OutlinedButton(onClick = onAddSsh) { Text("SSH") }
-            }
-        }
-    }
+        },
+    )
 }
 
 @Composable
@@ -639,8 +591,7 @@ private fun DirectConnectTab(repo: KairoRepository, onConnected: () -> Unit) {
     ) {
         item {
             Text(
-                "Connect directly to an already-running kairo-agent. Traffic is verified with " +
-                    "certificate pinning unless another trust mode is selected.",
+                "Use the address and token from your Kairo agent.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

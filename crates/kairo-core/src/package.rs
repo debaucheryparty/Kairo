@@ -768,30 +768,18 @@ mod tests {
     }
 
     #[test]
-    fn the_default_image_declares_requirements_for_every_host_backed_app() {
+    fn the_default_image_installs_nothing_behind_the_users_back() {
         let image = default_bundle();
         let validated = image.validate();
         assert!(
             validated.is_ok(),
             "default image must validate: {validated:?}"
         );
-        let declared: Vec<_> = image
-            .app_requirements
-            .iter()
-            .map(|requirement| requirement.app_id.as_str())
-            .collect();
-        for app in ["safari", "notes", "calculator", "activity"] {
-            assert!(
-                declared.contains(&app),
-                "image does not declare a host app for {app}"
-            );
-        }
-        for requirement in &image.app_requirements {
-            assert!(
-                !requirement.packages.is_empty(),
-                "{} has no package candidates",
-                requirement.app_id
-            );
-        }
+        // The three native screens need no host package; every other tile is an
+        // app the host reports. Nothing is installed just because the image says so.
+        assert!(
+            image.app_requirements.is_empty(),
+            "default image must not declare host packages to install"
+        );
     }
 }

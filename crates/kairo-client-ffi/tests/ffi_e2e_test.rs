@@ -240,6 +240,22 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
     let metrics = client.get_metrics().expect("get_metrics");
     assert!(metrics.memory_total_bytes > 0);
     let apps = client.list_apps().expect("list_apps");
+    // A terminal app in the catalog must route to the native terminal, not a
+    // streamed surface: no process is spawned for it.
+    if let Some(xterm) = apps.iter().find(|app| app.app_id.contains("xterm")) {
+        let terminal = client
+            .launch_app(
+                xterm.app_id.clone(),
+                xterm.exec.clone(),
+                Vec::new(),
+                String::new(),
+            )
+            .expect("launch_app xterm");
+        assert!(
+            terminal.process_id.is_empty(),
+            "xterm is a native terminal, so it must not spawn a streamed process"
+        );
+    }
 
     // The image's declared host apps travel over the same session. An id no
     // image declares must answer through the planner without installing
@@ -252,21 +268,19 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
         "an undeclared app id produced a provision result"
     );
 
-    if binary_on_path("Xvfb") && binary_on_path("xterm") {
-        let (target_app_id, target_exec) = apps
-            .iter()
-            .find(|app| app.app_id.contains("xterm") || app.exec == "xterm")
-            .map(|app| (app.app_id.clone(), app.exec.clone()))
-            .unwrap_or_else(|| ("xterm".to_string(), "xterm".to_string()));
+    // xterm is a native terminal now (no streamed process), so the streamed
+    // surface roundtrip uses a real GUI X11 client.
+    if binary_on_path("Xvfb") && binary_on_path("xmessage") {
+        let (target_app_id, target_exec) = ("xmessage".to_string(), "xmessage".to_string());
 
         let launched = client
             .launch_app(
                 target_app_id.clone(),
                 target_exec,
-                Vec::new(),
+                vec!["-center".to_string(), "Kairo e2e".to_string()],
                 String::new(),
             )
-            .expect("launch_app xterm");
+            .expect("launch_app xmessage");
         assert!(!launched.process_id.is_empty());
 
         let surface_deadline = Instant::now() + Duration::from_secs(8);
@@ -287,7 +301,7 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let surface_id = surface_id.expect("xterm X11 surface should appear");
+        let surface_id = surface_id.expect("xmessage X11 surface should appear");
 
         let configured = client
             .configure_surface(

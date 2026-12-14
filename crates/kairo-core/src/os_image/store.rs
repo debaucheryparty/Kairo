@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(snapshot.image_id, DEFAULT_IMAGE_ID);
         assert_eq!(snapshot.version, DEFAULT_VERSION);
         assert_eq!(snapshot.build_number, DEFAULT_BUILD_NUMBER);
-        assert_eq!(image.system_apps.len(), 9);
+        assert_eq!(image.system_apps.len(), 3);
         assert!(bindings.bindings.is_empty());
         assert_eq!(
             sha256_hex(snapshot.manifest_json.as_bytes()),
