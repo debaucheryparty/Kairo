@@ -685,14 +685,14 @@ impl Session {
     /// suppression are all applied before the client sees anything.
     async fn list_apps(&self, scope: AppListScope) -> Vec<kairo_protocol::v1::LinuxApp> {
         let discovered = self.app.list_applications().await;
-        let (revision, image, bindings) = match self.core.os_image().active_image() {
-            Ok((snapshot, image, bindings)) => (snapshot.revision, image, bindings),
+        let (image, bindings) = match self.core.os_image().active_image() {
+            Ok((_, image, bindings)) => (image, bindings),
             Err(e) => {
                 warn!(error = %e, "os image unavailable; returning discovered apps unclassified");
                 return discovered;
             }
         };
-        AppCatalog::new(&image, revision, bindings, discovered).list(scope)
+        AppCatalog::new(&image, bindings, discovered).list(scope)
     }
 
     async fn handle_message(
@@ -1652,7 +1652,18 @@ impl Session {
             }
             Opcode::AppLaunch => {
                 let req = LaunchAppRequest::decode(message.payload)?;
-                match self.app.launch_app(&self.principal, req).await {
+                let catalog_entry = self
+                    .list_apps(AppListScope::Catalog)
+                    .await
+                    .into_iter()
+                    .find(|entry| {
+                        crate::app_catalog::desktop_ids_match(&entry.app_id, &req.app_id)
+                    });
+                match self
+                    .app
+                    .launch_app_planned(&self.principal, req, catalog_entry.as_ref())
+                    .await
+                {
                     Ok(resp) => {
                         let mut buf = Vec::new();
                         resp.encode(&mut buf)?;

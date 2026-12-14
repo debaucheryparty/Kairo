@@ -34,6 +34,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: write
+
 jobs:
   android-build:
     name: Build Rust FFI + Kairo OS Release APK
@@ -215,3 +218,39 @@ jobs:
           name: kairo-os-release-apk
           path: apps/kairo-android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+  publish-latest-apk:
+    name: Publish latest Kairo OS Release APK
+    needs: android-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built Kairo OS Release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: kairo-os-release-apk
+          path: artifacts
+
+      - name: Publish kairo-os-latest release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK_FILE="$(find artifacts -name '*.apk' -type f | head -n 1)"
+          test -n "${APK_FILE}" && test -f "${APK_FILE}"
+          mkdir -p dist
+          cp "${APK_FILE}" dist/KairoOS-latest.apk
+          sha256sum dist/KairoOS-latest.apk > dist/KairoOS-latest.apk.sha256
+          ls -lh dist/
+          TAG="kairo-os-latest"
+          NOTES="Latest signed Kairo OS Release APK (dev.kairo.os) built from main (${{ github.sha }})."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/KairoOS-latest.apk dist/KairoOS-latest.apk.sha256 --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" --repo "${{ github.repository }}" --target main --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/KairoOS-latest.apk dist/KairoOS-latest.apk.sha256 \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --latest=false \
+              --title "Kairo OS Latest Signed Release APK (dev.kairo.os)" \
+              --notes "$NOTES"
+          fi

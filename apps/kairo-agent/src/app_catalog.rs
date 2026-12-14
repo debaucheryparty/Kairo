@@ -16,15 +16,12 @@ const CORE_APPS: [(&str, &str, OsNativeScreen); 4] = [
 ];
 
 pub(crate) struct AppCatalog {
-    pub revision: String,
-    pub bindings: HostAppBindingOverlay,
     apps: Vec<LinuxApp>,
 }
 
 impl AppCatalog {
     pub(crate) fn new(
         image: &OsImageBundle,
-        revision: String,
         bindings: HostAppBindingOverlay,
         discovered: Vec<LinuxApp>,
     ) -> Self {
@@ -32,6 +29,7 @@ impl AppCatalog {
         let reviewed_image = default_bundle();
         let reviewed = AppAdapterRegistry::new(&reviewed_image);
         let mut apps = core_apps(image);
+        let mut adopted_screens: Vec<String> = Vec::new();
         for mut app in discovered {
             if apps.iter().any(|existing| existing.app_id == app.app_id) {
                 continue;
@@ -42,6 +40,31 @@ impl AppCatalog {
                 .find(|binding| desktop_ids_match(&binding.desktop_id, &app.app_id))
                 .map(|binding| binding.package_name.as_str());
             classify(&registry, &reviewed, &mut app, package);
+
+            if !app.native_screen_id.is_empty() && !app.exec.is_empty() {
+                if let Some(core) = apps.iter_mut().find(|existing| {
+                    existing.origin() == AppOrigin::Core
+                        && existing.app_id == app.native_screen_id
+                        && existing.exec.is_empty()
+                }) {
+                    core.exec.clone_from(&app.exec);
+                    core.platform.clone_from(&app.platform);
+                    if core.icon_png.is_empty() && !app.icon_png.is_empty() {
+                        core.icon_png.clone_from(&app.icon_png);
+                    }
+                    if core.adapter_profile.is_empty() && !app.adapter_profile.is_empty() {
+                        core.adapter_profile.clone_from(&app.adapter_profile);
+                    }
+                }
+                if !adopted_screens.contains(&app.native_screen_id) {
+                    adopted_screens.push(app.native_screen_id.clone());
+                    if app.visibility() == AppVisibility::Home {
+                        // Keep the primary core tile on Home instead of showing both "Safari" and "Firefox".
+                        app.visibility = AppVisibility::Library.into();
+                    }
+                }
+            }
+
             apps.push(app);
         }
         apps.sort_by(|left, right| {
@@ -49,11 +72,7 @@ impl AppCatalog {
                 .cmp(&right.name)
                 .then_with(|| left.app_id.cmp(&right.app_id))
         });
-        Self {
-            revision,
-            bindings,
-            apps,
-        }
+        Self { apps }
     }
 
     pub(crate) fn list(self, scope: AppListScope) -> Vec<LinuxApp> {
@@ -69,6 +88,7 @@ impl AppCatalog {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, app_id: &str) -> Option<&LinuxApp> {
         self.apps
             .iter()
@@ -80,16 +100,6 @@ pub(crate) fn desktop_ids_match(left: &str, right: &str) -> bool {
     left.strip_suffix(".desktop")
         .unwrap_or(left)
         .eq_ignore_ascii_case(right.strip_suffix(".desktop").unwrap_or(right))
-}
-
-pub(crate) fn classify_package_app(image: &OsImageBundle, app: &mut LinuxApp, package: &str) {
-    let default = default_bundle();
-    classify(
-        &AppAdapterRegistry::new(image),
-        &AppAdapterRegistry::new(&default),
-        app,
-        Some(package),
-    );
 }
 
 fn core_apps(image: &OsImageBundle) -> Vec<LinuxApp> {
@@ -109,6 +119,7 @@ fn core_apps(image: &OsImageBundle) -> Vec<LinuxApp> {
         }
         let visibility = match spec.visibility.into() {
             AppVisibility::Hidden => AppVisibility::Hidden,
+            AppVisibility::Home => AppVisibility::Home,
             _ => AppVisibility::Library,
         };
         apps.push(core_app(
@@ -375,7 +386,6 @@ mod tests {
     fn catalog(discovered_apps: Vec<LinuxApp>) -> AppCatalog {
         AppCatalog::new(
             &default_bundle(),
-            "rev-1".into(),
             HostAppBindingOverlay::default(),
             discovered_apps,
         )
@@ -433,6 +443,38 @@ mod tests {
         assert_eq!(chrome.launch_mode(), AppLaunchMode::NativeBrowser);
         assert_ne!(chrome.launch_mode(), AppLaunchMode::MobileSurfaceStream);
         assert_eq!(chrome.native_screen_id, OsNativeScreen::Safari.as_str());
+    }
+
+    #[test]
+    fn safari_adopts_installed_browser_exec_and_avoids_home_duplicate() {
+        for (browser_id, exec) in [
+            ("firefox", "/usr/bin/firefox %u"),
+            ("google-chrome", "/usr/bin/google-chrome %U"),
+        ] {
+            let home = catalog(vec![discovered(browser_id, exec, "gui")]).list(AppListScope::Home);
+            let Some(safari) = home.iter().find(|app| app.app_id == "safari") else {
+                panic!("{browser_id}: Home must keep the safari core tile");
+            };
+            assert_eq!(
+                safari.exec, exec,
+                "{browser_id}: safari must adopt the installed browser's exec"
+            );
+            assert_eq!(
+                home.iter().filter(|app| app.app_id == "safari").count(),
+                1,
+                "{browser_id}: Home must keep exactly one safari tile"
+            );
+            assert!(
+                !home.iter().any(|app| app.app_id == browser_id),
+                "{browser_id}: Home must not duplicate the adopted browser"
+            );
+            let library =
+                catalog(vec![discovered(browser_id, exec, "gui")]).list(AppListScope::Library);
+            assert!(
+                library.iter().any(|app| app.app_id == browser_id),
+                "{browser_id}: the discovered browser must remain in the library"
+            );
+        }
     }
 
     #[test]

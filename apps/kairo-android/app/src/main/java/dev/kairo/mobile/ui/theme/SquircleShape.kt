@@ -1,6 +1,7 @@
 package dev.kairo.mobile.ui.theme
 
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
@@ -33,13 +34,20 @@ internal class SquircleShape(
         size: Size,
         layoutDirection: LayoutDirection,
         density: Density,
-    ): Outline = Outline.Generic(pathFor(size))
+    ): Outline {
+        if (size.width <= 0f || size.height <= 0f) {
+            return Outline.Rectangle(Rect.Zero)
+        }
+        return Outline.Generic(pathFor(size))
+    }
 
     private fun pathFor(size: Size): Path {
         val width = size.width
         val height = size.height
-        val key = (width.toRawBits().toLong() shl 32) or height.toRawBits().toLong()
-        cache[key]?.let { return it }
+        val key = (width.toRawBits().toLong() shl 32) or (height.toRawBits().toLong() and 0xFFFFFFFFL)
+        synchronized(cache) {
+            cache[key]?.let { return it }
+        }
 
         val radius = minOf(width, height) * radiusFraction
         val steps = 24
@@ -72,8 +80,10 @@ internal class SquircleShape(
             close()
         }
 
-        if (cache.size > 16) cache.clear()
-        cache[key] = path
+        synchronized(cache) {
+            if (cache.size > 16) cache.clear()
+            cache[key] = path
+        }
         return path
     }
 

@@ -50,6 +50,6 @@ class KairoGatewayActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val LAUNCHER_CLASS_NAME = "app.lawnchair.LawnchairLauncher"
+        private const val LAUNCHER_CLASS_NAME = "dev.kairo.mobile.MainActivity"
     }
 }

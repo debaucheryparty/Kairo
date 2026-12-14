@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use tokio::sync::broadcast::error::RecvError;
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -171,11 +169,6 @@ impl DisplaySize {
         height: 720,
         dpi: 96,
     };
-    pub(crate) const MOBILE: Self = Self {
-        width: 800,
-        height: 1600,
-        dpi: 192,
-    };
 }
 
 #[derive(Debug)]
@@ -186,65 +179,11 @@ pub struct SurfaceConfiguration<'a> {
     pub orientation: &'a str,
 }
 
-pub(crate) fn toolkit_scale_env(dpi: u32) -> [(&'static str, String); 4] {
-    let scale = (f64::from(dpi) / 96.0).clamp(1.0, 3.0);
-    let gtk_scale = scale.round();
-    [
-        ("GDK_SCALE", format!("{gtk_scale:.0}")),
-        ("GDK_DPI_SCALE", format!("{:.4}", scale / gtk_scale)),
-        ("QT_SCALE_FACTOR", format!("{scale:.2}")),
-        ("QT_FONT_DPI", "96".into()),
-    ]
-}
-
 /// The version is captured on the backend worker alongside its frame or event.
 /// Legacy subscribers still receive the original public backend types.
 pub enum SurfaceSubscription<T> {
     Versioned(broadcast::Receiver<(T, u64)>),
     Legacy(broadcast::Receiver<T>),
-}
-
-impl<T: Clone> SurfaceSubscription<T> {
-    pub(crate) async fn recv(&mut self) -> Result<(T, u64), RecvError> {
-        match self {
-            Self::Versioned(receiver) => receiver.recv().await,
-            Self::Legacy(receiver) => receiver.recv().await.map(|event| (event, 1)),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SurfaceEvents<T> {
-    legacy: broadcast::Sender<T>,
-    versioned: broadcast::Sender<(T, u64)>,
-}
-
-impl<T: Clone> SurfaceEvents<T> {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            legacy: broadcast::channel(capacity).0,
-            versioned: broadcast::channel(capacity).0,
-        }
-    }
-
-    pub(crate) fn send(&self, event: T, revision: u64) {
-        if self.legacy.receiver_count() > 0 {
-            if self.versioned.receiver_count() == 0 {
-                let _ = self.legacy.send(event);
-                return;
-            }
-            let _ = self.legacy.send(event.clone());
-        }
-        let _ = self.versioned.send((event, revision));
-    }
-
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<T> {
-        self.legacy.subscribe()
-    }
-
-    pub(crate) fn subscribe_versioned(&self) -> SurfaceSubscription<T> {
-        SurfaceSubscription::Versioned(self.versioned.subscribe())
-    }
 }
 
 #[derive(Debug, Clone)]

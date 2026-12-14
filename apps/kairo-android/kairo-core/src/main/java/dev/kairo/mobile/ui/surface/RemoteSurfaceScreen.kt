@@ -97,6 +97,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -187,17 +188,24 @@ fun RemoteSurfaceScreen(
 
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
+    val density = LocalDensity.current.density
+    val mobileViewportMode by repo.mobileViewportMode.collectAsStateWithLifecycle()
     val orientationLabel = if (configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
         "landscape"
     } else {
         "portrait"
+    }
+    val initialDpi = if (mobileViewportMode) {
+        (density * 96f).roundToInt().coerceIn(144, 240)
+    } else {
+        DPI_DEFAULT
     }
     val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
     var trackpadMode by rememberSaveable { mutableStateOf(false) }
     var panZoomMode by rememberSaveable { mutableStateOf(false) }
-    var dpi by rememberSaveable { mutableStateOf(DPI_DEFAULT) }
+    var dpi by rememberSaveable(surfaceId) { mutableStateOf(initialDpi) }
     var showImeBar by rememberSaveable { mutableStateOf(false) }
 
     var zoomScale by remember { mutableFloatStateOf(MIN_ZOOM) }
@@ -238,10 +246,15 @@ fun RemoteSurfaceScreen(
     val hintHeight = remoteSurface?.height?.toInt()?.takeIf { it > 0 } ?: streamSize.height
     val remoteWidth = streamSize.width.takeIf { it > 0 } ?: hintWidth
     val remoteHeight = streamSize.height.takeIf { it > 0 } ?: hintHeight
+    val fallbackAspect = if (orientationLabel == "portrait" && mobileViewportMode) {
+        9f / 16f
+    } else {
+        DEFAULT_ASPECT
+    }
     val aspect = if (remoteWidth > 0 && remoteHeight > 0) {
         remoteWidth.toFloat() / remoteHeight.toFloat()
     } else {
-        DEFAULT_ASPECT
+        fallbackAspect
     }
 
     val resetZoom: () -> Unit = {

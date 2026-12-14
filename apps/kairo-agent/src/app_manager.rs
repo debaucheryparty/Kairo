@@ -744,39 +744,51 @@ impl AppManager {
         principal: &ActorPrincipal,
         req: LaunchAppRequest,
     ) -> Result<LaunchAppResponse, AppError> {
+        self.launch_app_planned(principal, req, None).await
+    }
+
+    pub(crate) async fn launch_app_planned(
+        &self,
+        principal: &ActorPrincipal,
+        req: LaunchAppRequest,
+        catalog_entry: Option<&LinuxApp>,
+    ) -> Result<LaunchAppResponse, AppError> {
         self.ensure_lifecycle_tracker();
+
+        let plan = crate::app_adapter::LaunchPlan::resolve(&req, catalog_entry)?;
+        let Some(cmd) = plan.command.as_ref() else {
+            return Ok(LaunchAppResponse {
+                surface_id: String::new(),
+                process_id: String::new(),
+                state: "ready".into(),
+                launch_mode: plan.mode.into(),
+                native_screen_id: plan.native_screen_id,
+                adapter_profile: plan.adapter_profile,
+                launch_id: String::new(),
+                applied_viewport: plan.viewport,
+                geometry_revision: 1,
+            });
+        };
 
         let t0 = std::time::Instant::now();
         info!(
-            "[APP LAUNCH] starting GUI backend for app_id={}",
-            req.app_id
+            "[APP LAUNCH] starting GUI backend for app_id={} mode={:?} viewport={}x{}@{}dpi",
+            req.app_id, plan.mode, plan.display.width, plan.display.height, plan.display.dpi
         );
         self.gui_backend
             .start()
             .await
             .map_err(|e| AppError::SpawnFailed(e.to_string()))?;
-        info!("[APP LAUNCH] GUI backend ready in {:?}", t0.elapsed());
-
-        let exec_cmd = if req.exec.is_empty() {
-            req.app_id.clone()
+        let orientation = if plan.display.width <= plan.display.height {
+            "portrait"
         } else {
-            req.exec.clone()
+            "landscape"
         };
-
-        let words = exec_words(&exec_cmd)
-            .filter(|words| !words.is_empty())
-            .ok_or_else(|| {
-                AppError::SpawnFailed("empty or malformed application command".into())
-            })?;
-        let mut program = words[0].clone();
-        let mut arguments = words[1..].to_vec();
-        arguments.extend(req.args.iter().cloned());
-        // Existing GUI backends split exec on whitespace. Pass parsed arguments
-        // separately, using env to execute Unix paths containing spaces intact.
-        if cfg!(unix) && program.chars().any(char::is_whitespace) {
-            arguments.insert(0, program);
-            program = "/usr/bin/env".into();
-        }
+        let _ = self
+            .gui_backend
+            .set_dpi_scale(plan.display.dpi, orientation)
+            .await;
+        info!("[APP LAUNCH] GUI backend ready in {:?}", t0.elapsed());
 
         let existing_surfaces: HashSet<String> = self
             .gui_backend
@@ -790,9 +802,9 @@ impl AppManager {
             .gui_backend
             .spawn_app_owned(
                 &req.app_id,
-                &program,
-                &arguments,
-                &req.working_directory,
+                &cmd.program,
+                &cmd.arguments,
+                &cmd.working_directory,
                 Some(principal.resource_owner()),
             )
             .await
@@ -804,6 +816,14 @@ impl AppManager {
             principal.token_id,
             t1.elapsed()
         );
+
+        let mobile_mode = req.mobile_mode != Some(false);
+        let applied_viewport = plan.viewport;
+        let target_width = plan.display.width;
+        let target_height = plan.display.height;
+        let target_dpi = plan.display.dpi;
+        let native_screen_id = plan.native_screen_id.clone();
+        let adapter_profile = plan.adapter_profile.clone();
 
         // Bound the readiness probe so slow-starting apps still return promptly.
         let probe = async {
@@ -826,13 +846,31 @@ impl AppManager {
                             surface.surface_id.clone(),
                             principal.resource_owner().to_string(),
                         );
+                        if mobile_mode {
+                            let _ = self
+                                .gui_backend
+                                .configure_surface_display(
+                                    &surface.surface_id,
+                                    0,
+                                    0,
+                                    target_width,
+                                    target_height,
+                                    target_dpi,
+                                    orientation,
+                                )
+                                .await;
+                        }
                         return Ok(LaunchAppResponse {
                             surface_id: surface.surface_id.clone(),
                             process_id: pid.to_string(),
                             state: "ready".into(),
                             launch_mode: kairo_protocol::v1::AppLaunchMode::MobileSurfaceStream
                                 .into(),
-                            ..Default::default()
+                            native_screen_id: native_screen_id.clone(),
+                            adapter_profile: adapter_profile.clone(),
+                            launch_id: surface.surface_id.clone(),
+                            applied_viewport,
+                            geometry_revision: 1,
                         });
                     }
                 }
@@ -856,7 +894,11 @@ impl AppManager {
             process_id: pid.to_string(),
             state: "running".to_string(),
             launch_mode: kairo_protocol::v1::AppLaunchMode::MobileSurfaceStream.into(),
-            ..Default::default()
+            native_screen_id,
+            adapter_profile,
+            launch_id: String::new(),
+            applied_viewport,
+            geometry_revision: 1,
         })
     }
 

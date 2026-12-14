@@ -43,6 +43,15 @@ object KairoOsSession {
             .launchIn(scope)
     }
 
+    fun profileStore(context: Context): KeystoreProfileStore {
+        profileStore?.let { return it }
+        return synchronized(lock) {
+            profileStore ?: KeystoreProfileStore(context.applicationContext).also {
+                profileStore = it
+            }
+        }
+    }
+
     fun repo(context: Context): KairoRepository {
         repository?.let { return it }
         return synchronized(lock) {

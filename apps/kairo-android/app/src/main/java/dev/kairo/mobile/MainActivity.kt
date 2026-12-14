@@ -6,7 +6,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
@@ -33,11 +36,13 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,8 +58,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -63,16 +71,20 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
+import dev.kairo.mobile.ui.browser.KairoBrowserScreen
 import dev.kairo.mobile.ui.home.AppSwitcherScreen
 import dev.kairo.mobile.ui.home.ControlCenterScreen
 import dev.kairo.mobile.ui.home.HomeScreen
 import dev.kairo.mobile.ui.onboarding.OnboardingScreen
 import dev.kairo.mobile.ui.surface.RemoteSurfaceScreen
+import dev.kairo.mobile.ui.theme.AppIconShape
+import dev.kairo.mobile.ui.theme.CoreSystemIcon
 import dev.kairo.mobile.ui.theme.FrostedPanel
 import dev.kairo.mobile.ui.theme.HomeIndicator
 import dev.kairo.mobile.ui.theme.KairoTheme
 import dev.kairo.mobile.ui.theme.ShellWallpaper
 import dev.kairo.mobile.ui.theme.SwipeBackContainer
+import dev.kairo.mobile.ui.theme.Wire
 import dev.kairo.mobile.ui.theme.iosPopEnter
 import dev.kairo.mobile.ui.theme.iosPopExit
 import dev.kairo.mobile.ui.theme.iosPressScale
@@ -82,24 +94,23 @@ import dev.kairo.mobile.ui.theme.iosPushExit
 private object Routes {
     const val ONBOARDING = "onboarding"
     const val HOME = "home"
-    const val TERMINAL = "terminal"
-    const val FILES = "files"
     const val CONTROL = "control"
-    const val SYSTEM = "system"
     const val SWITCHER = "switcher"
+    const val BROWSER = "browser?url={url}"
     const val SURFACE = "surface/{surfaceId}"
+
+    fun browser(url: String? = null): String =
+        if (url.isNullOrBlank()) "browser?url=" else "browser?url=${Uri.encode(url)}"
 
     fun surface(surfaceId: String): String = "surface/${Uri.encode(surfaceId)}"
 }
 
-private data class DockItem(val route: String, val label: String, val icon: ImageVector)
-
-private val homeItem = DockItem(Routes.HOME, "Home", Icons.Rounded.Apps)
-private val terminalItem = DockItem(Routes.TERMINAL, "Terminal", Icons.Rounded.Terminal)
-private val filesItem = DockItem(Routes.FILES, "Files", Icons.Rounded.Folder)
-private val controlItem = DockItem(Routes.CONTROL, "Control Center", Icons.Rounded.Dashboard)
-private val switcherItem = DockItem(Routes.SWITCHER, "Switcher", Icons.Rounded.ViewCarousel)
-private val hostsItem = DockItem(Routes.ONBOARDING, "Hosts", Icons.Rounded.Cloud)
+private data class DockAction(
+    val id: String,
+    val label: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+)
 
 class MainActivity : ComponentActivity() {
     private var homeRequests by mutableIntStateOf(0)
@@ -110,8 +121,9 @@ class MainActivity : ComponentActivity() {
         val repo = (application as KairoApp).repository
 
         setContent {
+            val osImage by repo.osImageState.collectAsStateWithLifecycle()
             KairoTheme {
-                ShellWallpaper {
+                ShellWallpaper(osTheme = osImage.theme) {
                     KairoRootShell(repo = repo, homeRequests = homeRequests)
                 }
             }
@@ -127,7 +139,6 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
     val navController = rememberNavController()
-    // The composable lambda receiver is AnimatedContentScope, so bind the real Context explicitly.
     val hostContext = LocalContext.current
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -146,29 +157,73 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
         }
     }
 
+    fun openTerminalActivity() {
+        runCatching {
+            hostContext.startActivity(dev.kairo.os.KairoTerminalActivity.createIntent(hostContext))
+        }
+    }
+
+    fun openFilesActivity() {
+        runCatching {
+            hostContext.startActivity(dev.kairo.os.KairoFilesActivity.createIntent(hostContext))
+        }
+    }
+
+    fun openSystemActivity(section: Int = 0) {
+        runCatching {
+            hostContext.startActivity(dev.kairo.os.KairoSystemActivity.createIntent(hostContext, section))
+        }
+    }
+
     LaunchedEffect(homeRequests) {
         if (homeRequests > 0 && repo.connectionState.value is ConnectionState.Connected) {
             openTopLevel(Routes.HOME)
         }
     }
 
-    val dock = when (currentRoute) {
-        Routes.HOME -> listOf(terminalItem, filesItem, switcherItem, hostsItem)
-        Routes.TERMINAL, Routes.FILES, Routes.CONTROL, Routes.SWITCHER ->
-            listOf(homeItem, terminalItem, filesItem, controlItem)
-        else -> emptyList()
+    val homeDock = remember(hostContext) {
+        listOf(
+            DockAction("hosts", "Hosts", Icons.Rounded.Cloud) { openTopLevel(Routes.ONBOARDING) },
+            DockAction("safari", "Safari", Icons.Rounded.Language) {
+                navController.navigate(Routes.browser(null)) { launchSingleTop = true }
+            },
+            DockAction("files", "Files", Icons.Rounded.Folder) { openFilesActivity() },
+            DockAction("terminal", "Terminal", Icons.Rounded.Terminal) { openTerminalActivity() },
+            DockAction("control", "Control Center", Icons.Rounded.Dashboard) { openTopLevel(Routes.CONTROL) },
+        )
     }
+
+    val utilityTabs = remember(hostContext) {
+        listOf(
+            DockAction(Routes.HOME, "Home", Icons.Rounded.Apps) { openTopLevel(Routes.HOME) },
+            DockAction("terminal", "Terminal", Icons.Rounded.Terminal) { openTerminalActivity() },
+            DockAction("files", "Files", Icons.Rounded.Folder) { openFilesActivity() },
+            DockAction(Routes.SWITCHER, "Switcher", Icons.Rounded.ViewCarousel) { openTopLevel(Routes.SWITCHER) },
+            DockAction(Routes.CONTROL, "Control", Icons.Rounded.Dashboard) { openTopLevel(Routes.CONTROL) },
+        )
+    }
+
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val showHomeDock = currentRoute == Routes.HOME && !keyboardOpen
+    val showUtilityDock = currentRoute in setOf(Routes.CONTROL, Routes.SWITCHER) && !keyboardOpen
 
     Scaffold(
         modifier = Modifier.fillMaxSize().imePadding(),
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            if (dock.isNotEmpty() && !keyboardOpen) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    ShellDock(dock, currentRoute, ::openTopLevel)
-                    HomeIndicator(Modifier.padding(bottom = 4.dp))
+            when {
+                showHomeDock -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IosFloatingDock(homeDock)
+                        HomeIndicator(Modifier.padding(bottom = 6.dp))
+                    }
+                }
+                showUtilityDock -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        UtilityDock(utilityTabs, currentRoute)
+                        HomeIndicator(Modifier.padding(bottom = 4.dp))
+                    }
                 }
             }
         },
@@ -190,9 +245,6 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                             popUpTo(Routes.ONBOARDING) { inclusive = true }
                             launchSingleTop = true
                         }
-                        listOf(Routes.TERMINAL, Routes.FILES, Routes.CONTROL, Routes.SWITCHER).forEach {
-                            navController.clearBackStack(it)
-                        }
                     },
                 )
             }
@@ -200,10 +252,12 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                 HomeScreen(
                     repo = repo,
                     onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
+                    onOpenBrowser = { url -> navController.navigate(Routes.browser(url)) { launchSingleTop = true } },
                     onOpenOnboarding = { openTopLevel(Routes.ONBOARDING) },
-                    onOpenTerminal = { openTopLevel(Routes.TERMINAL) },
-                    onOpenFiles = { openTopLevel(Routes.FILES) },
+                    onOpenTerminal = { openTerminalActivity() },
+                    onOpenFiles = { openFilesActivity() },
                     onOpenControlCenter = { openTopLevel(Routes.CONTROL) },
+                    onOpenSystem = { section -> openSystemActivity(section) },
                     onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
                 )
             }
@@ -213,6 +267,22 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                         repo = repo,
                         onBack = { navController.popBackStack() },
                         onOpenSurface = { navController.navigate(Routes.surface(it)) { launchSingleTop = true } },
+                    )
+                }
+            }
+            composable(
+                route = Routes.BROWSER,
+                arguments = listOf(
+                    navArgument("url") {
+                        type = NavType.StringType
+                        defaultValue = ""
+                    },
+                ),
+            ) { entry ->
+                SwipeBackContainer(enabled = true, onBack = { navController.popBackStack() }) {
+                    KairoBrowserScreen(
+                        initialUrl = entry.arguments?.getString("url"),
+                        onBack = { navController.popBackStack() },
                     )
                 }
             }
@@ -228,26 +298,12 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     )
                 }
             }
-            // Terminal and Files are host-native OS surfaces. The host already owns
-            // them; the client never reimplements them. Launch the real activity.
-            composable(Routes.TERMINAL) {
-                LaunchHostActivity(
-                    intent = { dev.kairo.os.KairoTerminalActivity.createIntent(hostContext) },
-                    onReturn = { navController.popBackStack() },
-                )
-            }
-            composable(Routes.FILES) {
-                LaunchHostActivity(
-                    intent = { dev.kairo.os.KairoFilesActivity.createIntent(hostContext) },
-                    onReturn = { navController.popBackStack() },
-                )
-            }
             composable(Routes.CONTROL) {
                 ControlCenterScreen(
                     repo = repo,
                     onBack = { navController.popBackStack() },
                     onOpenSwitcher = { openTopLevel(Routes.SWITCHER) },
-                    onOpenSettings = { navController.navigate(Routes.SYSTEM) },
+                    onOpenSettings = { openSystemActivity(1) },
                     onOpenHosts = { openTopLevel(Routes.ONBOARDING) },
                     onDisconnected = {
                         navController.navigate(Routes.ONBOARDING) {
@@ -257,28 +313,72 @@ private fun KairoRootShell(repo: KairoRepository, homeRequests: Int) {
                     },
                 )
             }
-            composable(Routes.SYSTEM) {
-                LaunchHostActivity(
-                    intent = { dev.kairo.os.KairoSystemActivity.createIntent(hostContext) },
-                    onReturn = { navController.popBackStack() },
-                )
+        }
+    }
+}
+
+@Composable
+private fun IosFloatingDock(items: List<DockAction>) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f),
+            border = BorderStroke(1.dp, Wire),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEach { item ->
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(AppIconShape)
+                            .iosPressScale(pressedScale = 0.88f)
+                            .semantics { contentDescription = item.label }
+                            .clickable(role = Role.Button, onClick = item.onClick),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (item.id == "control") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = item.label,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        } else {
+                            CoreSystemIcon(appId = item.id, modifier = Modifier.fillMaxSize())
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LaunchHostActivity(intent: () -> Intent, onReturn: () -> Unit) {
-    val context = LocalContext.current
-    LaunchedEffect(Unit) {
-        context.startActivity(intent())
-        onReturn()
-    }
-}
-
-@Composable
-private fun ShellDock(
-    items: List<DockItem>, currentRoute: String?, onNavigate: (String) -> Unit) {
+private fun UtilityDock(
+    items: List<DockAction>,
+    currentRoute: String?,
+) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -290,18 +390,18 @@ private fun ShellDock(
         FrostedPanel(Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
             Row(Modifier.selectableGroup().padding(5.dp)) {
                 items.forEach { item ->
-                    val selected = currentRoute == item.route
+                    val selected = currentRoute == item.id
                     val shape = RoundedCornerShape(17.dp)
                     val colors = MaterialTheme.colorScheme
                     val color = if (selected) colors.onSecondaryContainer else colors.onSurface
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 54.dp)
+                            .heightIn(min = 50.dp)
                             .clip(shape)
                             .iosPressScale(pressedScale = 0.88f)
                             .background(if (selected) colors.secondaryContainer else Color.Transparent)
-                            .selectable(selected, onClick = { onNavigate(item.route) }, role = Role.Tab)
+                            .selectable(selected, onClick = item.onClick, role = Role.Tab)
                             .padding(horizontal = 2.dp, vertical = 5.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
@@ -312,6 +412,7 @@ private fun ShellDock(
                             textAlign = TextAlign.Center,
                             style = MaterialTheme.typography.labelSmall,
                             color = color,
+                            maxLines = 1,
                         )
                     }
                 }

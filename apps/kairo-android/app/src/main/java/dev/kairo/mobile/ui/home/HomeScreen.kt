@@ -1,7 +1,12 @@
 package dev.kairo.mobile.ui.home
 
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -36,11 +41,14 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
@@ -52,6 +60,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.PushPin
@@ -60,14 +69,16 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -85,12 +96,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -103,11 +119,14 @@ import dev.kairo.mobile.core.AppProvisioningState
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.theme.AppIconShape
+import dev.kairo.mobile.ui.theme.CoreSystemIcon
 import dev.kairo.mobile.ui.theme.FrostedPanel
 import dev.kairo.mobile.ui.theme.ShellSquircle
-import dev.kairo.mobile.ui.theme.framedShape
 import dev.kairo.mobile.ui.theme.ShellTopBar
+import dev.kairo.mobile.ui.theme.Wire
+import dev.kairo.mobile.ui.theme.framedShape
 import dev.kairo.mobile.ui.theme.hostPlatform
+import dev.kairo.mobile.ui.theme.iosPressScale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -117,61 +136,103 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.kairo_client_ffi.FfiAppLaunchMode
+import uniffi.kairo_client_ffi.FfiAppOrigin
+import uniffi.kairo_client_ffi.FfiAppVisibility
 import uniffi.kairo_client_ffi.FfiLinuxApp
 import uniffi.kairo_client_ffi.FfiMediaPlayerInfo
+import uniffi.kairo_client_ffi.FfiMobileViewport
 import uniffi.kairo_client_ffi.FfiNotificationInfo
 import uniffi.kairo_client_ffi.FfiRemoteSurface
 import uniffi.kairo_client_ffi.FfiSystemMetrics
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.roundToInt
 
-private data class HomeTool(val name: String, val icon: ImageVector, val open: () -> Unit)
+private data class LocalAndroidApp(
+    val packageName: String,
+    val activityName: String,
+    val label: String,
+    val icon: ImageBitmap?,
+)
 
+private val CORE_ICON_IDS = setOf(
+    "safari", "browser", "files", "terminal", "activity",
+    "appstore", "settings", "hosts", "notes", "calculator",
+)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     repo: KairoRepository,
     onOpenSurface: (String) -> Unit,
+    onOpenBrowser: (String?) -> Unit,
     onOpenOnboarding: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenControlCenter: () -> Unit,
+    onOpenSystem: (Int) -> Unit,
     onOpenSwitcher: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current.density
+
     val connection by repo.connectionState.collectAsStateWithLifecycle()
     val apps by repo.apps.collectAsStateWithLifecycle()
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val metrics by repo.metrics.collectAsStateWithLifecycle()
     val pinned by repo.pinnedAppIds.collectAsStateWithLifecycle()
     val provisioning by repo.appProvisioning.collectAsStateWithLifecycle()
+    val mobileViewportMode by repo.mobileViewportMode.collectAsStateWithLifecycle()
     val connected = connection as? ConnectionState.Connected
 
+    val pagerState = rememberPagerState(initialPage = 0) { 2 }
     var query by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf<String?>(null) }
     var launchingAppId by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val tools = listOf(
-        HomeTool("Terminal", Icons.Rounded.Terminal, onOpenTerminal),
-        HomeTool("Files", Icons.Rounded.Folder, onOpenFiles),
-        HomeTool("Control Center", Icons.Rounded.Dashboard, onOpenControlCenter),
-        HomeTool("Hosts", Icons.Rounded.Cloud, onOpenOnboarding),
-    )
-
-    val orderedApps = remember(apps, pinned) {
-        apps.sortedWith(compareByDescending<FfiLinuxApp> { it.appId in pinned }.thenBy { it.name.lowercase() })
+    val localAndroidApps by produceState<List<LocalAndroidApp>>(emptyList(), context) {
+        value = withContext(Dispatchers.IO) { queryLocalAndroidApps(context.packageManager, context.packageName) }
     }
-    val library = remember(orderedApps) { orderedApps.groupBy(::appCategory).toSortedMap() }
+
+    val homeApps = remember(apps, pinned) {
+        val eligible = apps.filter { app ->
+            app.appId in pinned ||
+                app.visibility == FfiAppVisibility.HOME ||
+                app.origin == FfiAppOrigin.CORE
+        }
+        val base = if (eligible.isNotEmpty()) eligible else defaultOfflineCoreApps()
+        base.sortedWith(
+            compareByDescending<FfiLinuxApp> { it.appId in pinned }
+                .thenBy { if (it.origin == FfiAppOrigin.CORE) 0 else 1 }
+                .thenBy { it.name.lowercase(Locale.US) },
+        )
+    }
+
+    val allCatalogApps = remember(apps, pinned) {
+        val base = if (apps.isNotEmpty()) apps else defaultOfflineCoreApps()
+        base.sortedWith(compareByDescending<FfiLinuxApp> { it.appId in pinned }.thenBy { it.name.lowercase(Locale.US) })
+    }
+    val library = remember(allCatalogApps) { allCatalogApps.groupBy(::appCategory).toSortedMap() }
     val selectedCategory = category?.takeIf { it in library }
     val needle = query.trim()
-    val visibleTools = tools.filter { selectedCategory == null && it.name.contains(needle, ignoreCase = true) }
-    val visibleApps = remember(orderedApps, library, selectedCategory, needle) {
-        (selectedCategory?.let(library::get) ?: orderedApps).filter { app ->
-            listOf(app.name, app.genericName, app.comment, app.appId, app.exec).any {
+
+    val filteredRemote = remember(allCatalogApps, library, selectedCategory, needle) {
+        (selectedCategory?.let(library::get) ?: allCatalogApps).filter { app ->
+            needle.isEmpty() || listOf(app.name, app.genericName, app.comment, app.appId, app.exec).any {
                 it.contains(needle, ignoreCase = true)
             } || app.categories.any { it.contains(needle, ignoreCase = true) }
+        }
+    }
+    val filteredAndroid = remember(localAndroidApps, needle) {
+        if (needle.isEmpty()) localAndroidApps
+        else localAndroidApps.filter {
+            it.label.contains(needle, ignoreCase = true) || it.packageName.contains(needle, ignoreCase = true)
         }
     }
 
@@ -179,19 +240,35 @@ fun HomeScreen(
         if (connected != null) repo.refreshHomeData()
     }
 
-    fun openApp(app: FfiLinuxApp) {
-        focus.clearFocus()
-        if (app.isTerminal) {
-            onOpenTerminal()
+    fun phoneViewport(): FfiMobileViewport {
+        val wDp = configuration.screenWidthDp.coerceAtLeast(320)
+        val hDp = configuration.screenHeightDp.coerceAtLeast(560)
+        val scaleMilli = (density * 1000f).roundToInt().coerceIn(1000, 3000)
+        return FfiMobileViewport(wDp.toUInt(), hDp.toUInt(), scaleMilli.toUInt())
+    }
+
+    fun launchStreamedApp(app: FfiLinuxApp) {
+        if (launchingAppId != null || connected == null) return
+        if (app.exec.isBlank()) {
+            error = "${app.name} is not installed on the host yet. Open App Store to install it."
             return
         }
-        if (launchingAppId != null || connected == null) return
         launchingAppId = app.appId
         error = null
         scope.launch {
             try {
                 val existingIds = repo.surfaces.value.mapTo(mutableSetOf()) { it.surfaceId }
-                val result = repo.launchApp(app.appId, app.exec)
+                val vp = if (mobileViewportMode) phoneViewport() else null
+                val result = repo.launchApp(app.appId, app.exec, viewport = vp)
+                val screenId = result.nativeScreenId.trim().lowercase(Locale.US)
+                if (result.launchMode == FfiAppLaunchMode.NATIVE_TERMINAL || screenId == "terminal") {
+                    onOpenTerminal()
+                    return@launch
+                }
+                if (result.launchMode == FfiAppLaunchMode.NATIVE_FILES || screenId == "files") {
+                    onOpenFiles()
+                    return@launch
+                }
                 val surfaceId = result.surfaceId.takeIf { it.isNotBlank() }
                     ?: scope.awaitRemoteWindow(repo, app, result.processId, result.state, existingIds)
                 if (repo.connectionState.value == connected) onOpenSurface(surfaceId)
@@ -205,105 +282,305 @@ fun HomeScreen(
         }
     }
 
-    Box(
+    fun openApp(app: FfiLinuxApp, forceStream: Boolean = false) {
+        focus.clearFocus()
+        val id = app.appId.removeSuffix(".desktop").lowercase(Locale.US)
+        val screen = app.nativeScreenId.trim().lowercase(Locale.US)
+        if (!forceStream) {
+            when {
+                id == "hosts" || screen == "hosts" -> {
+                    onOpenOnboarding()
+                    return
+                }
+                id == "terminal" || screen == "terminal" ||
+                    app.isTerminal || app.launchMode == FfiAppLaunchMode.NATIVE_TERMINAL -> {
+                    onOpenTerminal()
+                    return
+                }
+                id == "files" || screen == "files" || app.launchMode == FfiAppLaunchMode.NATIVE_FILES -> {
+                    onOpenFiles()
+                    return
+                }
+                id == "safari" || screen == "safari" || id == "browser" ||
+                    app.launchMode == FfiAppLaunchMode.NATIVE_BROWSER -> {
+                    onOpenBrowser(null)
+                    return
+                }
+                id == "appstore" || screen == "appstore" -> {
+                    onOpenSystem(2)
+                    return
+                }
+                id == "activity" || screen == "activity" || id == "settings" || screen == "settings" ||
+                    screen == "system" || app.launchMode == FfiAppLaunchMode.NATIVE_UI -> {
+                    if (app.exec.isBlank() || id in setOf("activity", "settings", "appstore", "system")) {
+                        onOpenSystem(if (id == "settings") 0 else 1)
+                        return
+                    }
+                }
+            }
+        }
+        if (connected == null) {
+            onOpenOnboarding()
+            return
+        }
+        if (app.exec.isBlank()) {
+            onOpenSystem(2)
+            return
+        }
+        launchStreamedApp(app)
+    }
+
+    fun launchAndroidApp(local: LocalAndroidApp) {
+        val launchIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setClassName(local.packageName, local.activityName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(launchIntent) }
+            .onFailure { error = "Could not open ${local.label}" }
+    }
+
+    Column(
         Modifier.fillMaxSize().windowInsetsPadding(
             WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
         ),
-        contentAlignment = Alignment.TopCenter,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(4),
-            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { page ->
+            if (page == 0) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(4),
+                    modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        HostIsland(
+                            connected = connected,
+                            metrics = metrics,
+                            windows = surfaces.size,
+                            onClick = if (connected == null) onOpenOnboarding else onOpenSwitcher,
+                        )
+                    }
+                    error?.let { message ->
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ErrorBanner(message) { error = null }
+                        }
+                    }
+                    if (provisioning.running || provisioning.message.isNotBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
+                        }
+                    }
+                    items(homeApps, key = { "home:${it.appId}" }) { app ->
+                        val isPinned = app.appId in pinned
+                        HomeIcon(
+                            label = app.name,
+                            onOpen = { openApp(app) },
+                            enabled = launchingAppId == null || app.isTerminal,
+                            launching = launchingAppId == app.appId,
+                            pinned = isPinned,
+                            canStream = app.exec.isNotBlank() && connected != null,
+                            onStreamDesktop = { openApp(app, forceStream = true) },
+                            onPin = {
+                                scope.launch {
+                                    runCatching { repo.togglePinnedApp(app.appId) }
+                                        .onFailure { error = it.shortMessage() }
+                                }
+                            },
+                            icon = { RemoteIcon(app) },
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(4),
+                    modifier = Modifier.fillMaxSize().widthIn(max = 720.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Spotlight(query, onChange = {
+                            query = it
+                            category = null
+                        })
+                    }
+                    if (needle.isBlank() && library.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "App Library",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                if (selectedCategory != null) {
+                                    TextButton(onClick = { category = null }) { Text("Show all") }
+                                }
+                            }
+                        }
+                        items(library.entries.toList(), key = { "cat:${it.key}" }, span = { GridItemSpan(2) }) { group ->
+                            CategoryCard(group.key, group.value, selectedCategory == group.key) {
+                                focus.clearFocus()
+                                category = group.key.takeUnless { it == selectedCategory }
+                            }
+                        }
+                    }
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            selectedCategory ?: if (needle.isBlank()) "Remote Apps & Utilities" else "Remote Results",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    items(filteredRemote, key = { "lib:${it.appId}" }) { app ->
+                        val isPinned = app.appId in pinned
+                        HomeIcon(
+                            label = app.name,
+                            onOpen = { openApp(app) },
+                            enabled = launchingAppId == null || app.isTerminal,
+                            launching = launchingAppId == app.appId,
+                            pinned = isPinned,
+                            canStream = app.exec.isNotBlank() && connected != null,
+                            onStreamDesktop = { openApp(app, forceStream = true) },
+                            onPin = {
+                                scope.launch {
+                                    runCatching { repo.togglePinnedApp(app.appId) }
+                                        .onFailure { error = it.shortMessage() }
+                                }
+                            },
+                            icon = { RemoteIcon(app) },
+                        )
+                    }
+                    if (filteredAndroid.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                modifier = Modifier.padding(top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Rounded.Android, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    "Phone Android Apps",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        items(filteredAndroid, key = { "android:${it.packageName}:${it.activityName}" }) { local ->
+                            HomeIcon(
+                                label = local.label,
+                                onOpen = { launchAndroidApp(local) },
+                                icon = { AndroidAppBadge(local) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                HostIsland(
-                    connected = connected,
-                    metrics = metrics,
-                    windows = surfaces.size,
-                    onClick = if (connected == null) onOpenOnboarding else onOpenSwitcher,
-                )
-            }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Spotlight(query, onChange = {
-                    query = it
-                    category = null
-                })
-            }
-            error?.let { message ->
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    ErrorBanner(message) { error = null }
-                }
-            }
-            if (provisioning.running || provisioning.message.isNotBlank()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
-                }
-            }
-            items(visibleTools, key = { "tool:${it.name}" }) { tool ->
-                HomeIcon(tool.name, onOpen = tool.open, icon = { Badge(tool.name, tool.icon) })
-            }
-            if (needle.isBlank() && library.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "App Library",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        if (selectedCategory != null) {
-                            TextButton(onClick = { category = null }) { Text("Show all") }
-                        }
-                    }
-                }
-                items(library.entries.toList(), key = { "category:${it.key}" }, span = { GridItemSpan(2) }) { group ->
-                    CategoryCard(group.key, group.value, selectedCategory == group.key) {
-                        focus.clearFocus()
-                        category = group.key.takeUnless { it == selectedCategory }
-                    }
-                }
-            }
-            if (visibleApps.isNotEmpty() || visibleTools.isEmpty() || needle.isBlank()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
+            Surface(
+                onClick = { scope.launch { pagerState.animateScrollToPage(if (pagerState.currentPage == 0) 1 else 0) } },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                border = BorderStroke(0.5.dp, Wire),
+                modifier = Modifier.heightIn(min = 34.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Rounded.Search, contentDescription = "Search & App Library", modifier = Modifier.size(14.dp))
                     Text(
-                        selectedCategory ?: if (needle.isBlank()) "Remote apps" else "Search results",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
+                        if (pagerState.currentPage == 0) "Search" else "Home",
+                        style = MaterialTheme.typography.labelMedium,
                     )
-                    if (visibleApps.isEmpty() && (visibleTools.isEmpty() || needle.isBlank())) {
-                        Text(
-                            if (needle.isNotBlank()) "No matches for “$needle”"
-                            else if (connected == null) "Connect to a host to browse its apps."
-                            else "No apps reported by this host.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 5.dp),
+                    Spacer(Modifier.width(2.dp))
+                    repeat(2) { idx ->
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (pagerState.currentPage == idx) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                ),
                         )
                     }
                 }
-            }
-            items(visibleApps, key = { "app:${it.appId}" }) { app ->
-                val isPinned = app.appId in pinned
-                HomeIcon(
-                    label = app.name,
-                    onOpen = { openApp(app) },
-                    enabled = connected != null && (launchingAppId == null || app.isTerminal),
-                    launching = launchingAppId == app.appId,
-                    pinned = isPinned,
-                    onPin = {
-                        scope.launch {
-                            runCatching { repo.togglePinnedApp(app.appId) }
-                                .onFailure { error = it.shortMessage() }
-                        }
-                    },
-                    icon = { RemoteIcon(app) },
-                )
             }
         }
     }
+}
+
+private fun defaultOfflineCoreApps(): List<FfiLinuxApp> {
+    fun core(id: String, name: String, mode: FfiAppLaunchMode) = FfiLinuxApp(
+        appId = id,
+        name = name,
+        genericName = "",
+        comment = "",
+        icon = id,
+        exec = "",
+        categories = emptyList(),
+        isTerminal = mode == FfiAppLaunchMode.NATIVE_TERMINAL,
+        iconPng = ByteArray(0),
+        platform = "kairo",
+        appKind = if (mode == FfiAppLaunchMode.NATIVE_TERMINAL) "terminal" else "gui",
+        origin = FfiAppOrigin.CORE,
+        visibility = FfiAppVisibility.HOME,
+        launchMode = mode,
+        nativeScreenId = id,
+        adapterProfile = id,
+    )
+    return listOf(
+        core("safari", "Safari", FfiAppLaunchMode.NATIVE_BROWSER),
+        core("files", "Files", FfiAppLaunchMode.NATIVE_FILES),
+        core("terminal", "Terminal", FfiAppLaunchMode.NATIVE_TERMINAL),
+        core("activity", "Activity", FfiAppLaunchMode.NATIVE_UI),
+        core("appstore", "App Store", FfiAppLaunchMode.NATIVE_UI),
+        core("settings", "Settings", FfiAppLaunchMode.NATIVE_UI),
+        core("hosts", "Hosts", FfiAppLaunchMode.NATIVE_UI),
+    )
+}
+
+private fun queryLocalAndroidApps(pm: PackageManager, selfPackage: String): List<LocalAndroidApp> {
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+    return resolved
+        .mapNotNull { info ->
+            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+            val act = info.activityInfo?.name ?: return@mapNotNull null
+            if (pkg == selfPackage) return@mapNotNull null
+            val label = runCatching { info.loadLabel(pm).toString() }.getOrElse { pkg }
+            val bitmap = runCatching { info.loadIcon(pm).toBitmapOrNull(128) }.getOrNull()
+            LocalAndroidApp(pkg, act, label, bitmap)
+        }
+        .distinctBy { "${it.packageName}:${it.activityName}" }
+        .sortedBy { it.label.lowercase(Locale.US) }
+}
+
+private fun Drawable.toBitmapOrNull(sizePx: Int): ImageBitmap? {
+    if (this is BitmapDrawable && bitmap != null) {
+        return bitmap.asImageBitmap()
+    }
+    val w = intrinsicWidth.takeIf { it > 0 } ?: sizePx
+    val h = intrinsicHeight.takeIf { it > 0 } ?: sizePx
+    val bmp = Bitmap.createBitmap(w.coerceAtMost(256), h.coerceAtMost(256), Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    setBounds(0, 0, canvas.width, canvas.height)
+    draw(canvas)
+    return bmp.asImageBitmap()
 }
 
 private suspend fun CoroutineScope.awaitRemoteWindow(
@@ -501,47 +778,85 @@ private fun HomeIcon(
     enabled: Boolean = true,
     launching: Boolean = false,
     pinned: Boolean = false,
+    canStream: Boolean = false,
+    onStreamDesktop: (() -> Unit)? = null,
     onPin: (() -> Unit)? = null,
     icon: @Composable () -> Unit,
 ) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(ShellSquircle)
-            .combinedClickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onOpen,
-                onLongClick = onPin,
-                onLongClickLabel = if (pinned) "Unpin $label" else "Pin $label",
-            )
-            .padding(horizontal = 2.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(Modifier.widthIn(max = 64.dp).fillMaxWidth().heightIn(min = 48.dp).aspectRatio(1f)) {
-            icon()
-            if (pinned && !launching) {
-                Surface(modifier = Modifier.align(Alignment.TopEnd), shape = CircleShape) {
-                    Icon(Icons.Rounded.PushPin, "Pinned", Modifier.padding(3.dp).size(10.dp))
+    var menuOpen by remember { mutableStateOf(false) }
+    val hasContextMenu = onPin != null || (canStream && onStreamDesktop != null)
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(ShellSquircle)
+                .iosPressScale(pressedScale = 0.90f, enabled = enabled)
+                .combinedClickable(
+                    enabled = enabled,
+                    role = Role.Button,
+                    onClick = onOpen,
+                    onLongClick = if (hasContextMenu) {
+                        { menuOpen = true }
+                    } else null,
+                    onLongClickLabel = "Options for $label",
+                )
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(Modifier.widthIn(max = 60.dp).fillMaxWidth().heightIn(min = 48.dp).aspectRatio(1f)) {
+                icon()
+                if (pinned && !launching) {
+                    Surface(modifier = Modifier.align(Alignment.TopEnd), shape = CircleShape) {
+                        Icon(Icons.Rounded.PushPin, "Pinned", Modifier.padding(3.dp).size(10.dp))
+                    }
+                }
+                if (launching) {
+                    Box(
+                        Modifier.matchParentSize().clip(AppIconShape).background(Color.Black.copy(alpha = 0.48f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color.White, strokeWidth = 2.dp)
+                    }
                 }
             }
-            if (launching) {
-                Box(
-                    Modifier.matchParentSize().clip(AppIconShape).background(Color.Black.copy(alpha = 0.48f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Color.White, strokeWidth = 2.dp)
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    shadow = Shadow(Color.Black.copy(alpha = 0.55f), Offset(0f, 1f), 4f),
+                ),
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (hasContextMenu) {
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                shape = framedShape(112.dp),
+            ) {
+                if (onPin != null) {
+                    DropdownMenuItem(
+                        text = { Text(if (pinned) "Unpin from Home" else "Pin to Home") },
+                        onClick = {
+                            menuOpen = false
+                            onPin()
+                        },
+                    )
+                }
+                if (canStream && onStreamDesktop != null) {
+                    DropdownMenuItem(
+                        text = { Text("Stream Host App (Mobile)") },
+                        onClick = {
+                            menuOpen = false
+                            onStreamDesktop()
+                        },
+                    )
                 }
             }
         }
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
     }
 }
 
@@ -554,7 +869,26 @@ private fun RemoteIcon(app: FfiLinuxApp) {
             }.getOrNull()
         }
     }
-    Badge(app.name, vector = if (app.isTerminal) Icons.Rounded.Terminal else null, artwork = artwork)
+    val key = app.appId.removeSuffix(".desktop").lowercase(Locale.US)
+    if (artwork == null && key in CORE_ICON_IDS) {
+        CoreSystemIcon(appId = key, modifier = Modifier.fillMaxSize())
+    } else {
+        Badge(app.name, vector = if (app.isTerminal) Icons.Rounded.Terminal else null, artwork = artwork)
+    }
+}
+
+@Composable
+private fun AndroidAppBadge(app: LocalAndroidApp) {
+    Box(
+        Modifier.fillMaxSize().clip(AppIconShape).background(Color(0xFF1F2734)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (app.icon != null) {
+            Image(app.icon, app.label, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Icon(Icons.Rounded.Android, null, Modifier.fillMaxSize(0.55f), tint = Color(0xFF6FD9C9))
+        }
+    }
 }
 
 private val badgeColors = listOf(
@@ -771,10 +1105,13 @@ fun ControlCenterScreen(
     val metrics by repo.metrics.collectAsStateWithLifecycle()
     val players by repo.mediaPlayers.collectAsStateWithLifecycle()
     val notifications by repo.notifications.collectAsStateWithLifecycle()
+    val mobileMode by repo.mobileViewportMode.collectAsStateWithLifecycle()
+    val osImage by repo.osImageState.collectAsStateWithLifecycle()
     val connected = connection as? ConnectionState.Connected
     val profile = connected?.handshake?.systemProfile
     val platform = hostPlatform(profile)
     var expanded by rememberSaveable { mutableStateOf(true) }
+    var otaStatus by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
@@ -832,6 +1169,38 @@ fun ControlCenterScreen(
                             metrics?.let { "CPU ${formatPercent(it.cpuUsagePercent)}" } ?: "Metrics unavailable",
                             onOpenSettings,
                         )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ControlTile(
+                            Modifier.weight(1f),
+                            Icons.Rounded.PhoneAndroid,
+                            "App Viewport",
+                            if (mobileMode) "Mobile Portrait (No Desktop)" else "Desktop 16:9 Mode",
+                        ) {
+                            repo.setMobileViewportMode(!mobileMode)
+                        }
+                        ControlTile(
+                            Modifier.weight(1f),
+                            Icons.Rounded.SystemUpdate,
+                            "OS Image OTA",
+                            otaStatus ?: "${osImage.theme.imageId} v${osImage.theme.version}",
+                        ) {
+                            scope.launch {
+                                otaStatus = "Checking…"
+                                repo.checkOsImageUpdate()
+                                    .onSuccess { check ->
+                                        if (check.status == "update_available") {
+                                            otaStatus = "Applying v${check.candidateVersion}…"
+                                            repo.applyOsImageUpdate(candidateDigest = check.candidateManifestDigest)
+                                                .onSuccess { applied -> otaStatus = "Active v${applied.version}" }
+                                                .onFailure { otaStatus = it.shortMessage() }
+                                        } else {
+                                            otaStatus = "Up to date (v${osImage.theme.version})"
+                                        }
+                                    }
+                                    .onFailure { otaStatus = it.shortMessage() }
+                            }
+                        }
                     }
                     if (players.isEmpty()) EmptyPanel("Now Playing", "No active remote media.")
                     else MediaSection(players) { playerId, action ->

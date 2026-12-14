@@ -1,15 +1,10 @@
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::path::Path;
 
 use kairo_core::os_image::{OsImageBundle, ResolvedApp, resolve_host_app};
-use kairo_protocol::v1::{AppLaunchMode, AppOrigin, LaunchAppRequest, LinuxApp, MobileViewport};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
-use tokio::sync::watch;
+use kairo_protocol::v1::{AppLaunchMode, LaunchAppRequest, LinuxApp, MobileViewport};
 
-use crate::app_manager::{AppError, exec_words, executable_exists, primary_binary};
-use crate::gui::{DisplaySize, toolkit_scale_env};
+use crate::app_manager::{AppError, exec_words, primary_binary};
+use crate::gui::DisplaySize;
 
 const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
@@ -72,7 +67,6 @@ pub(crate) struct AppCommand {
     pub program: String,
     pub arguments: Vec<String>,
     pub working_directory: String,
-    broadway_daemon: Option<&'static str>,
 }
 
 impl LaunchPlan {
@@ -95,19 +89,21 @@ impl LaunchPlan {
             viewport,
             command: None,
         };
-        if mode != AppLaunchMode::MobileSurfaceStream {
+        let explicit_exec = if !request.exec.is_empty() {
+            request.exec.as_str()
+        } else {
+            app.map_or("", |entry| entry.exec.as_str())
+        };
+        if mode != AppLaunchMode::MobileSurfaceStream
+            && !(mode == AppLaunchMode::NativeBrowser && !explicit_exec.is_empty())
+        {
             return Ok(plan);
         }
-        let exec = app.map_or_else(
-            || {
-                if request.exec.is_empty() {
-                    &request.app_id
-                } else {
-                    &request.exec
-                }
-            },
-            |app| &app.exec,
-        );
+        let exec = if explicit_exec.is_empty() {
+            request.app_id.as_str()
+        } else {
+            explicit_exec
+        };
         let words = exec_words(exec)
             .filter(|words| !words.is_empty())
             .ok_or_else(|| {
@@ -127,10 +123,6 @@ impl LaunchPlan {
         {
             arguments = chromium_mobile_args(arguments, viewport);
         }
-        let broadway_daemon = cfg!(target_os = "linux")
-            .then(|| gtk_daemon(app, &binary_name))
-            .flatten()
-            .filter(|daemon| executable_exists(daemon));
         if cfg!(unix) && program.chars().any(char::is_whitespace) {
             arguments.insert(0, program);
             program = "/usr/bin/env".into();
@@ -139,7 +131,6 @@ impl LaunchPlan {
             program,
             arguments,
             working_directory: request.working_directory.clone(),
-            broadway_daemon,
         });
         Ok(plan)
     }
@@ -209,101 +200,6 @@ fn chromium_mobile_args(mut args: Vec<String>, viewport: &MobileViewport) -> Vec
     args
 }
 
-fn gtk_daemon(app: Option<&LinuxApp>, binary: &str) -> Option<&'static str> {
-    let profile = app.map_or("", |app| app.adapter_profile.as_str());
-    if profile == "gtk4-broadway" || binary.starts_with("gtk4-") {
-        return Some("gtk4-broadwayd");
-    }
-    if profile == "gtk-broadway"
-        || matches!(
-            binary,
-            "inkscape" | "gimp-3.0" | "gtk3-demo" | "gtk3-widget-factory"
-        )
-        || app.is_some_and(|app| app.categories.iter().any(|item| item == "GTK"))
-    {
-        return Some("broadwayd");
-    }
-    None
-}
-
-impl AppCommand {
-    pub(crate) async fn try_broadway(
-        &self,
-        display: DisplaySize,
-        mut shutdown: watch::Receiver<()>,
-    ) -> Option<(u32, String)> {
-        let daemon = self.broadway_daemon?;
-        let reservation = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .ok()?;
-        let address = reservation.local_addr().ok()?;
-        // Use a private application socket directory in addition to the local HTTP bind.
-        let runtime = tempfile::tempdir().ok()?;
-        let display_name = ":1";
-        drop(reservation);
-        let mut server = Command::new(daemon)
-            .args([
-                "--address=127.0.0.1",
-                &format!("--port={}", address.port()),
-                display_name,
-            ])
-            .env("XDG_RUNTIME_DIR", runtime.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if server.try_wait().ok()?.is_some() {
-                    return None;
-                }
-                if TcpStream::connect(address).await.is_ok() {
-                    return Some(());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .ok()??;
-        let mut command = Command::new(&self.program);
-        command
-            .args(&self.arguments)
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env("XDG_RUNTIME_DIR", runtime.path())
-            .env("GDK_BACKEND", "broadway")
-            .env("BROADWAY_DISPLAY", display_name)
-            .envs(toolkit_scale_env(display.dpi))
-            .kill_on_drop(true);
-        if !self.working_directory.is_empty() {
-            command.current_dir(PathBuf::from(&self.working_directory));
-        }
-        kairo_core::apply_unix_process_fallback(&mut command);
-        let mut child = command.spawn().ok()?;
-        let pid = child.id()?;
-        // GTK binaries can exit immediately when their build lacks Broadway.
-        tokio::select! {
-            _ = child.wait() => return None,
-            _ = server.wait() => return None,
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = child.wait() => {}
-                _ = server.wait() => {}
-                _ = shutdown.changed() => {}
-            }
-            kairo_core::signal_kill_scoped(Some(pid), None);
-            let _ = child.kill().await;
-            let _ = server.kill().await;
-            drop(runtime);
-        });
-        Some((pid, format!("http://{address}/")))
-    }
-}
-
 pub(crate) fn is_reviewed(profile: &str) -> bool {
     matches!(
         profile,
@@ -321,8 +217,4 @@ pub(crate) fn is_reviewed(profile: &str) -> bool {
             | "vlc"
             | "libreoffice"
     )
-}
-
-pub(crate) fn is_package_eligible(app: &LinuxApp) -> bool {
-    app.visibility() != kairo_protocol::v1::AppVisibility::Hidden && app.origin() != AppOrigin::Core
 }
