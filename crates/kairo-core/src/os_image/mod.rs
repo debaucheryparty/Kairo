@@ -14,8 +14,8 @@ pub use registry::OsImageRegistry;
 pub use resolve::{ResolvedApp, resolve_host_app};
 pub use schema::{
     AssetMediaType, AssetRef, HostAppBinding, HostAppBindingOverlay, MAX_JSON_BYTES,
-    OsAppAdapterRule, OsAppLaunchMode, OsAppVisibility, OsHomeLayout, OsImageBundle,
-    OsImageManifest, OsNativeScreen, OsPageBlueprint, OsPageComponent, OsPageComponentKind,
-    OsSystemAppSpec, OsThemeSpec,
+    OsAppAdapterRule, OsAppLaunchMode, OsAppRequirement, OsAppVisibility, OsHomeLayout,
+    OsImageBundle, OsImageManifest, OsNativeScreen, OsPageBlueprint, OsPageComponent,
+    OsPageComponentKind, OsSystemAppSpec, OsThemeSpec,
 };
 pub use store::OsImageStore;

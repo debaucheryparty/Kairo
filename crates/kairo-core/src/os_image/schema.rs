@@ -58,8 +58,27 @@ pub struct OsImageBundle {
     pub system_apps: Vec<OsSystemAppSpec>,
     #[serde(default)]
     pub app_adapter_rules: Vec<OsAppAdapterRule>,
+    /// Host packages this image needs. The agent installs anything missing when
+    /// the image becomes active, so a new image does not leave every iOS app
+    /// pointing at a host program the user has to install by hand.
+    #[serde(default)]
+    pub app_requirements: Vec<OsAppRequirement>,
     #[serde(default)]
     pub pages: Vec<OsPageBlueprint>,
+}
+
+/// A system app and the host packages that can back it.
+///
+/// Candidate order is preference order: the first candidate the host's package
+/// manager can install wins, and any already-installed candidate satisfies the
+/// requirement without touching the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsAppRequirement {
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_screen_id: Option<OsNativeScreen>,
+    pub packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +464,13 @@ impl OsImageBundle {
                 return Err(invalid("duplicate OS image adapter rule"));
             }
         }
+        let mut required = BTreeSet::new();
+        for requirement in &self.app_requirements {
+            requirement.validate(&apps)?;
+            if !required.insert(requirement.app_id.as_str()) {
+                return Err(invalid("duplicate OS image app requirement"));
+            }
+        }
         let mut pages = BTreeSet::new();
         for page in &self.pages {
             page.validate(&apps)?;
@@ -554,6 +580,21 @@ impl OsAppAdapterRule {
             ));
         }
         validate_route(self.launch_mode, self.native_screen_id)
+    }
+}
+
+impl OsAppRequirement {
+    fn validate(&self, apps: &BTreeMap<&str, OsAppVisibility>) -> Result<(), CoreError> {
+        validate_id(&self.app_id)?;
+        if !apps.contains_key(self.app_id.as_str()) {
+            return Err(invalid("OS image app requirement must name a system app"));
+        }
+        if self.packages.is_empty() {
+            return Err(invalid(
+                "OS image app requirement needs at least one package",
+            ));
+        }
+        validate_ids(&self.packages, 8)
     }
 }
 

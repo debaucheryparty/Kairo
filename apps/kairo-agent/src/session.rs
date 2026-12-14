@@ -13,7 +13,7 @@ use kairo_core::{
 };
 use kairo_discovery;
 use kairo_protocol::v1::{
-    AppListScope, AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest,
+    AppListScope, AppProvisionResult, AttachPtyRequest, AttachPtyResponse, AuthIssueTokenRequest,
     AuthIssueTokenResponse, AuthRevokeTokenRequest, AuthRevokeTokenResponse,
     CloseNotificationRequest, CloseNotificationResponse, ClosePtyRequest, CloseSurfaceRequest,
     CloseSurfaceResponse, ConfigureSurfaceRequest, ConfigureSurfaceResponse, ContainerAction,
@@ -21,20 +21,21 @@ use kairo_protocol::v1::{
     CoreConfigResponse, CoreManagedPackagesRequest, CoreManagedPackagesResponse,
     CoreManagedServiceActionRequest, CoreManagedServiceActionResponse, CoreManagedServicesRequest,
     CoreManagedServicesResponse, CoreStatusRequest, CoreStatusResponse, CreatePtyRequest,
-    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, ErrorCode, FileEntry, FileType,
-    FocusSurfaceRequest, FocusSurfaceResponse, FsTarget, GetGpuInfoRequest, GetMetricsRequest,
-    GetMetricsResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
-    InstallPackagesResponse, InvokeNotificationActionRequest, InvokeNotificationActionResponse,
-    KairoError, KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse,
-    ListContainersRequest, ListDirectoryRequest, ListDirectoryResponse, ListNotificationsResponse,
-    ListPackagesRequest, ListPackagesResponse, ListProcessesRequest, ListProcessesResponse,
-    ListPtysRequest, ListPtysResponse, ListServicesRequest, ListServicesResponse,
-    ListSurfacesRequest, ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest,
-    ManageServiceResponse, MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput,
-    ReadFileRequest, ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse,
-    RequestKeyframeRequest, ResizePtyRequest, ServiceAction, SnapshotSurfaceRequest,
-    SnapshotSurfaceResponse, StartGpuStreamRequest, StopGpuStreamRequest, StopGpuStreamResponse,
-    SurfaceInputEvent, WatchRequest, WatchResponse, WriteFileRequest, WriteFileResponse,
+    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, EnsureAppsRequest,
+    EnsureAppsResponse, ErrorCode, FileEntry, FileType, FocusSurfaceRequest, FocusSurfaceResponse,
+    FsTarget, GetGpuInfoRequest, GetMetricsRequest, GetMetricsResponse, HandshakeAck,
+    HandshakeInit, InstallPackagesRequest, InstallPackagesResponse,
+    InvokeNotificationActionRequest, InvokeNotificationActionResponse, KairoError,
+    KillProcessRequest, LaunchAppRequest, ListAppsRequest, ListAppsResponse, ListContainersRequest,
+    ListDirectoryRequest, ListDirectoryResponse, ListNotificationsResponse, ListPackagesRequest,
+    ListPackagesResponse, ListProcessesRequest, ListProcessesResponse, ListPtysRequest,
+    ListPtysResponse, ListServicesRequest, ListServicesResponse, ListSurfacesRequest,
+    ListSurfacesResponse, ManageContainerRequest, ManageServiceRequest, ManageServiceResponse,
+    MediaControlRequest, MediaControlResponse, PtyInput, PtyOutput, ReadFileRequest,
+    ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse, RequestKeyframeRequest,
+    ResizePtyRequest, ServiceAction, SnapshotSurfaceRequest, SnapshotSurfaceResponse,
+    StartGpuStreamRequest, StopGpuStreamRequest, StopGpuStreamResponse, SurfaceInputEvent,
+    WatchRequest, WatchResponse, WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode, ProtocolError};
 use prost::Message as ProstMessage;
@@ -1296,6 +1297,47 @@ impl Session {
                     Bytes::from(buf),
                 );
                 self.send_frame(out_tx, msg).await?;
+            }
+            Opcode::EnsureApps => {
+                // Package managers can take minutes. The work is spawned so this
+                // session keeps answering input and forwarding frames while apt
+                // or dnf runs, and the reply is sent when it finishes.
+                let req = EnsureAppsRequest::decode(message.payload)?;
+                let core = Arc::clone(&self.core);
+                let auth = self.auth_context(true);
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let report =
+                        crate::provisioning::ensure_image_apps(core, req.app_ids, auth).await;
+                    let response = EnsureAppsResponse {
+                        success: report.success,
+                        message: report.message,
+                        results: report
+                            .outcomes
+                            .iter()
+                            .map(|outcome| AppProvisionResult {
+                                app_id: outcome.app_id.clone(),
+                                package_name: outcome.package.clone(),
+                                status: outcome.status.as_str().to_string(),
+                                message: outcome.message.clone(),
+                            })
+                            .collect(),
+                        manager_name: report.manager_name,
+                    };
+                    let mut buf = Vec::new();
+                    if response.encode(&mut buf).is_err() {
+                        return;
+                    }
+                    let msg = KairoMessage::with_opcode(
+                        MessageKind::Response,
+                        Opcode::EnsureApps,
+                        request_id,
+                        Bytes::from(buf),
+                    );
+                    if let Ok(encoded) = msg.encode() {
+                        let _ = out_tx.send(WsMessage::Binary(encoded)).await;
+                    }
+                });
             }
             Opcode::CoreStatus => {
                 let _req = CoreStatusRequest::decode(message.payload)?;

@@ -241,6 +241,17 @@ fn ffi_e2e_tls_probe_pinning_handshake_core_fs_pty_and_auth() {
     assert!(metrics.memory_total_bytes > 0);
     let apps = client.list_apps().expect("list_apps");
 
+    // The image's declared host apps travel over the same session. An id no
+    // image declares must answer through the planner without installing
+    // anything, which is what proves the opcode is wired end to end.
+    let provisioned = client
+        .ensure_apps(vec!["__no_such_system_app__".to_string()])
+        .expect("ensure_apps");
+    assert!(
+        provisioned.results.is_empty(),
+        "an undeclared app id produced a provision result"
+    );
+
     if binary_on_path("Xvfb") && binary_on_path("xterm") {
         let (target_app_id, target_exec) = apps
             .iter()

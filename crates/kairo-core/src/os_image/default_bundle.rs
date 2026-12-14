@@ -1,9 +1,9 @@
 //! Embedded iOS 18 Liquid shell configuration.
 
 use super::schema::{
-    OsAppAdapterRule, OsAppLaunchMode, OsAppVisibility, OsHomeLayout, OsImageBundle,
-    OsNativeScreen, OsPageBlueprint, OsPageComponent, OsPageComponentKind, OsSystemAppSpec,
-    OsThemeSpec, SCHEMA_VERSION,
+    OsAppAdapterRule, OsAppLaunchMode, OsAppRequirement, OsAppVisibility, OsHomeLayout,
+    OsImageBundle, OsNativeScreen, OsPageBlueprint, OsPageComponent, OsPageComponentKind,
+    OsSystemAppSpec, OsThemeSpec, SCHEMA_VERSION,
 };
 
 pub const DEFAULT_IMAGE_ID: &str = "ios-18-liquid";
@@ -244,6 +244,26 @@ pub fn default_bundle() -> OsImageBundle {
                 None,
             ),
         ],
+        // The packages behind the iOS apps that are really host programs. A new
+        // image declares its own set, and the agent installs what is missing.
+        app_requirements: vec![
+            requirement(
+                "safari",
+                Some(Safari),
+                &["firefox-esr", "chromium", "firefox"],
+            ),
+            requirement(
+                "notes",
+                Some(Notes),
+                &["gnome-text-editor", "gedit", "mousepad"],
+            ),
+            requirement(
+                "calculator",
+                Some(Calculator),
+                &["gnome-calculator", "galculator", "mate-calc"],
+            ),
+            requirement("activity", Some(Activity), &["gnome-system-monitor"]),
+        ],
         pages: vec![
             page("home", "Home", OsPageComponentKind::AppGrid),
             page("library", "App Library", OsPageComponentKind::AppLibrary),
@@ -275,6 +295,18 @@ fn rule(
         ),
         native_screen_id,
         adapter_profile: id.into(),
+    }
+}
+
+fn requirement(
+    app_id: &str,
+    native_screen_id: Option<OsNativeScreen>,
+    packages: &[&str],
+) -> OsAppRequirement {
+    OsAppRequirement {
+        app_id: app_id.into(),
+        native_screen_id,
+        packages: strings(packages),
     }
 }
 

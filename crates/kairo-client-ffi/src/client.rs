@@ -15,22 +15,22 @@ use kairo_protocol::v1::{
     CoreConfigResponse, CoreManagedPackagesRequest, CoreManagedPackagesResponse,
     CoreManagedServiceActionRequest, CoreManagedServiceActionResponse, CoreManagedServicesRequest,
     CoreManagedServicesResponse, CoreStatusRequest, CoreStatusResponse, CreatePtyRequest,
-    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, DisplayServer, FileType,
-    FocusSurfaceRequest, FocusSurfaceResponse, FsTarget, GetMetricsRequest, GetMetricsResponse,
-    GetOsImageRequest, GetOsImageResponse, HandshakeAck, HandshakeInit, InstallPackagesRequest,
-    InstallPackagesResponse, InvokeNotificationActionRequest, InvokeNotificationActionResponse,
-    KairoError, KillProcessRequest, LaunchAppRequest, LaunchAppResponse, ListAppsRequest,
-    ListAppsResponse, ListDirectoryRequest, ListDirectoryResponse, ListMediaPlayersRequest,
-    ListMediaPlayersResponse, ListNotificationsRequest, ListNotificationsResponse,
-    ListPackagesRequest, ListPackagesResponse, ListProcessesRequest, ListProcessesResponse,
-    ListPtysRequest, ListPtysResponse, ListServicesRequest, ListServicesResponse,
-    ListSurfacesRequest, ListSurfacesResponse, ManageServiceRequest, ManageServiceResponse,
-    MediaControlAction, MediaControlRequest, MediaControlResponse, MediaStateChangeEvent,
-    NotificationEvent, NotificationUrgency, OsFamily, OsImageChangedEvent, PlaybackState,
-    ProcessState, PtyInput, PtyOutput, ReadFileRequest, ReadFileResponse, RemovePackagesRequest,
-    RemovePackagesResponse, RequestKeyframeRequest, ResizePtyRequest, ServiceAction,
-    SnapshotSurfaceRequest, SnapshotSurfaceResponse, SurfaceFrame, SurfaceInputEvent,
-    SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
+    CreatePtyResponse, DeleteFileRequest, DeleteFileResponse, DisplayServer, EnsureAppsRequest,
+    EnsureAppsResponse, FileType, FocusSurfaceRequest, FocusSurfaceResponse, FsTarget,
+    GetMetricsRequest, GetMetricsResponse, GetOsImageRequest, GetOsImageResponse, HandshakeAck,
+    HandshakeInit, InstallPackagesRequest, InstallPackagesResponse,
+    InvokeNotificationActionRequest, InvokeNotificationActionResponse, KairoError,
+    KillProcessRequest, LaunchAppRequest, LaunchAppResponse, ListAppsRequest, ListAppsResponse,
+    ListDirectoryRequest, ListDirectoryResponse, ListMediaPlayersRequest, ListMediaPlayersResponse,
+    ListNotificationsRequest, ListNotificationsResponse, ListPackagesRequest, ListPackagesResponse,
+    ListProcessesRequest, ListProcessesResponse, ListPtysRequest, ListPtysResponse,
+    ListServicesRequest, ListServicesResponse, ListSurfacesRequest, ListSurfacesResponse,
+    ManageServiceRequest, ManageServiceResponse, MediaControlAction, MediaControlRequest,
+    MediaControlResponse, MediaStateChangeEvent, NotificationEvent, NotificationUrgency, OsFamily,
+    OsImageChangedEvent, PlaybackState, ProcessState, PtyInput, PtyOutput, ReadFileRequest,
+    ReadFileResponse, RemovePackagesRequest, RemovePackagesResponse, RequestKeyframeRequest,
+    ResizePtyRequest, ServiceAction, SnapshotSurfaceRequest, SnapshotSurfaceResponse, SurfaceFrame,
+    SurfaceInputEvent, SurfaceLifecycleEvent, SystemProfile, WriteFileRequest, WriteFileResponse,
 };
 use kairo_protocol::{KairoMessage, MessageKind, Opcode};
 use prost::Message as ProstMessage;
@@ -43,19 +43,22 @@ use tracing::{debug, warn};
 use crate::error::FfiError;
 use crate::tls::{BoxedWsStream, connect_websocket, ws_binary};
 use crate::types::{
-    FfiActionResult, FfiAppListScope, FfiClientEvent, FfiConfigureSurfaceResponse,
-    FfiConnectionConfig, FfiCoreStatus, FfiFileEntry, FfiFsScope, FfiGetOsImageResult,
-    FfiHandshakeInfo, FfiInstallPackagesResponse, FfiIssuedToken, FfiLaunchResult, FfiLinuxApp,
-    FfiMediaPlayerInfo, FfiMobileViewport, FfiNotificationInfo, FfiOsImageApplyResult,
-    FfiOsImageUpdateCheck, FfiPackageAppResult, FfiPackageInfo, FfiPackageListResult,
-    FfiProcessInfo, FfiPtyInfo, FfiReadFileResult, FfiRemoteSurface, FfiServiceAction,
-    FfiServiceInfo, FfiServiceListResult, FfiSurfaceInput, FfiSurfaceSnapshot, FfiSystemMetrics,
-    FfiSystemProfile, FfiWriteFileResult, KairoEventListener,
+    FfiActionResult, FfiAppListScope, FfiAppProvisionResult, FfiClientEvent,
+    FfiConfigureSurfaceResponse, FfiConnectionConfig, FfiCoreStatus, FfiEnsureAppsResponse,
+    FfiFileEntry, FfiFsScope, FfiGetOsImageResult, FfiHandshakeInfo, FfiInstallPackagesResponse,
+    FfiIssuedToken, FfiLaunchResult, FfiLinuxApp, FfiMediaPlayerInfo, FfiMobileViewport,
+    FfiNotificationInfo, FfiOsImageApplyResult, FfiOsImageUpdateCheck, FfiPackageAppResult,
+    FfiPackageInfo, FfiPackageListResult, FfiProcessInfo, FfiPtyInfo, FfiReadFileResult,
+    FfiRemoteSurface, FfiServiceAction, FfiServiceInfo, FfiServiceListResult, FfiSurfaceInput,
+    FfiSurfaceSnapshot, FfiSystemMetrics, FfiSystemProfile, FfiWriteFileResult, KairoEventListener,
 };
 use crate::video::{FrameAcceptDecision, SurfaceJitterTracker};
 
 const MAX_EVENT_QUEUE_LEN: usize = 512;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+// Installing a browser or an editor on a small VPS is not a 15-second job, and
+// the host replies only when the whole declared set is reconciled.
+const APP_PROVISION_TIMEOUT: Duration = Duration::from_secs(900);
 const KEYFRAME_RECOVERY_THROTTLE: Duration = Duration::from_millis(300);
 
 struct ActiveConnection {
@@ -819,6 +822,40 @@ impl KairoClient {
         })
     }
 
+    /// Installs the host packages the active OS image declares.
+    ///
+    /// `app_ids` restricts the work; an empty list reconciles every declared
+    /// app. The host installs whatever is missing and reports one result per
+    /// app, so a single unavailable package does not hide the rest.
+    pub fn ensure_apps(&self, app_ids: Vec<String>) -> Result<FfiEnsureAppsResponse, FfiError> {
+        let resp: EnsureAppsResponse = self.rpc_with_timeout(
+            Opcode::EnsureApps,
+            &EnsureAppsRequest { app_ids },
+            APP_PROVISION_TIMEOUT,
+        )?;
+        let installed = resp
+            .results
+            .iter()
+            .filter(|result| result.status == "installed")
+            .count() as u32;
+        Ok(FfiEnsureAppsResponse {
+            success: resp.success,
+            message: resp.message,
+            results: resp
+                .results
+                .into_iter()
+                .map(|result| FfiAppProvisionResult {
+                    app_id: result.app_id,
+                    package_name: result.package_name,
+                    status: result.status,
+                    message: result.message,
+                })
+                .collect(),
+            manager_name: resp.manager_name,
+            installed,
+        })
+    }
+
     pub fn install_packages(
         &self,
         package_names: Vec<String>,
@@ -1159,6 +1196,15 @@ impl KairoClient {
         opcode: Opcode,
         req: &Req,
     ) -> Result<Resp, FfiError> {
+        self.rpc_with_timeout(opcode, req, DEFAULT_RPC_TIMEOUT)
+    }
+
+    fn rpc_with_timeout<Req: ProstMessage, Resp: ProstMessage + Default>(
+        &self,
+        opcode: Opcode,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, FfiError> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = Vec::new();
         req.encode(&mut buf).map_err(|e| FfiError::ProtocolError {
@@ -1194,7 +1240,7 @@ impl KairoClient {
                 });
             }
 
-            let res = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, rx).await;
+            let res = tokio::time::timeout(timeout, rx).await;
             match res {
                 Ok(Ok(reply)) => Ok(reply),
                 Ok(Err(_)) => Err(FfiError::ConnectionFailed {

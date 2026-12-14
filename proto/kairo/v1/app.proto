@@ -210,3 +210,31 @@ message SnapshotSurfaceResponse {
   /// Populated when `success` is false so the client can say why.
   string error = 5;
 }
+
+/// Install the host packages the active OS image declares.
+///
+/// A new image should not leave the user hunting for a browser or an editor on
+/// the host. The agent reconciles the image's requirements with the packages
+/// the host already has and installs what is missing.
+message EnsureAppsRequest {
+  /// Restrict to these system app ids. Empty means every requirement.
+  repeated string app_ids = 1;
+}
+
+message AppProvisionResult {
+  string app_id = 1;
+  /// The package that satisfied the requirement, empty when none did.
+  string package_name = 2;
+  /// `already_installed`, `installed`, `unavailable` or `failed`.
+  string status = 3;
+  /// Why it failed, or a short note when it succeeded.
+  string message = 4;
+}
+
+message EnsureAppsResponse {
+  bool success = 1;
+  string message = 2;
+  repeated AppProvisionResult results = 3;
+  /// The host package manager seen, empty when none was detected.
+  string manager_name = 4;
+}

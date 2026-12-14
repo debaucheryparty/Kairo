@@ -99,6 +99,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.kairo.mobile.core.AppProvisioningState
 import dev.kairo.mobile.core.ConnectionState
 import dev.kairo.mobile.core.KairoRepository
 import dev.kairo.mobile.ui.theme.AppIconShape
@@ -144,6 +145,7 @@ fun HomeScreen(
     val surfaces by repo.surfaces.collectAsStateWithLifecycle()
     val metrics by repo.metrics.collectAsStateWithLifecycle()
     val pinned by repo.pinnedAppIds.collectAsStateWithLifecycle()
+    val provisioning by repo.appProvisioning.collectAsStateWithLifecycle()
     val connected = connection as? ConnectionState.Connected
 
     var query by rememberSaveable { mutableStateOf("") }
@@ -233,6 +235,11 @@ fun HomeScreen(
             error?.let { message ->
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ErrorBanner(message) { error = null }
+                }
+            }
+            if (provisioning.running || provisioning.message.isNotBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    AppSetupBanner(provisioning) { repo.dismissAppProvisioning() }
                 }
             }
             items(visibleTools, key = { "tool:${it.name}" }) { tool ->
@@ -1211,6 +1218,55 @@ private fun SectionHeader(icon: ImageVector, title: String, trailing: String? = 
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun AppSetupBanner(state: AppProvisioningState, onDismiss: () -> Unit) {
+    val container =
+        if (state.failed) MaterialTheme.colorScheme.errorContainer
+        else MaterialTheme.colorScheme.secondaryContainer
+    val content =
+        if (state.failed) MaterialTheme.colorScheme.onErrorContainer
+        else MaterialTheme.colorScheme.onSecondaryContainer
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = container,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.running) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = content,
+                )
+            } else {
+                Icon(
+                    imageVector = if (state.failed) Icons.Rounded.ErrorOutline else Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    tint = content,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                text = if (state.running) {
+                    "Setting up this image's host apps. Package installs can take a few minutes."
+                } else {
+                    state.message
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = content,
+                modifier = Modifier.weight(1f),
+            )
+            if (!state.running) {
+                TextButton(onClick = onDismiss) { Text("Dismiss", color = content) }
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::audit::{AuditLog, AuditSeverity};
 use crate::auth::{AuthContext, OperationLevel, PermissionManager};
 use crate::error::CoreError;
+use crate::os_image::OsAppRequirement;
 use crate::target::ExecutionTarget;
 use crate::userspace::ManagedUserspace;
 use kairo_bridge::PlatformAdapter;
@@ -38,6 +39,77 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// What one declared image app needs on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppProvisionStep {
+    pub app_id: String,
+    /// Set when a declared candidate is already installed.
+    pub installed_package: Option<String>,
+    /// Candidates to try, in preference order, when nothing is installed.
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppProvisionStatus {
+    AlreadyInstalled,
+    Installed,
+    /// The package manager answered but no candidate could be installed.
+    Unavailable,
+    /// The package manager itself failed, e.g. permission denied.
+    Failed,
+}
+
+impl AppProvisionStatus {
+    /// Wire name used by `AppProvisionResult.status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyInstalled => "already_installed",
+            Self::Installed => "installed",
+            Self::Unavailable => "unavailable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppProvisionOutcome {
+    pub app_id: String,
+    pub package: String,
+    pub status: AppProvisionStatus,
+    pub message: String,
+}
+
+/// Decides, without touching the host, which declared apps need an install.
+///
+/// This is the part that must be right about preference order and installed
+/// detection, so it is separated from the package manager and tested directly.
+#[must_use]
+pub fn plan_app_provisions(
+    requirements: &[OsAppRequirement],
+    installed: &[String],
+) -> Vec<AppProvisionStep> {
+    requirements
+        .iter()
+        .map(|requirement| {
+            let present = requirement.packages.iter().find(|candidate| {
+                installed
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(candidate))
+            });
+            AppProvisionStep {
+                app_id: requirement.app_id.clone(),
+                installed_package: present.cloned(),
+                candidates: if present.is_some() {
+                    Vec::new()
+                } else {
+                    requirement.packages.clone()
+                },
+            }
+        })
+        .collect()
 }
 
 impl PackageApi {
@@ -424,6 +496,76 @@ impl PackageApi {
         }
     }
 
+    /// Installs whatever each declared image app is missing on the host.
+    ///
+    /// Candidates are tried in the order the image lists them, so the same
+    /// image can cover several distributions. One app failing never aborts the
+    /// rest: the caller gets a per-app outcome and decides what to show.
+    pub fn ensure_apps(
+        &self,
+        requirements: &[OsAppRequirement],
+        auth: &AuthContext,
+    ) -> Result<Vec<AppProvisionOutcome>, CoreError> {
+        let installed: Vec<String> = self
+            .list_installed(None, ExecutionTarget::Host)?
+            .into_iter()
+            .map(|package| package.name)
+            .collect();
+        let mut outcomes = Vec::new();
+        for step in plan_app_provisions(requirements, &installed) {
+            if let Some(package) = step.installed_package {
+                outcomes.push(AppProvisionOutcome {
+                    app_id: step.app_id,
+                    package,
+                    status: AppProvisionStatus::AlreadyInstalled,
+                    message: "already installed".to_string(),
+                });
+                continue;
+            }
+            let mut message = String::new();
+            let mut hard_error = false;
+            let mut installed_package = None;
+            for candidate in step.candidates {
+                match self.install(&[candidate.as_str()], ExecutionTarget::Host, auth) {
+                    Ok(response) if response.success => {
+                        installed_package = Some(candidate);
+                        break;
+                    }
+                    Ok(response) => message = response.message,
+                    Err(CoreError::PermissionDenied(reason)) => {
+                        message = reason;
+                        hard_error = true;
+                        break;
+                    }
+                    Err(error) => {
+                        message = error.to_string();
+                        hard_error = true;
+                    }
+                }
+            }
+            let (package, status) = installed_package.map_or_else(
+                || {
+                    (
+                        String::new(),
+                        if hard_error {
+                            AppProvisionStatus::Failed
+                        } else {
+                            AppProvisionStatus::Unavailable
+                        },
+                    )
+                },
+                |package| (package, AppProvisionStatus::Installed),
+            );
+            outcomes.push(AppProvisionOutcome {
+                app_id: step.app_id,
+                package,
+                status,
+                message,
+            });
+        }
+        Ok(outcomes)
+    }
+
     /// Restores the most recently superseded version of a package whose
     /// files are still on disk. Returns a human-readable message.
     pub fn rollback(
@@ -568,4 +710,88 @@ fn visit(
     state[index] = Visit::Done;
     order.push(index);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_image::default_bundle;
+
+    fn requirement(app_id: &str, packages: &[&str]) -> OsAppRequirement {
+        OsAppRequirement {
+            app_id: app_id.into(),
+            native_screen_id: None,
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn installed_candidate_satisfies_without_an_install() {
+        let steps = plan_app_provisions(
+            &[requirement("notes", &["gnome-text-editor", "gedit"])],
+            &["gedit".into()],
+        );
+        assert_eq!(steps[0].installed_package.as_deref(), Some("gedit"));
+        assert!(steps[0].candidates.is_empty());
+    }
+
+    #[test]
+    fn missing_app_keeps_the_declared_order() {
+        let steps = plan_app_provisions(
+            &[requirement(
+                "safari",
+                &["firefox-esr", "chromium", "firefox"],
+            )],
+            &[],
+        );
+        assert_eq!(steps[0].candidates, ["firefox-esr", "chromium", "firefox"]);
+    }
+
+    #[test]
+    fn package_names_match_case_insensitively() {
+        let steps = plan_app_provisions(&[requirement("notes", &["Gedit"])], &["gedit".into()]);
+        assert_eq!(steps[0].installed_package.as_deref(), Some("Gedit"));
+    }
+
+    #[test]
+    fn one_installed_package_does_not_satisfy_another_app() {
+        let steps = plan_app_provisions(
+            &[
+                requirement("notes", &["gedit"]),
+                requirement("calculator", &["gnome-calculator"]),
+            ],
+            &["gedit".into()],
+        );
+        assert_eq!(steps[0].installed_package.as_deref(), Some("gedit"));
+        assert_eq!(steps[1].installed_package, None);
+        assert_eq!(steps[1].candidates, ["gnome-calculator"]);
+    }
+
+    #[test]
+    fn the_default_image_declares_requirements_for_every_host_backed_app() {
+        let image = default_bundle();
+        let validated = image.validate();
+        assert!(
+            validated.is_ok(),
+            "default image must validate: {validated:?}"
+        );
+        let declared: Vec<_> = image
+            .app_requirements
+            .iter()
+            .map(|requirement| requirement.app_id.as_str())
+            .collect();
+        for app in ["safari", "notes", "calculator", "activity"] {
+            assert!(
+                declared.contains(&app),
+                "image does not declare a host app for {app}"
+            );
+        }
+        for requirement in &image.app_requirements {
+            assert!(
+                !requirement.packages.is_empty(),
+                "{} has no package candidates",
+                requirement.app_id
+            );
+        }
+    }
 }

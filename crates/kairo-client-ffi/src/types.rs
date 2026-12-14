@@ -364,6 +364,26 @@ pub struct FfiPackageAppResult {
     pub status: FfiPackageAppStatus,
 }
 
+/// One declared OS app and what the host did about it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAppProvisionResult {
+    pub app_id: String,
+    pub package_name: String,
+    /// `already_installed`, `installed`, `unavailable` or `failed`.
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEnsureAppsResponse {
+    pub success: bool,
+    pub message: String,
+    pub results: Vec<FfiAppProvisionResult>,
+    pub manager_name: String,
+    /// How many apps this call installed, for a one-line UI summary.
+    pub installed: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInstallPackagesResponse {
     pub success: bool,

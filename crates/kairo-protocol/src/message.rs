@@ -83,6 +83,8 @@ pub enum Opcode {
     GpuStreamStats = 83,
     // One-off window still for switcher cards; see engineering/SURFACE_PREVIEWS.md.
     SurfaceSnapshot = 84,
+    // Reconcile the active OS image's declared host apps; see APP_PROVISIONING.md.
+    EnsureApps = 85,
     TunnelRegister = 90,
     TunnelFrame = 91,
     TunnelHeartbeat = 92,
@@ -153,6 +155,7 @@ impl Opcode {
             82 => Some(Self::GpuStopStream),
             83 => Some(Self::GpuStreamStats),
             84 => Some(Self::SurfaceSnapshot),
+            85 => Some(Self::EnsureApps),
             90 => Some(Self::TunnelRegister),
             91 => Some(Self::TunnelFrame),
             92 => Some(Self::TunnelHeartbeat),
@@ -338,6 +341,7 @@ mod tests {
             (Opcode::SurfaceList, 78),
             (Opcode::SurfaceRequestKeyframe, 79),
             (Opcode::SurfaceSnapshot, 84),
+            (Opcode::EnsureApps, 85),
         ] {
             assert_eq!(opcode.as_u16(), value);
             assert_eq!(Opcode::from_u16(value), Some(opcode));

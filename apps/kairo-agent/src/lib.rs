@@ -18,6 +18,7 @@ pub mod media;
 pub mod metrics;
 pub mod notification;
 pub mod process;
+mod provisioning;
 pub mod pty;
 pub mod server;
 pub mod session;

@@ -5,7 +5,7 @@ Inventory of every subsystem with honest statuses. Evidence rules:
 - `TESTED` = automated tests exist and have verified passing output.
 - `PRODUCTION_READY` = `TESTED` + real-platform verification + security blockers closed.
 - `FROZEN` = preserved on disk without deletion; excluded from active roadmap.
-- **Last updated:** 2026-12-14 (`main` @ `04df8fe` + surface snapshot RPC).
+- **Last updated:** 2026-12-14 (`main` @ automatic host-app setup, see `APP_PROVISIONING.md`).
 
 | Subsystem | Status | Source | Verification Evidence | Notes |
 |---|---|---|---|---|
@@ -22,4 +22,5 @@ Inventory of every subsystem with honest statuses. Evidence rules:
 | **CI — Rust backend** | CONFIGURED (Phase 0) | `.github/workflows/rust-ci.yml` | Pending push to GitHub Actions | Runs `fmt`, `clippy -D warnings`, `check`, `test` with `protoc` + headless X11 test deps. |
 | **Web client & TS runtime (`kairo-web`, `kairo-runtime`)** | FROZEN | `apps/kairo-web`, `packages/kairo-runtime` | `pnpm typecheck` **PASS** (2026-12-10); 0 tests | Contains simulated boot/local fallbacks and opcode drift; preserved without deletion, no new features. |
 | **Desktop shell (`kairo-desktop`)** | FROZEN | `apps/kairo-desktop` | Excluded from root `Cargo.toml` | Preserved standalone via `[workspace]` in `src-tauri/Cargo.toml`; unblocks root `cargo check --workspace`. |
-| **Android client (`kairo-android`, `kairo-client-ffi`)** | IMPLEMENTED (UNTESTED ON DEVICE) | `apps/kairo-android`, `crates/kairo-client-ffi` | `./gradlew :app:assembleDebug` green; Rust FFI e2e tests pass; **no instrumented Android test yet** | Kotlin + Compose shell, UniFFI bindings + 3-ABI `libkairo_client_ffi.so`; host activities for Files/Terminal/System, real X11 window switcher, snapshot previews. Not verified on the Redmi 9 Power. |
+| **Android client (`kairo-android`, `kairo-client-ffi`)** | IMPLEMENTED (UNTESTED ON DEVICE) | `apps/kairo-android`, `crates/kairo-client-ffi` | `./gradlew :app:assembleDebug` green; Rust FFI e2e tests pass; **no instrumented Android test yet** | Kotlin + Compose shell, UniFFI bindings + 3-ABI `libkairo_client_ffi.so`; host activities for Files/Terminal/System, real X11 window switcher, snapshot previews, automatic host-app setup per image. Not verified on the Redmi 9 Power. **Gap:** `app_adapter.rs` builds a phone-sized launch plan (browser mobile flags, toolkit scale, Broadway) but `AppManager::launch_app` still spawns the raw exec, so Safari/Chrome open with desktop flags. |
+| **OS image & automatic app setup (`kairo-core::os_image`)** | TESTED (PLAN ONLY) | `crates/kairo-core/src/os_image`, `crates/kairo-core/src/package.rs`, `apps/kairo-agent/src/provisioning.rs` | `cargo test -p kairo-core --lib package::tests`; opcode 85 round-trip | Validated image JSON; adapter rules map host programs to iOS apps; `app_requirements` declares candidate packages and `EnsureApps` installs the missing ones on the host. **Real installs are untested in CI** (no network/elevation); the plan, declaration and wire format are tested. `OsImageChanged` is handled by the client but the agent never emits it (`engineering/APP_PROVISIONING.md`). |

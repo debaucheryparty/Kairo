@@ -33,6 +33,7 @@ import uniffi.kairo_client_ffi.FfiClientEvent
 import uniffi.kairo_client_ffi.FfiConnectionConfig
 import uniffi.kairo_client_ffi.FfiCoreStatus
 import uniffi.kairo_client_ffi.FfiFileEntry
+import uniffi.kairo_client_ffi.FfiEnsureAppsResponse
 import uniffi.kairo_client_ffi.FfiFsScope
 import uniffi.kairo_client_ffi.FfiSurfaceSnapshot
 import uniffi.kairo_client_ffi.FfiHandshakeInfo
@@ -71,6 +72,19 @@ sealed interface ConnectionState {
     data class Error(val message: String) : ConnectionState
 }
 
+/**
+ * Progress of installing the host apps an OS image declares.
+ *
+ * [message] is the host's own wording, kept verbatim so a failed install can
+ * say why rather than showing a generic error.
+ */
+data class AppProvisioningState(
+    val running: Boolean = false,
+    val installed: Int = 0,
+    val message: String = "",
+    val failed: Boolean = false,
+)
+
 class KairoRepository(private val profileStore: KeystoreProfileStore) {
     private val clientRef = lazy { KairoClient() }
     private val client: KairoClient by clientRef
@@ -97,6 +111,18 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
 
     private val _apps = MutableStateFlow<List<FfiLinuxApp>>(emptyList())
     val apps: StateFlow<List<FfiLinuxApp>> = _apps.asStateFlow()
+
+    /**
+     * Host-side app setup for the active OS image.
+     *
+     * A new image names the host programs behind Safari, Notes, Calculator and
+     * Activity. The host installs anything missing, so the user never has to
+     * apt-install an app by hand for a new image.
+     */
+    private val _appProvisioning = MutableStateFlow(AppProvisioningState())
+    val appProvisioning: StateFlow<AppProvisioningState> = _appProvisioning.asStateFlow()
+    @Volatile
+    private var provisionedRevision: String? = null
 
     private val _osImageState = MutableStateFlow(OsImageState())
     val osImageState: StateFlow<OsImageState> = _osImageState.asStateFlow()
@@ -322,6 +348,17 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
             catalog.await()
             image.await()
         }
+        // One reconcile per image revision. It is deliberately detached from the
+        // caller: the home screen must paint while apt works on the host.
+        val revision = _osImageState.value.revision
+        if (revision.isNotBlank() && provisionedRevision != revision) {
+            provisionedRevision = revision
+            scope.launch {
+                // A dropped session is not a provisioning result: let the next
+                // refresh try again instead of marking this revision done.
+                if (ensureImageApps() == null) provisionedRevision = null
+            }
+        }
     }
 
     private fun clientVersionCode(): ULong {
@@ -418,6 +455,42 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         maxDimension: UInt = 480u,
     ): FfiSurfaceSnapshot? = withContext(Dispatchers.IO) {
         runCatching { client.snapshotSurface(surfaceId, maxDimension) }.getOrNull()
+    }
+
+    /**
+     * Installs the host apps the active image declares but the host lacks.
+     *
+     * Runs once per image revision in the background. A package install is
+     * minutes, not milliseconds, so this must never sit in front of first paint.
+     */
+    suspend fun ensureImageApps(appIds: List<String> = emptyList()): FfiEnsureAppsResponse? =
+        withContext(Dispatchers.IO) {
+            if (_connectionState.value !is ConnectionState.Connected) return@withContext null
+            _appProvisioning.value = AppProvisioningState(running = true)
+            val result = runCatching { client.ensureApps(appIds) }.getOrNull()
+            _appProvisioning.value = when {
+                result == null -> AppProvisioningState(
+                    running = false,
+                    failed = true,
+                    message = "The host did not answer the app setup request.",
+                )
+                // Nothing to say when the image was already complete: a
+                // permanent "4 ready" banner on every launch is noise.
+                result.success && result.installed == 0u -> AppProvisioningState()
+                else -> AppProvisioningState(
+                    running = false,
+                    installed = result.installed.toInt(),
+                    message = result.message,
+                    failed = !result.success,
+                )
+            }
+            if (result != null && result.installed > 0u) refreshApps()
+            result
+        }
+
+    /** Hides the setup banner without cancelling anything the host is doing. */
+    fun dismissAppProvisioning() {
+        _appProvisioning.value = AppProvisioningState()
     }
 
     suspend fun requestKeyframe(surfaceId: String) = withContext(Dispatchers.IO) {
@@ -647,6 +720,8 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         _mediaPlayers.value = emptyList()
         _ptys.value = emptyList()
         _pinnedAppIds.value = emptySet()
+        provisionedRevision = null
+        _appProvisioning.value = AppProvisioningState()
         snapshotCache.clear()
         synchronized(surfaceFrameLock) {
             pendingSurfaceFrames.clear()

@@ -29,7 +29,10 @@ pub use env::EnvironmentApi;
 pub use error::CoreError;
 pub use fs::{EntryKind, FileMetadata, FilesystemApi, FsScope, ScopedFileEntry};
 pub use os_image::OsImageStore;
-pub use package::{ArtifactKind, PackageApi, PackageDesktopEntry, PackageManifest};
+pub use package::{
+    AppProvisionOutcome, AppProvisionStatus, ArtifactKind, PackageApi, PackageDesktopEntry,
+    PackageManifest,
+};
 pub use process::ProcessApi;
 pub use runtime::{
     ManagedServiceSpec, RestartPolicy, ServiceState, ServiceStatus, ServiceSupervisor,
