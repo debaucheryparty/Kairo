@@ -35,10 +35,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Close
@@ -59,7 +58,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -69,8 +67,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.kairo.mobile.ui.theme.Wire
-import dev.kairo.mobile.ui.theme.framedShape
 
 private const val DEFAULT_START_URL = "https://duckduckgo.com"
 private const val MOBILE_USER_AGENT =
@@ -90,7 +86,7 @@ fun KairoBrowserScreen(
     val startUrl = remember(initialUrl) { normalizeUrl(initialUrl) ?: DEFAULT_START_URL }
 
     var urlInput by remember(startUrl) { mutableStateOf(startUrl) }
-    var pageTitle by remember { mutableStateOf("Safari") }
+    var pageTitle by remember { mutableStateOf("Browser") }
     var progress by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
     var canGoBack by remember { mutableStateOf(false) }
@@ -211,13 +207,13 @@ fun KairoBrowserScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ChevronLeft, contentDescription = "Home", tint = colors.primary)
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = colors.primary)
                     }
                     Surface(
                         modifier = Modifier.weight(1f).height(44.dp),
                         shape = CircleShape,
                         color = colors.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, Wire),
+                        border = BorderStroke(1.dp, colors.outlineVariant),
                     ) {
                         Row(
                             modifier = Modifier
@@ -307,12 +303,11 @@ fun KairoBrowserScreen(
                 )
                 Box {
                     IconButton(onClick = { menuExpanded = true }) {
-                        Icon(Icons.Rounded.MoreHoriz, contentDescription = "Browser options")
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "Browser options")
                     }
                     DropdownMenu(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
-                        shape = framedShape(112.dp),
                     ) {
                         DropdownMenuItem(
                             text = { Text(if (desktopMode) "Use Mobile UI" else "Request Desktop Site") },
