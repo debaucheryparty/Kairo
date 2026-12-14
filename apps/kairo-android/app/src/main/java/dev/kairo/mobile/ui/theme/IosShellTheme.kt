@@ -296,6 +296,17 @@ internal fun CoreSystemIcon(appId: String, modifier: Modifier = Modifier) {
                 drawCircle(Color(0xFF505050), radius = r, center = Offset(w * 0.34f, h * 0.66f))
                 drawCircle(Color(0xFFFF9F0A), radius = r, center = Offset(w * 0.66f, h * 0.66f))
             }
+            "t3code", "t3-code" -> {
+                drawRect(Brush.verticalGradient(listOf(Color(0xFF1A222C), Color(0xFF0E141B))))
+                val s = w * 0.085f
+                // Stylized "T3" geometric mark in crisp white + Kairo teal.
+                drawLine(Color.White, Offset(w * 0.22f, h * 0.32f), Offset(w * 0.50f, h * 0.32f), strokeWidth = s, cap = StrokeCap.Round)
+                drawLine(Color.White, Offset(w * 0.36f, h * 0.32f), Offset(w * 0.36f, h * 0.70f), strokeWidth = s, cap = StrokeCap.Round)
+                drawLine(Color(0xFF6FD9C9), Offset(w * 0.56f, h * 0.32f), Offset(w * 0.76f, h * 0.32f), strokeWidth = s, cap = StrokeCap.Round)
+                drawLine(Color(0xFF6FD9C9), Offset(w * 0.76f, h * 0.32f), Offset(w * 0.60f, h * 0.50f), strokeWidth = s, cap = StrokeCap.Round)
+                drawLine(Color(0xFF6FD9C9), Offset(w * 0.60f, h * 0.50f), Offset(w * 0.76f, h * 0.66f), strokeWidth = s, cap = StrokeCap.Round)
+                drawLine(Color(0xFF6FD9C9), Offset(w * 0.56f, h * 0.70f), Offset(w * 0.76f, h * 0.70f), strokeWidth = s, cap = StrokeCap.Round)
+            }
             else -> {
                 drawRect(Brush.verticalGradient(listOf(Color(0xFF2873BB), Color(0xFF1A3A64))))
                 drawCircle(Color.White.copy(alpha = 0.24f), radius = w * 0.26f, center = Offset(cx, cy))

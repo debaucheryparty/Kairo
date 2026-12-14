@@ -1,8 +1,11 @@
 package dev.kairo.mobile.ui.browser
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -110,6 +113,19 @@ fun KairoBrowserScreen(
 
     DisposableEffect(webView) {
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme in setOf("http", "https")) return false
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+                return true
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 loading = true
                 if (!url.isNullOrBlank()) urlInput = url
@@ -123,6 +139,15 @@ fun KairoBrowserScreen(
                 view?.title?.takeIf { it.isNotBlank() }?.let { pageTitle = it }
                 canGoBack = view?.canGoBack() == true
                 canGoForward = view?.canGoForward() == true
+            }
+        }
+        webView.setDownloadListener { url, _, _, _, _ ->
+            if (!url.isNullOrBlank()) {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }
             }
         }
         webView.webChromeClient = object : WebChromeClient() {

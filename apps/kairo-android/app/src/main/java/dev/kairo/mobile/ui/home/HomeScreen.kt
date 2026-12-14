@@ -167,9 +167,13 @@ private data class LocalAndroidApp(
     val icon: ImageBitmap?,
 )
 
+private const val T3_CODE_ANDROID_PACKAGE = "com.t3tools.t3code"
+private const val T3_CODE_DOWNLOAD_URL = "https://github.com/pingdotgg/t3code/releases"
+
 private val CORE_ICON_IDS = setOf(
     "safari", "browser", "files", "terminal", "activity",
     "appstore", "settings", "hosts", "notes", "calculator",
+    "t3code", "t3-code",
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -214,9 +218,17 @@ fun HomeScreen(
         val eligible = apps.filter { app ->
             app.appId in pinned ||
                 app.visibility == FfiAppVisibility.HOME ||
-                app.origin == FfiAppOrigin.CORE
+                app.origin == FfiAppOrigin.CORE ||
+                app.adapterProfile == "t3code"
         }
-        val base = if (eligible.isNotEmpty()) eligible else defaultOfflineCoreApps()
+        val base = if (eligible.isNotEmpty()) eligible.toMutableList() else defaultOfflineCoreApps().toMutableList()
+        if (base.none {
+                it.appId.removeSuffix(".desktop").lowercase(Locale.US) in setOf("t3code", "t3-code") ||
+                    it.adapterProfile == "t3code"
+            }
+        ) {
+            base += defaultT3CodeApp()
+        }
         base.sortedWith(
             compareByDescending<FfiLinuxApp> { it.appId in pinned }
                 .thenBy { if (it.origin == FfiAppOrigin.CORE) 0 else 1 }
@@ -298,6 +310,21 @@ fun HomeScreen(
         val screen = app.nativeScreenId.trim().lowercase(Locale.US)
         if (!forceStream) {
             when {
+                id == "t3code" || id == "t3-code" || app.adapterProfile == "t3code" -> {
+                    val installedIntent = context.packageManager.getLaunchIntentForPackage(T3_CODE_ANDROID_PACKAGE)
+                    if (installedIntent != null) {
+                        installedIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(installedIntent) }
+                            .onFailure { onOpenBrowser(T3_CODE_DOWNLOAD_URL) }
+                        return
+                    }
+                    if (connected != null && app.exec.isNotBlank()) {
+                        launchStreamedApp(app)
+                    } else {
+                        onOpenBrowser(T3_CODE_DOWNLOAD_URL)
+                    }
+                    return
+                }
                 id == "hosts" || screen == "hosts" -> {
                     onOpenOnboarding()
                     return
@@ -600,8 +627,28 @@ private fun defaultOfflineCoreApps(): List<FfiLinuxApp> {
         core("appstore", "App Store", FfiAppLaunchMode.NATIVE_UI),
         core("settings", "Settings", FfiAppLaunchMode.NATIVE_UI),
         core("hosts", "Hosts", FfiAppLaunchMode.NATIVE_UI),
+        defaultT3CodeApp(),
     )
 }
+
+private fun defaultT3CodeApp() = FfiLinuxApp(
+    appId = "t3code",
+    name = "T3 Code",
+    genericName = "Agent Control Plane",
+    comment = "Open or download T3 Code",
+    icon = "t3code",
+    exec = "",
+    categories = listOf("Development"),
+    isTerminal = false,
+    iconPng = ByteArray(0),
+    platform = "kairo",
+    appKind = "gui",
+    origin = FfiAppOrigin.CORE,
+    visibility = FfiAppVisibility.HOME,
+    launchMode = FfiAppLaunchMode.MOBILE_SURFACE_STREAM,
+    nativeScreenId = "",
+    adapterProfile = "t3code",
+)
 
 private fun queryLocalAndroidApps(pm: PackageManager, selfPackage: String): List<LocalAndroidApp> {
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)

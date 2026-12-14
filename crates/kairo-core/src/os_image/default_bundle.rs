@@ -188,6 +188,12 @@ pub fn default_bundle() -> OsImageBundle {
                 Some(Activity),
             ),
             rule(
+                "t3code",
+                &["t3code", "t3-code", "com.t3tools.t3code"],
+                &["t3code", "t3-code", "t3"],
+                None,
+            ),
+            rule(
                 "vscode",
                 &[
                     "code",
