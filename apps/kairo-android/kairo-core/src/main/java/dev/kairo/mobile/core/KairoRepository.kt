@@ -214,7 +214,12 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         }
     }
 
-    suspend fun connect(profile: HostProfile): FfiHandshakeInfo {
+    private val connectionGate = ConnectionGate()
+
+    suspend fun connect(profile: HostProfile): FfiHandshakeInfo =
+        connectionGate.run { connectOnce(profile) }
+
+    private suspend fun connectOnce(profile: HostProfile): FfiHandshakeInfo {
         resetSessionState()
         intentionalDisconnect = false
         _pinnedAppIds.value = profile.pinnedApps.toSet()
@@ -222,7 +227,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
         return try {
             _osImageState.value = withContext(Dispatchers.IO) { imageStore(profile).load() }
             val handshake = withContext(Dispatchers.IO) {
-                client.setEventListener(eventListener)
+                initializeNativeConnection { client.setEventListener(eventListener) }
                 client.connect(
                     FfiConnectionConfig(
                         endpoints = listOf(profile.endpoint.trim()),
@@ -241,7 +246,7 @@ class KairoRepository(private val profileStore: KeystoreProfileStore) {
                 current.map { if (it.id == connectedProfile.id) connectedProfile else it }
             }
             _connectionState.value = ConnectionState.Connected(connectedProfile, handshake)
-            imageChanges.trySend(Unit)
+            // KairoOsSession refreshes the complete dashboard on Connected.
             persistLastConnected(connectedProfile)
             handshake
         } catch (e: CancellationException) {

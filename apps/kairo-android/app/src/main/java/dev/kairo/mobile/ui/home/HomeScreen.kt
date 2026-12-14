@@ -212,7 +212,7 @@ fun HomeScreen(
                     FfiAppLaunchMode.NATIVE_FILES,
                     FfiAppLaunchMode.NATIVE_BROWSER,
                 )
-        }.map { app ->
+        }.distinctBy { it.appId }.map { app ->
             // Older agents send image labels even when the actual browser is unknown.
             when {
                 app.appId == "safari" && app.name == "Safari" -> app.copy(name = "Browser")
@@ -240,10 +240,6 @@ fun HomeScreen(
         else localAndroidApps.filter {
             it.label.contains(needle, ignoreCase = true) || it.packageName.contains(needle, ignoreCase = true)
         }
-    }
-
-    LaunchedEffect(connected) {
-        if (connected != null) repo.refreshHomeData()
     }
 
     fun phoneViewport(): FfiMobileViewport {
