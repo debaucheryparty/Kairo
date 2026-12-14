@@ -86,11 +86,16 @@ jobs:
         run: |
           cargo ndk --platform 29 -t arm64-v8a build --manifest-path crates/kairo-client-ffi/Cargo.toml --release
 
-      - name: Generate Kotlin UniFFI bindings from compiled .so
+      - name: Generate Kotlin UniFFI bindings from the host library
         run: |
           mkdir -p /tmp/kairo-uniffi-kt
+          # UniFFI reads its interface metadata from the library's symbols. The
+          # Android release .so is stripped for size (workspace [profile.release]),
+          # so bindgen silently emits nothing from it. The host debug build has
+          # the same interface and keeps its symbols.
+          cargo build -p kairo-client-ffi --features bindgen-cli
           cargo run -p kairo-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
-            generate --library target/aarch64-linux-android/release/libkairo_client_ffi.so \
+            generate --library target/debug/libkairo_client_ffi.so \
             --language kotlin --out-dir /tmp/kairo-uniffi-kt
           find /tmp/kairo-uniffi-kt -name '*.kt' -print
           test -n "$(find /tmp/kairo-uniffi-kt -name '*.kt')"

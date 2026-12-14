@@ -684,8 +684,8 @@ async fn test_x11_snapshot_surface_returns_downscaled_window() {
     assert!(
         still
             .rgba
-            .chunks_exact(4)
-            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+            .chunks(4)
+            .any(|px| px.len() == 4 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
         "snapshot is entirely black"
     );
 

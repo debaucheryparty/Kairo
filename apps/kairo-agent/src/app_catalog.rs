@@ -427,10 +427,9 @@ mod tests {
             "gui",
         )])
         .list(AppListScope::Catalog);
-        let chrome = apps
-            .iter()
-            .find(|app| app.app_id == "google-chrome")
-            .expect("chrome should be visible");
+        let Some(chrome) = apps.iter().find(|app| app.app_id == "google-chrome") else {
+            panic!("chrome should be visible");
+        };
         assert_eq!(chrome.launch_mode(), AppLaunchMode::NativeBrowser);
         assert_ne!(chrome.launch_mode(), AppLaunchMode::MobileSurfaceStream);
         assert_eq!(chrome.native_screen_id, OsNativeScreen::Safari.as_str());
@@ -444,10 +443,9 @@ mod tests {
             "terminal",
         )])
         .list(AppListScope::Catalog);
-        let terminal = apps
-            .iter()
-            .find(|app| app.app_id == "org.gnome.Terminal")
-            .expect("terminal should be visible");
+        let Some(terminal) = apps.iter().find(|app| app.app_id == "org.gnome.Terminal") else {
+            panic!("terminal should be visible");
+        };
         assert_eq!(terminal.launch_mode(), AppLaunchMode::NativeTerminal);
     }
 
@@ -493,10 +491,12 @@ mod tests {
             "library app leaked into home scope"
         );
         let library = catalog(vec![app]).list(AppListScope::Library);
-        let entry = library
+        let Some(entry) = library
             .iter()
             .find(|listed| listed.app_id == "gnome-disk-utility")
-            .expect("library app should appear in library scope");
+        else {
+            panic!("library app should appear in library scope");
+        };
         assert_eq!(entry.visibility(), AppVisibility::Library);
     }
 
@@ -536,9 +536,9 @@ mod tests {
     #[test]
     fn unreviewed_gui_without_profile_is_hidden() {
         let catalog = catalog(vec![discovered("helper-gui", "/usr/bin/helper-gui", "gui")]);
-        let app = catalog
-            .get("helper-gui")
-            .expect("discovered app should be retained in the catalog");
+        let Some(app) = catalog.get("helper-gui") else {
+            panic!("discovered app should be retained in the catalog");
+        };
         assert_eq!(app.visibility(), AppVisibility::Hidden);
         assert!(
             !catalog

@@ -7,7 +7,7 @@
 use kairo_protocol::v1::{AppLaunchMode, AppOrigin, AppVisibility};
 
 use super::resolve::{ResolvedApp, resolve_host_app};
-use super::schema::{OsAppAdapterRule, OsAppLaunchMode, OsImageBundle, OsNativeScreen};
+use super::schema::{OsAppAdapterRule, OsAppLaunchMode, OsNativeScreen};
 use crate::os_image::default_bundle;
 
 fn mode(resolved: &ResolvedApp) -> AppLaunchMode {
