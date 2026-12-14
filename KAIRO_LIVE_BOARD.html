@@ -45,7 +45,7 @@
 
   <div>
     <h1><span class="dot live"></span>Kairo live board</h1>
-    <div class="sub">Real repo state · branch <code>main</code> · snapshot 2026-12-13 21:22 UTC · tree clean, everything below measured on this commit</div>
+    <div class="sub">Real repo state · branch <code>main</code> · snapshot 2026-12-14 01:05 UTC · tree clean, everything below measured on this commit</div>
   </div>
 
   <div class="grid">
@@ -53,7 +53,7 @@
     <div class="card"><div class="k">Formatting</div><div class="v" style="color:var(--success,#15803d)">Clean</div><div class="n"><code>cargo fmt --all --check</code></div></div>
     <div class="card"><div class="k">APK</div><div class="v">103 MB</div><div class="n">debug build via <code>./gradlew</code> 8.11.1</div></div>
     <div class="card"><div class="k">Council gate</div><div class="v">1 <span class="muted" style="font-size:13px">overridden</span></div><div class="n">10 pre-existing findings recorded as notes</div></div>
-    <div class="card"><div class="k">Uncommitted</div><div class="v">0</div><div class="n">11 commits pushed this session</div></div>
+    <div class="card"><div class="k">Uncommitted</div><div class="v">0</div><div class="n">13 commits pushed this session</div></div>
   </div>
 
   <div>
@@ -118,6 +118,14 @@
     <div class="track">
       <span class="pill done">Done</span>
       <div class="body">
+        <div class="t">Switcher cards get a real picture</div>
+        <div class="d">Only the focused surface ever streamed, so every other card said <code>NO FRAME</code>. There is now an on-demand still: <code>SurfaceSnapshot = 84</code>, one <code>XGetImage</code> on the X11 thread, box-filtered on the host to a 480px longest edge, owner-authorized and capped at 1024px, with a 5 s timeout so a stuck capture fails one card instead of hanging the switcher. Recents labels it <code>SNAPSHOT</code> so a still is never passed off as live video. Wayland answers <code>CapabilityUnavailable</code> rather than inventing an image.</div>
+        <div class="bar"><i style="width:100%"></i></div>
+      </div>
+    </div>
+    <div class="track">
+      <span class="pill done">Done</span>
+      <div class="body">
         <div class="t">An iOS type ramp, not Material's fifteen steps</div>
         <div class="d"><code>KairoTypography</code> was Material's default scale: 57sp display, 45sp, 36sp, 32sp, 28sp, 24sp, 22sp, 16sp, 14sp, 12sp, 11sp. It is now seven sizes (34/28/22/17/15/13/11) and every Material role is an alias onto one of them, so nothing can invent an eighth. Call sites whose intent was a small label (springboard icon labels, list section headers, file breadcrumbs) moved to the size they actually meant.</div>
         <div class="bar"><i style="width:100%"></i></div>
@@ -165,7 +173,7 @@
         <tr><td>"100% iOS look and feel"</td><td><span class="pill open">Refused</span> Gesture, icon and panel work is real, but the OS surface is not yet at iOS. Honest readiness: connect/provision + remote X11 streaming ≈60%; a full Linux OS with an iOS surface ≈15%.</td></tr>
         <tr><td>"Fully working on the phone"</td><td><span class="pill open">Unverified</span> No instrumented test (D10) and no run on the Redmi 9 Power has been recorded from here. The APK builds; that is all this board can prove.</td></tr>
         <tr><td>"Three 16–18dp controls violate the 44dp target"</td><td><span class="pill decided">Retracted</span> The 16–18dp sizes are on the <code>Icon</code> glyph, not the <code>IconButton</code>: Material 3 reserves a 48dp box through <code>minimumInteractiveComponentSize()</code>. Verified at all three sites; the design note is corrected instead of repeating the claim.</td></tr>
-        <tr><td>"H.264 preview in Recents"</td><td><span class="pill open">Partial</span> The agent emits Annex-B, which <code>BitmapFactory</code> cannot decode, so the label says <code>NO FRAME</code> rather than pretending. Needs MediaCodec.</td></tr>
+        <tr><td>"Live video preview in Recents"</td><td><span class="pill open">Not claimed</span> Cards now show a host <em>still</em> through <code>SurfaceSnapshot</code>. The H.264 stream itself is still Annex-B that <code>BitmapFactory</code> cannot decode, so motion preview needs MediaCodec; the label never says "live".</td></tr>
       </tbody>
     </table>
   </div>
@@ -173,6 +181,7 @@
   <div>
     <div class="section-h">Recent activity</div>
     <ul class="log">
+      <li><span class="muted">01:05</span> — surface snapshot RPC end to end: proto + opcode 84, X11 capture with box-filter downscale, owner authorization, UniFFI method, switcher/recents wiring; Xvfb test asserts pixels, cap and unknown-surface error</li>
       <li><span class="muted">21:22</span> — seven-step iOS type ramp; icon labels and section headers re-sized; hit-target objection retracted after reading the Material 3 source</li>
       <li><span class="muted">21:18</span> — <code>assembleDebug</code> green through the pinned wrapper, APK 103 MB, daemons reaped (5.4 GiB free)</li>
       <li><span class="muted">21:10</span> — full workspace: 337 passed, 0 failed, 2 ignored; fmt clean</li>

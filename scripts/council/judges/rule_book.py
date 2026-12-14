@@ -72,6 +72,7 @@ def judge(files: list[SourceFile]) -> Verdict:
                 f"{len(real)} lint suppression(s) in production Rust; fix the code, not the lint (§5.5)",
                 evidence=", ".join(str(n) for n in real[:6]) + (" ..." if len(real) > 6 else ""),
                 location=f.rel,
+                lines=tuple(real),
             )
         )
 
@@ -84,6 +85,7 @@ def judge(files: list[SourceFile]) -> Verdict:
                 f"{len(lines)} placeholder marker(s) left in shipped code (§5.5)",
                 evidence=", ".join(str(n) for n in lines[:6]),
                 location=f.rel,
+                lines=tuple(lines),
             )
         )
 
@@ -96,6 +98,7 @@ def judge(files: list[SourceFile]) -> Verdict:
                 f"{len(lines)} comment banner(s); dividers are banned (§1)",
                 evidence=", ".join(str(n) for n in lines[:6]),
                 location=f.rel,
+                lines=tuple(lines),
             )
         )
 
@@ -108,6 +111,7 @@ def judge(files: list[SourceFile]) -> Verdict:
                 f"{len(lines)} line(s) may write a credential into source or logs (§5.6)",
                 evidence=", ".join(str(n) for n in lines[:6]),
                 location=f.rel,
+                lines=tuple(lines),
             )
         )
 

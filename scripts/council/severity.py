@@ -29,6 +29,10 @@ class Finding:
     summary: str
     evidence: str = ""
     location: str = ""
+    # Offending line numbers when the finding aggregates a whole file. Without
+    # this, `--diff` cannot tell a pre-existing banner from one this branch
+    # added, so every touched legacy file blocked again.
+    lines: tuple[int, ...] = ()
 
     @property
     def blocks(self) -> bool:

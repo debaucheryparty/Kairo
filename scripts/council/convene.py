@@ -85,7 +85,19 @@ def apply_scope(findings: list[Finding], ranges: dict[str, set[int]]) -> list[Fi
     scoped = []
     for finding in findings:
         path, _, line = finding.location.rpartition(":")
-        if path and line.isdigit() and int(line) not in ranges.get(path, set()):
+        if not path:
+            path, line = finding.location, ""
+        touched = ranges.get(path, set())
+        if line.isdigit():
+            legacy = int(line) not in touched
+        elif finding.lines:
+            # Aggregate finding: legacy only when none of the lines it cites were
+            # added here. One new offending line keeps the whole finding blocking.
+            legacy = not (set(finding.lines) & touched)
+        else:
+            # No line information at all: cannot prove it is pre-existing.
+            legacy = False
+        if legacy:
             finding = dataclasses.replace(
                 finding,
                 tier=Tier.NOTE,

@@ -6,6 +6,7 @@ they fire on real defects and stay quiet on correct code.
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import tempfile
 import unittest
@@ -234,6 +235,19 @@ class DiffScopeTest(unittest.TestCase):
 
     def test_finding_without_a_line_is_never_grandfathered(self) -> None:
         scoped = convene.apply_scope([self.finding(None)], {"apps/kairo-agent/src/thing.rs": {12}})
+        self.assertTrue(scoped[0].blocks)
+
+    def test_aggregate_finding_of_old_lines_is_legacy(self) -> None:
+        # "14 comment banners" has no single line, but none of its lines were
+        # added here, so the file being touched must not resurrect it.
+        finding = dataclasses.replace(self.finding(None), lines=(3, 40, 91))
+        scoped = convene.apply_scope([finding], {"apps/kairo-agent/src/thing.rs": {12}})
+        self.assertFalse(scoped[0].blocks)
+        self.assertTrue(scoped[0].summary.startswith(convene.LEGACY_PREFIX))
+
+    def test_aggregate_finding_with_one_new_line_blocks(self) -> None:
+        finding = dataclasses.replace(self.finding(None), lines=(3, 12))
+        scoped = convene.apply_scope([finding], {"apps/kairo-agent/src/thing.rs": {12}})
         self.assertTrue(scoped[0].blocks)
 
     def test_file_outside_the_diff_is_treated_as_legacy(self) -> None:
