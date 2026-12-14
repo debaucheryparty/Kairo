@@ -2,7 +2,10 @@
 # Pre-push gate: the council must pass before a commit leaves this machine.
 # Bypass needs both COUNCIL_OVERRIDE=1 and an entry in Docs/council/overrides.md.
 set -e
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# `core.hooksPath=.githooks` means `$0` may be relative to the repo, so
+# `dirname $0/../..` overshoots by one level (it resolved to the parent of the
+# checkout). Ask git for the worktree root instead of reconstructing it.
+ROOT=$(git rev-parse --show-toplevel)
 
 if [ "${COUNCIL_OVERRIDE:-0}" = "1" ]; then
   echo "council: override requested; record it in Docs/council/overrides.md"
