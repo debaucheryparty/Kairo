@@ -212,6 +212,13 @@ fun HomeScreen(
                     FfiAppLaunchMode.NATIVE_FILES,
                     FfiAppLaunchMode.NATIVE_BROWSER,
                 )
+        }.map { app ->
+            // Older agents send image labels even when the actual browser is unknown.
+            when {
+                app.appId == "safari" && app.name == "Safari" -> app.copy(name = "Browser")
+                app.appId == "appstore" && app.name == "App Store" -> app.copy(name = "Packages")
+                else -> app
+            }
         }.sortedWith(
             compareByDescending<FfiLinuxApp> { it.appId in pinned }
                 .thenBy { it.name.lowercase(Locale.US) },

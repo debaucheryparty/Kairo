@@ -11,7 +11,7 @@ use crate::app_manager::{exec_words, primary_binary};
 const CORE_APPS: [(&str, &str, OsNativeScreen); 4] = [
     ("terminal", "Terminal", OsNativeScreen::Terminal),
     ("files", "Files", OsNativeScreen::Files),
-    ("safari", "Safari", OsNativeScreen::Safari),
+    ("safari", "Browser", OsNativeScreen::Safari),
     ("activity", "Activity", OsNativeScreen::Activity),
 ];
 
@@ -47,6 +47,9 @@ impl AppCatalog {
                         && existing.app_id == app.native_screen_id
                         && existing.exec.is_empty()
                 }) {
+                    if core.app_id == "safari" && !app.name.trim().is_empty() {
+                        core.name.clone_from(&app.name);
+                    }
                     core.exec.clone_from(&app.exec);
                     core.platform.clone_from(&app.platform);
                     if core.icon_png.is_empty() && !app.icon_png.is_empty() {
@@ -455,6 +458,7 @@ mod tests {
             let Some(safari) = home.iter().find(|app| app.app_id == "safari") else {
                 panic!("{browser_id}: Home must keep the safari core tile");
             };
+            assert_eq!(safari.name, browser_id);
             assert_eq!(
                 safari.exec, exec,
                 "{browser_id}: safari must adopt the installed browser's exec"

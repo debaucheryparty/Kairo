@@ -44,12 +44,12 @@ pub fn default_bundle() -> OsImageBundle {
         },
         system_apps: [
             (Hosts, "Hosts"),
-            (Safari, "Safari"),
+            (Safari, "Browser"),
             (Files, "Files"),
             (Terminal, "Terminal"),
             (Notes, "Notes"),
             (Calculator, "Calculator"),
-            (Appstore, "App Store"),
+            (Appstore, "Packages"),
             (Activity, "Activity"),
             (Settings, "Settings"),
         ]
