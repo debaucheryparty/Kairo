@@ -11,9 +11,6 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
-import androidx.annotation.DrawableRes
-import androidx.annotation.StringRes
-import dev.kairo.mobile.R
 import dev.kairo.mobile.core.ConnectionState
 import uniffi.kairo_client_ffi.FfiFsScope
 import uniffi.kairo_client_ffi.FfiLinuxApp
@@ -32,30 +29,34 @@ object KairoAppsBridge {
 
     data class SystemToolEntry(
         val toolId: String,
-        @StringRes val labelRes: Int,
-        @DrawableRes val iconRes: Int,
+        val labelName: String,
+        val iconName: String,
     )
 
+    // Resource *names*, looked up in the hosting module at runtime. The same
+    // kairo-os sources compile into :app (namespace dev.kairo.mobile) and into
+    // the Lawnchair launcher (namespace com.android.launcher3), whose R
+    // classes differ, so the ids cannot be compile-time constants.
     val systemTools = listOf(
         SystemToolEntry(
             toolId = KairoRemoteAppLauncher.TOOL_TERMINAL_ID,
-            labelRes = R.string.kairo_terminal_label,
-            iconRes = R.drawable.ic_kairo_terminal,
+            labelName = "kairo_terminal_label",
+            iconName = "ic_kairo_terminal",
         ),
         SystemToolEntry(
             toolId = KairoRemoteAppLauncher.TOOL_FILES_ID,
-            labelRes = R.string.kairo_files_label,
-            iconRes = R.drawable.ic_kairo_files,
+            labelName = "kairo_files_label",
+            iconName = "ic_kairo_files",
         ),
         SystemToolEntry(
             toolId = KairoRemoteAppLauncher.TOOL_RECENTS_ID,
-            labelRes = R.string.kairo_recents_label,
-            iconRes = R.drawable.ic_kairo_recents,
+            labelName = "kairo_recents_label",
+            iconName = "ic_kairo_recents",
         ),
         SystemToolEntry(
             toolId = KairoRemoteAppLauncher.TOOL_SYSTEM_ID,
-            labelRes = R.string.kairo_system_label,
-            iconRes = R.drawable.ic_kairo_system,
+            labelName = "kairo_system_label",
+            iconName = "ic_kairo_system",
         ),
     )
 
@@ -67,7 +68,10 @@ object KairoAppsBridge {
     fun systemTool(toolId: String): SystemToolEntry? = systemToolsById[toolId]
 
     fun systemToolLabel(context: Context, toolId: String): String? =
-        systemToolsById[toolId]?.let { context.getString(it.labelRes) }
+        systemToolsById[toolId]?.let { tool ->
+            val id = resolveResourceId(context, tool.labelName, "string")
+            if (id != 0) context.getString(id) else null
+        }
 
     fun systemToolIcon(context: Context, toolId: String): Drawable? =
         systemToolsById[toolId]?.let { getOrCreateToolIcon(context, it) }
@@ -98,7 +102,10 @@ object KairoAppsBridge {
 
     fun resolveLabel(context: Context, appId: String): String? {
         val appContext = context.applicationContext
-        systemToolsById[appId]?.let { return appContext.getString(it.labelRes) }
+        systemToolsById[appId]?.let { tool ->
+            val id = resolveResourceId(appContext, tool.labelName, "string")
+            if (id != 0) return appContext.getString(id)
+        }
         return connectedRemoteApps(appContext)
             .firstOrNull { it.appId == appId }
             ?.let { it.name.ifBlank { it.appId } }
@@ -173,7 +180,8 @@ object KairoAppsBridge {
             shape = GradientDrawable.RECTANGLE
             setColor(TOOL_BG_COLOR)
         }
-        val fg = context.getDrawable(tool.iconRes)?.mutate()?.apply {
+        val iconId = resolveResourceId(context, tool.iconName, "drawable")
+        val fg = iconId.takeIf { it != 0 }?.let { context.getDrawable(it) }?.mutate()?.apply {
             setTint(TOOL_FG_COLOR)
         } ?: ColorDrawable(TOOL_FG_COLOR)
         val layered: Drawable = LayerDrawable(arrayOf(background, InsetDrawable(fg, 0.24f)))
@@ -183,7 +191,28 @@ object KairoAppsBridge {
     }
 
     fun getFallbackRemoteDrawable(context: Context): Drawable =
-        context.getDrawable(R.drawable.ic_kairo_remote_app) ?: ColorDrawable(TOOL_BG_COLOR)
+        resolveResourceId(context, "ic_kairo_remote_app", "drawable")
+            ?.let { context.getDrawable(it) }
+            ?: ColorDrawable(TOOL_BG_COLOR)
+
+    /**
+     * Finds a resource by name in whichever package compiled these sources.
+     * `getIdentifier` needs the R package, which is the app namespace of the
+     * hosting module (`com.android.launcher3` in Lawnchair, `dev.kairo.mobile`
+     * in the standalone app).
+     */
+    private fun resolveResourceId(context: Context, name: String, type: String): Int {
+        for (pkg in RESOURCE_PACKAGES) {
+            val id = context.resources.getIdentifier(name, type, pkg)
+            if (id != 0) return id
+        }
+        return 0
+    }
+
+    private val RESOURCE_PACKAGES = listOf(
+        "com.android.launcher3",
+        "dev.kairo.mobile",
+    )
 
     private fun decodeOrGetCachedIcon(context: Context, app: FfiLinuxApp): Drawable {
         val hash = app.iconPng.contentHashCode()

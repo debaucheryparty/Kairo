@@ -241,6 +241,137 @@ index 75e363c..e720973 100644
          <provider
              android:name="app.lawnchair.bugreport.FileProvider"
              android:authorities="${applicationId}.fileprovider"
+diff --git a/lawnchair/src/app/lawnchair/KairoApps.kt b/lawnchair/src/app/lawnchair/KairoApps.kt
+new file mode 100644
+index 0000000..916bb48
+--- /dev/null
++++ b/lawnchair/src/app/lawnchair/KairoApps.kt
+@@ -0,0 +1,125 @@
++package app.lawnchair
++
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.graphics.Bitmap
++import android.graphics.drawable.BitmapDrawable
++import android.os.UserHandle
++import com.android.launcher3.Launcher
++import com.android.launcher3.allapps.AllAppsStore
++import com.android.launcher3.icons.BitmapInfo
++import com.android.launcher3.model.data.AppInfo
++import com.android.launcher3.model.data.WorkspaceItemInfo
++import com.android.launcher3.util.PackageUserKey
++import dev.kairo.os.KairoAppsBridge
++import dev.kairo.os.KairoRemoteAppLauncher
++import uniffi.kairo_client_ffi.FfiLinuxApp
++
++/**
++ * Connects the connected host's Kairo apps (and the built-in Kairo OS tools) to
++ * Lawnchair's All Apps list and workspace pinning.
++ *
++ * Remote entries are ordinary [AppInfo]s whose launch intent goes through
++ * [KairoRemoteAppLauncher], so tapping one in the drawer, in search, or on the
++ * home screen opens the real host window.
++ */
++object KairoApps {
++    private const val KAIRO_PACKAGE = "dev.kairo.os"
++    private const val TOOL_PREFIX = "kairo-tool:"
++
++    private val toolEntries: List<AppInfo> by lazy { emptyList() }
++
++    fun attachLauncher(launcher: Launcher) {
++        // Icons for the host apps are decoded lazily on first use.
++        KairoAppsBridge.prewarmIconCache(launcher)
++    }
++
++    /** Adds Kairo's host apps and tools to the list used by search. */
++    @JvmStatic
++    fun mergeAllAppsList(context: Context, apps: MutableList<AppInfo>): MutableList<AppInfo> {
++        val merged = ArrayList(apps)
++        merged.addAll(kairoEntries(context))
++        return merged
++    }
++
++    /** Adds Kairo's host apps and tools to the launcher's All Apps array. */
++    @JvmStatic
++    fun mergeWithAndroidApps(
++        launcher: Launcher,
++        apps: Array<AppInfo>,
++        flags: Int,
++        packageUserKeytoUidMap: Map<PackageUserKey, Int>,
++    ): Array<AppInfo> {
++        val kairo = kairoEntries(launcher)
++        if (kairo.isEmpty()) return apps
++        val merged = ArrayList<AppInfo>(apps.size + kairo.size)
++        merged.addAll(apps)
++        merged.addAll(kairo)
++        merged.sortWith(AppInfo.COMPONENT_KEY_COMPARATOR)
++        return merged.toTypedArray()
++    }
++
++    /** Re-reads the icon blob for a pinned remote app after a reload. */
++    @JvmStatic
++    fun refreshWorkspaceRemoteIcon(context: Context, info: WorkspaceItemInfo) {
++        val appId = info.intent?.getStringExtra(KairoRemoteAppLauncher.EXTRA_APP_ID)
++            ?: return
++        val drawable = KairoAppsBridge.resolveIcon(context, appId) ?: return
++        if (drawable is BitmapDrawable && drawable.bitmap != null) {
++            info.bitmap = BitmapInfo.of(drawable.bitmap, 0)
++        }
++    }
++
++    private fun kairoEntries(context: Context): List<AppInfo> {
++        val user = android.os.Process.myUserHandle()
++        val out = ArrayList<AppInfo>()
++        for (app in KairoAppsBridge.connectedRemoteApps(context)) {
++            out.add(remoteAppInfo(context, app, user))
++        }
++        for (tool in KairoAppsBridge.systemTools) {
++            val label = KairoAppsBridge.systemToolLabel(context, tool.toolId) ?: continue
++            out.add(toolInfo(context, tool.toolId, label, user))
++        }
++        out.sortWith(AppInfo.COMPONENT_KEY_COMPARATOR)
++        return out
++    }
++
++    private fun remoteAppInfo(context: Context, app: FfiLinuxApp, user: UserHandle): AppInfo {
++        val info = AppInfo(
++            ComponentName(KAIRO_PACKAGE, "remote.${app.appId}"),
++            app.name.ifBlank { app.appId },
++            user,
++            KairoRemoteAppLauncher.createLaunchIntent(context, app),
++        )
++        info.bitmap = drawableToBitmapInfo(context, KairoAppsBridge.remoteAppIcon(context, app))
++        return info
++    }
++
++    private fun toolInfo(context: Context, toolId: String, label: String, user: UserHandle): AppInfo {
++        val info = AppInfo(
++            ComponentName(KAIRO_PACKAGE, "tool.${toolId.removePrefix(TOOL_PREFIX)}"),
++            label,
++            user,
++            KairoRemoteAppLauncher.createToolLaunchIntent(context, toolId, label),
++        )
++        val icon = KairoAppsBridge.systemToolIcon(context, toolId)
++        if (icon != null) info.bitmap = drawableToBitmapInfo(context, icon)
++        return info
++    }
++
++    private fun drawableToBitmapInfo(context: Context, drawable: android.graphics.drawable.Drawable): BitmapInfo {
++        val size = (context.resources.displayMetrics.density * 48).toInt().coerceAtLeast(48)
++        val bitmap: Bitmap = (drawable as? BitmapDrawable)?.bitmap?.let { bmp ->
++            if (bmp.width == size && bmp.height == size) bmp
++            else Bitmap.createScaledBitmap(bmp, size, size, true)
++        } ?: run {
++            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
++            val canvas = android.graphics.Canvas(bmp)
++            drawable.setBounds(0, 0, size, size)
++            drawable.draw(canvas)
++            bmp
++        }
++        return BitmapInfo.of(bitmap, 0)
++    }
++}
 diff --git a/lawnchair/src/app/lawnchair/LawnchairApp.kt b/lawnchair/src/app/lawnchair/LawnchairApp.kt
 index 8aa0a0d..822a5de 100644
 --- a/lawnchair/src/app/lawnchair/LawnchairApp.kt
@@ -254,14 +385,14 @@ index 8aa0a0d..822a5de 100644
          registerActivityLifecycleCallbacks(activityHandler)
          // Framework crash workaround on Android 15 and below, see DecorReattachGuard.
 diff --git a/lawnchair/src/app/lawnchair/LawnchairLauncher.kt b/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
-index eb3e381..cac4ab6 100644
+index eb3e381..cde9ce1 100644
 --- a/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
 +++ b/lawnchair/src/app/lawnchair/LawnchairLauncher.kt
 @@ -160,6 +160,7 @@ class LawnchairLauncher : QuickstepLauncher() {
      override fun onCreate(savedInstanceState: Bundle?) {
          layoutInflater.factory2 = LawnchairLayoutFactory(this)
          super.onCreate(savedInstanceState)
-+        dev.kairo.os.KairoAppsBridge.attachLauncher(this)
++        app.lawnchair.KairoApps.attachLauncher(this)
  
          prefs.launcherTheme.subscribeChanges(this, ::updateTheme)
          prefs.feedProvider.subscribeChanges(this, defaultOverlay::reconnect)
@@ -280,14 +411,14 @@ index eb3e381..cac4ab6 100644
          if (intent != null && intent.action == LawnchairShortcutActivity.START_ACTION) {
              val handlerString = intent.getStringExtra(LawnchairShortcutActivity.EXTRA_HANDLER)
 diff --git a/lawnchair/src/app/lawnchair/search/algorithms/LawnchairAppSearchAlgorithm.kt b/lawnchair/src/app/lawnchair/search/algorithms/LawnchairAppSearchAlgorithm.kt
-index dc20534..85ae57b 100644
+index dc20534..a714294 100644
 --- a/lawnchair/src/app/lawnchair/search/algorithms/LawnchairAppSearchAlgorithm.kt
 +++ b/lawnchair/src/app/lawnchair/search/algorithms/LawnchairAppSearchAlgorithm.kt
 @@ -79,10 +79,11 @@ class LawnchairAppSearchAlgorithm(context: Context) : LawnchairSearchAlgorithm(c
          apps: MutableList<AppInfo>,
          query: String,
      ): ArrayList<BaseAllAppsAdapter.AdapterItem> {
-+        val mergedApps = dev.kairo.os.KairoAppsBridge.mergeAllAppsList(context, apps)
++        val mergedApps = app.lawnchair.KairoApps.mergeAllAppsList(context, apps)
          val appResults = if (enableFuzzySearch) {
 -            SearchUtils.fuzzySearch(apps, query, maxResultsCount, hiddenApps, hiddenAppsInSearch)
 +            SearchUtils.fuzzySearch(mergedApps, query, maxResultsCount, hiddenApps, hiddenAppsInSearch)
@@ -298,14 +429,14 @@ index dc20534..85ae57b 100644
  
          val searchTargets = mutableListOf<SearchTargetCompat>()
 diff --git a/lawnchair/src/app/lawnchair/search/algorithms/engine/provider/apps/AppSearchProvider.kt b/lawnchair/src/app/lawnchair/search/algorithms/engine/provider/apps/AppSearchProvider.kt
-index 1513eff..c8e669c 100644
+index 1513eff..db90e9e 100644
 --- a/lawnchair/src/app/lawnchair/search/algorithms/engine/provider/apps/AppSearchProvider.kt
 +++ b/lawnchair/src/app/lawnchair/search/algorithms/engine/provider/apps/AppSearchProvider.kt
 @@ -23,11 +23,12 @@ object AppSearchProvider {
          val enableFuzzySearch = prefs.enableFuzzySearch.firstCached()
  
          val queryNormalized = stripDiacritics(query).lowercase(Locale.getDefault())
-+        val mergedApps = dev.kairo.os.KairoAppsBridge.mergeAllAppsList(context, allApps.data)
++        val mergedApps = app.lawnchair.KairoApps.mergeAllAppsList(context, allApps.data)
  
          val appResults = if (enableFuzzySearch) {
 -            fuzzySearch(allApps.data, queryNormalized, maxAppResults, hiddenApps, hiddenAppsInSearch)
@@ -639,7 +770,7 @@ index 109cdb7..9f5f015 100644
 +project(':kairo-core').projectDir = new File(rootDir, '../../apps/kairo-android/kairo-core')
 +project(':kairo-core').buildFileName = 'build.lawnchair.gradle'
 diff --git a/src/com/android/launcher3/ModelCallbacks.kt b/src/com/android/launcher3/ModelCallbacks.kt
-index 02cf911..7d848ac 100644
+index 02cf911..af70ed2 100644
 --- a/src/com/android/launcher3/ModelCallbacks.kt
 +++ b/src/com/android/launcher3/ModelCallbacks.kt
 @@ -212,7 +212,13 @@ class ModelCallbacks(private var launcher: Launcher) : BgDataModel.Callbacks {
@@ -647,7 +778,7 @@ index 02cf911..7d848ac 100644
          Preconditions.assertUIThread()
          val hadWorkApps = launcher.appsView.shouldShowTabs()
 -        launcher.appsView.appsStore.setApps(apps, flags, packageUserKeytoUidMap)
-+        val mergedApps = dev.kairo.os.KairoAppsBridge.mergeWithAndroidApps(
++        val mergedApps = app.lawnchair.KairoApps.mergeWithAndroidApps(
 +            launcher,
 +            apps,
 +            flags,
@@ -731,7 +862,7 @@ index 8cdd1da..468e004 100644
  
                          if (itemInfo.hasStatusFlag(WorkspaceItemInfo.FLAG_SUPPORTS_WEB_UI)) {
 diff --git a/src/com/android/launcher3/model/WorkspaceItemProcessor.kt b/src/com/android/launcher3/model/WorkspaceItemProcessor.kt
-index e0d17a2..3244781 100644
+index e0d17a2..4432c93 100644
 --- a/src/com/android/launcher3/model/WorkspaceItemProcessor.kt
 +++ b/src/com/android/launcher3/model/WorkspaceItemProcessor.kt
 @@ -60,6 +60,8 @@ import com.android.launcher3.util.PackageUserKey
@@ -750,7 +881,7 @@ index e0d17a2..3244781 100644
 +        if (KairoRemoteAppLauncher.isRemoteAppIntent(intent)) {
 +            c.markRestored()
 +            val info = c.loadRemoteAppWorkspaceItem(intent)
-+            KairoAppsBridge.refreshWorkspaceRemoteIcon(context, info)
++            app.lawnchair.KairoApps.refreshWorkspaceRemoteIcon(context, info)
 +            c.applyCommonProperties(info)
 +            info.intent = intent
 +            info.rank = c.rank
