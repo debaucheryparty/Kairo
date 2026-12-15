@@ -38,18 +38,29 @@ class KairoGatewayActivity : ComponentActivity() {
     }
 
     private fun enterKairoOs() {
-        val intent = Intent().apply {
-            setClassName(packageName, LAUNCHER_CLASS_NAME)
+        // Launch the Home activity of whichever host app compiled these
+        // sources: the Compose shell's MainActivity in the standalone app, or
+        // LawnchairLauncher in the Kairo OS Launcher. Resolving the HOME intent
+        // works in both and never names a class that is not in this APK.
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP,
             )
         }
-        startActivity(intent)
-    }
-
-    companion object {
-        private const val LAUNCHER_CLASS_NAME = "dev.kairo.mobile.MainActivity"
+        try {
+            startActivity(intent)
+        } catch (missing: android.content.ActivityNotFoundException) {
+            // No HOME activity in this package: fall back to the launcher
+            // component the build generates.
+            val launcher = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setClassName(packageName, "app.lawnchair.LawnchairLauncher")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(launcher)
+        }
     }
 }
